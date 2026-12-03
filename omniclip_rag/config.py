@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
-import ctypes
+import threading
+import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from .ui_i18n import detect_system_language, normalize_language
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 APP_NAME = "Caelune"
@@ -446,16 +453,78 @@ def save_config(config: AppConfig, paths: DataPaths) -> None:
         payload.get("log_file_size_mb"),
         getattr(config, "log_file_size_mb", DEFAULT_LOG_FILE_SIZE_MB),
     )
-    paths.config_file.write_text(
+    _write_text_atomic(
+        paths.config_file,
         json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+        keep_backup=True,
     )
+
+
+def _read_json_dict(path: Path) -> dict[str, object]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return payload
+
+
+def _write_text_atomic(path: Path, content: str, *, keep_backup: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if keep_backup and path.exists():
+        try:
+            existing_text = path.read_text(encoding="utf-8")
+            parsed = json.loads(existing_text)
+            if isinstance(parsed, dict):
+                backup_path = path.with_name(f"{path.name}.bak")
+                _write_text_atomic(backup_path, existing_text, keep_backup=False)
+        except Exception as exc:
+            LOGGER.debug("Skipping config backup refresh for %s: %s", path, exc)
+
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_config(paths: DataPaths) -> AppConfig | None:
     if not paths.config_file.exists():
         return None
-    payload = json.loads(paths.config_file.read_text(encoding="utf-8"))
+    payload: dict[str, object] | None = None
+    try:
+        payload = _read_json_dict(paths.config_file)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        LOGGER.warning("Primary config file is unreadable or corrupted (%s): %s", paths.config_file, exc)
+        corrupt_copy = paths.config_file.with_name(f"{paths.config_file.name}.corrupt.{int(time.time())}")
+        try:
+            shutil.copy2(paths.config_file, corrupt_copy)
+        except OSError:
+            pass
+        backup_path = paths.config_file.with_name(f"{paths.config_file.name}.bak")
+        if backup_path.exists():
+            try:
+                payload = _read_json_dict(backup_path)
+                _write_text_atomic(
+                    paths.config_file,
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    keep_backup=False,
+                )
+                LOGGER.warning("Recovered config from backup file: %s", backup_path)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as backup_exc:
+                LOGGER.warning("Backup config recovery also failed (%s): %s", backup_path, backup_exc)
+                return None
+        else:
+            return None
     allowed = {item.name for item in fields(AppConfig)}
     cleaned = {key: value for key, value in payload.items() if key in allowed}
     cleaned["vault_path"] = normalize_vault_path(cleaned.get("vault_path"))
@@ -692,12 +761,26 @@ def _ensure_directory(path: Path) -> None:
         raise PermissionError(f"无法访问或创建数据目录：{path}") from exc
 
 
+_WIN_GET_FILE_ATTRIBUTES = None
+
+
+def _get_file_attributes_w():
+    global _WIN_GET_FILE_ATTRIBUTES
+    if _WIN_GET_FILE_ATTRIBUTES is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        func = kernel32.GetFileAttributesW
+        func.argtypes = [ctypes.wintypes.LPCWSTR]
+        func.restype = ctypes.wintypes.DWORD
+        _WIN_GET_FILE_ATTRIBUTES = func
+    return _WIN_GET_FILE_ATTRIBUTES
+
+
 def _win_directory_exists(path: Path) -> bool:
     candidate = str(path)
     if not candidate:
         return False
     try:
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(candidate)
+        attrs = int(_get_file_attributes_w()(candidate))
     except Exception:
         try:
             return path.exists() and path.is_dir()

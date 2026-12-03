@@ -513,14 +513,16 @@ class MetadataStore:
                     [(row["chunk_id"], row["title"], row["anchor"], row["rendered_text"]) for row in rows],
                 )
 
-    def fetch_all_rendered_chunks(self) -> list[sqlite3.Row]:
-        return self.connection.execute(
-            """
+    def fetch_all_rendered_chunks(self, limit: int | None = None) -> list[sqlite3.Row]:
+        sql = """
             SELECT chunk_id, title, anchor, source_path, rendered_text
             FROM chunks
             ORDER BY source_path, position
             """
-        ).fetchall()
+        if limit is not None:
+            safe_limit = max(int(limit), 1)
+            return self.connection.execute(sql + " LIMIT ?", (safe_limit,)).fetchall()
+        return self.connection.execute(sql).fetchall()
 
     def count_vector_documents(self, source_paths: Iterable[str] | None = None) -> int:
         if source_paths is None:
@@ -658,7 +660,8 @@ class MetadataStore:
         normalized = query_text.strip()
         if not normalized:
             return []
-        like = f"%{normalized}%"
+        escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         return self.connection.execute(
             """
             SELECT
@@ -666,13 +669,13 @@ class MetadataStore:
                 files.page_properties_json,
                 NULL AS fts_rank,
                 (
-                    CASE WHEN chunks.title LIKE ? THEN 3 ELSE 0 END +
-                    CASE WHEN chunks.anchor LIKE ? THEN 2 ELSE 0 END +
-                    CASE WHEN chunks.rendered_text LIKE ? THEN 1 ELSE 0 END
+                    CASE WHEN chunks.title LIKE ? ESCAPE '\\' THEN 3 ELSE 0 END +
+                    CASE WHEN chunks.anchor LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END +
+                    CASE WHEN chunks.rendered_text LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END
                 ) AS like_hits
             FROM chunks
             JOIN files ON files.source_path = chunks.source_path
-            WHERE chunks.title LIKE ? OR chunks.anchor LIKE ? OR chunks.rendered_text LIKE ?
+            WHERE chunks.title LIKE ? ESCAPE '\\' OR chunks.anchor LIKE ? ESCAPE '\\' OR chunks.rendered_text LIKE ? ESCAPE '\\'
             ORDER BY like_hits DESC, chunks.source_path, chunks.position
             LIMIT ?
             """,

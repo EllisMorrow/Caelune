@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## V0.5.7 - 2026-12-03
+
+### Security
+
+- Upgraded `pypdf` requirement to `>=7.2.0,<8.0.0` (mitigating `GHSA-5849-834g-hvw5`, `GHSA-5chg-c4f3-fw2p`, and `GHSA-vxwm-8m4v-3m2w`) and isolated PDF preflight and parsing into a reusable worker subprocess over authenticated ephemeral loopback TCP with fail-closed Windows JobObject memory limits and hard per-file timeouts.
+- Hardened the Tika sidecar lifecycle: pinned and verified SHA-512 (Tika Server JAR) and SHA-256 (Adoptium JRE archive) checksums, replaced raw zip extraction with Zip Slip/symlink/size-guarded extraction, restricted binding to `127.0.0.1` with `-Xmx1024m`, eliminated foreign port adoption, and added connection-level TCP peer PID verification before sending document payloads.
+- Blocked out-of-root symlink escapes across Markdown, PDF, Tika, and watch scanners, and purged stale out-of-root indexed records during incremental scans.
+- Added strict root-containment guards for runtime layout updates, model cache directories, runtime cleanup, and bundled Python ZIP extraction (with pinned SHA-256 verification), and expanded output secret redaction patterns (GitHub tokens, AWS keys, PEM private keys).
+
+### Fixed
+
+- Added atomic JSON writes with `.bak` fallback recovery for application configuration and data-root bootstrap files so truncated configs no longer prevent desktop startup.
+- Fixed Windows directory existence checks (`GetFileAttributesW` 64-bit `ctypes` typing) and `run_hidden` `input=` handling / pipe-deadlock risks affecting clipboard copy and hidden subprocesses.
+- Added transactional rollback, generalized crash recovery across canonical, versioned, and legacy registered runtime layouts, and an OS-level cross-process `runtime_update_lock` shared by startup updates, registry clears, and UI runtime cleanup (fixing a shadowed `runtime_layout` import in `ConfigWorkspace._clear_runtime_component`).
+- Bound Windows download workers to unnamed JobObjects via `CREATE_SUSPENDED` + `AssignProcessToJobObject` + `ResumeThread`, verified full process-tree termination (`ActiveProcesses == 0`) before source switching, and enforced an OS-level download target lock in both the UI and worker to prevent concurrent writes on manual retry.
+- Escaped SQLite `LIKE` wildcards (`\`, `%`, `_`), bounded extension zero-hit fallback chunk fetches, fixed `RuntimeProbeWorker` cleanup ordering and NVML `ctypes` typing, and added threaded stdout pumping for timeout enforcement in `install_runtime_driver`.
+
+### Compatibility
+
+- Retrieval scoring, ranking weights, index schemas, MCP tool IDs (`omniclip.status`, `omniclip.search`), and Python package name (`omniclip_rag`) are unchanged.
+- Existing knowledge bases, indexes, Runtime components, model caches, configuration, and UI settings remain compatible.
+- Updated package, Windows, MCP, MCPB, and Registry metadata to `0.5.7`.
+
 ## V0.5.6 - 2026-08-08
 
 ### Fixed

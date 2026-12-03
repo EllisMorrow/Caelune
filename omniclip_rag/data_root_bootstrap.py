@@ -5,7 +5,13 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import default_bootstrap_root, default_data_root, legacy_default_data_root, probe_data_root
+from .config import (
+    _write_text_atomic,
+    default_bootstrap_root,
+    default_data_root,
+    legacy_default_data_root,
+    probe_data_root,
+)
 from .errors import ActiveDataRootUnavailableError
 
 
@@ -87,7 +93,8 @@ def write_bootstrap_pointer(
         active_data_root=str(normalized_root),
         known_data_roots=merged_roots,
     )
-    pointer_path.write_text(
+    _write_text_atomic(
+        pointer_path,
         json.dumps(
             {
                 "schema_version": record.schema_version,
@@ -97,7 +104,7 @@ def write_bootstrap_pointer(
             ensure_ascii=False,
             indent=2,
         ),
-        encoding="utf-8",
+        keep_backup=True,
     )
     return pointer_path
 
@@ -217,11 +224,26 @@ def known_data_roots(explicit_data_root: str | Path | None = None) -> list[str]:
 def _load_bootstrap_payload(pointer_path: Path) -> dict[str, object]:
     try:
         payload = json.loads(pointer_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("bootstrap-not-object")
+        return payload
     except Exception as exc:
+        backup_path = pointer_path.with_name(f"{pointer_path.name}.bak")
+        if backup_path.exists():
+            try:
+                backup_payload = json.loads(backup_path.read_text(encoding="utf-8"))
+                if isinstance(backup_payload, dict):
+                    _write_text_atomic(
+                        pointer_path,
+                        json.dumps(backup_payload, ensure_ascii=False, indent=2),
+                        keep_backup=False,
+                    )
+                    return backup_payload
+            except Exception:
+                pass
+        if isinstance(exc, ValueError) and str(exc) == "bootstrap-not-object":
+            raise
         raise ValueError(f"bootstrap-read-failed: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise ValueError("bootstrap-not-object")
-    return payload
 
 
 def _parse_bootstrap_payload(payload: dict[str, object]) -> BootstrapRecord:

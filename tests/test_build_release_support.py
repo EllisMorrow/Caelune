@@ -29,15 +29,22 @@ class BuildReleaseSupportTests(unittest.TestCase):
             shutil.rmtree(TEST_ROOT, ignore_errors=True)
 
     def test_prepare_bundled_python_extracts_runtime_python_into_gui_bundle(self) -> None:
+        import hashlib
+
         output_dir = TEST_ROOT / 'Caelune-vtest'
         metadata_dir = output_dir / 'runtime_support'
         metadata_dir.mkdir(parents=True, exist_ok=True)
+        fake_package = TEST_ROOT / 'python-test.nupkg'
+        with zipfile.ZipFile(fake_package, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('tools/python.exe', 'stub-python')
+        package_sha256 = hashlib.sha256(fake_package.read_bytes()).hexdigest()
         metadata_path = metadata_dir / 'bundled_python.json'
         metadata_path.write_text(
             json.dumps(
                 {
                     'package_url': 'https://example.invalid/python-test.nupkg',
                     'package_filename': 'python-test.nupkg',
+                    'package_sha256': package_sha256,
                     'python_executable_relative': 'tools/python.exe',
                 },
                 ensure_ascii=False,
@@ -45,9 +52,6 @@ class BuildReleaseSupportTests(unittest.TestCase):
             ),
             encoding='utf-8',
         )
-        fake_package = TEST_ROOT / 'python-test.nupkg'
-        with zipfile.ZipFile(fake_package, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr('tools/python.exe', 'stub-python')
 
         target = BuildTarget(
             exe_basename='Caelune',

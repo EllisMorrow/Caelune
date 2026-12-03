@@ -159,14 +159,22 @@ class ExtensionWatchService:
             root = Path(source.path).expanduser()
             if not root.exists() or not root.is_dir():
                 continue
-            for path in root.rglob('*'):
+            try:
+                root_resolved = root.resolve()
+            except OSError:
+                continue
+            for path in root_resolved.rglob('*'):
                 if not path.is_file() or path.suffix.lower() not in suffix_set:
                     continue
                 try:
-                    stat = path.stat()
-                except OSError:
+                    resolved_path = path.resolve()
+                    if not resolved_path.is_relative_to(root_resolved):
+                        LOGGER.warning('Extension watch skipped file resolving outside source root: %s', path)
+                        continue
+                    stat = resolved_path.stat()
+                except (OSError, ValueError):
                     continue
-                manifest[str(path.resolve())] = (float(stat.st_mtime), int(stat.st_size))
+                manifest[str(resolved_path)] = (float(stat.st_mtime), int(stat.st_size))
         return manifest
 
     def _bump_pending(self, pipeline: str) -> None:

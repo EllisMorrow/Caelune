@@ -76,11 +76,16 @@ class TikaRuntimeTests(unittest.TestCase):
         self.assertEqual(status.jar_path, str(layout.jar_path))
 
     def test_install_tika_runtime_uses_download_and_extract_hooks(self) -> None:
+        import hashlib
+
         paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        bundle_bytes = b'bundle'
+        bundle_sha512 = hashlib.sha512(bundle_bytes).hexdigest()
+        bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
 
         def fake_download(_url: str, destination: Path, **_kwargs) -> None:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(b'bundle')
+            destination.write_bytes(bundle_bytes)
 
         def fake_extract(_archive: Path, destination: Path) -> Path:
             extracted = destination / 'jdk-21'
@@ -94,7 +99,7 @@ class TikaRuntimeTests(unittest.TestCase):
         ), patch(
             'omniclip_rag.extensions.runtimes.tika_runtime.tempfile.TemporaryDirectory', return_value=_FakeTemporaryDirectory(fake_temp_root)
         ):
-            status = install_tika_runtime(paths)
+            status = install_tika_runtime(paths, tika_sha512=bundle_sha512, jre_sha256=bundle_sha256)
 
         layout = runtime_layout(paths)
         self.assertTrue(status.installed)
@@ -113,6 +118,8 @@ class TikaRuntimeTests(unittest.TestCase):
 
         with patch('omniclip_rag.extensions.runtimes.tika_runtime.subprocess.Popen', return_value=fake_process), patch(
             'omniclip_rag.extensions.runtimes.tika_runtime._assign_process_kill_on_close_job', return_value=None
+        ), patch(
+            'omniclip_rag.extensions.runtimes.tika_runtime._inspect_listener_ownership', return_value='owned'
         ), patch(
             'omniclip_rag.extensions.runtimes.tika_runtime.check_tika_health', side_effect=[False, True, True]
         ), patch('omniclip_rag.extensions.runtimes.tika_runtime.time.sleep', return_value=None):

@@ -429,27 +429,38 @@ class RuntimeProbeWorker(QtCore.QObject):
                 creationflags = idle_priority_creationflags()
                 if creationflags:
                     kwargs['creationflags'] = creationflags
-                self._process = subprocess.Popen(command, **kwargs)
-                deadline = time.monotonic() + self._timeout_seconds
-                while self._process.poll() is None:
-                    if self._cancel_event.wait(0.1):
-                        self.cancel()
+                process: subprocess.Popen | None = None
+                try:
+                    process = subprocess.Popen(command, **kwargs)
+                    self._process = process
+                    deadline = time.monotonic() + self._timeout_seconds
+                    while process.poll() is None:
+                        if self._cancel_event.wait(0.1):
+                            self.cancel()
+                            _safe_emit(self.cancelled)
+                            return
+                        if time.monotonic() >= deadline:
+                            self.cancel()
+                            raise TimeoutError(f'Runtime probe exceeded {self._timeout_seconds} seconds')
+                    if self._cancel_event.is_set():
                         _safe_emit(self.cancelled)
                         return
-                    if time.monotonic() >= deadline:
-                        self.cancel()
-                        raise TimeoutError(f'Runtime probe exceeded {self._timeout_seconds} seconds')
-                if self._cancel_event.is_set():
-                    _safe_emit(self.cancelled)
-                    return
-                if not output_path.exists():
-                    raise RuntimeError(f'Runtime probe exited with code {self._process.returncode} without a result')
-                result = json.loads(output_path.read_text(encoding='utf-8'))
-                if str(result.get('status') or '').lower() != 'ok':
-                    message = str(result.get('error_message') or '').strip() or 'Runtime probe failed'
-                    detail = str(result.get('traceback') or '').strip()
-                    raise RuntimeError(f'{message}\n{detail}'.strip())
-                _safe_emit(self.succeeded, dict(result.get('payload') or {}))
+                    if not output_path.exists():
+                        raise RuntimeError(f'Runtime probe exited with code {process.returncode} without a result')
+                    result = json.loads(output_path.read_text(encoding='utf-8'))
+                    if str(result.get('status') or '').lower() != 'ok':
+                        message = str(result.get('error_message') or '').strip() or 'Runtime probe failed'
+                        detail = str(result.get('traceback') or '').strip()
+                        raise RuntimeError(f'{message}\n{detail}'.strip())
+                    _safe_emit(self.succeeded, dict(result.get('payload') or {}))
+                finally:
+                    if process is not None:
+                        _IsolatedQueryWorker._reap_child_process(
+                            process,
+                            terminate=process.poll() is None,
+                        )
+                    if self._process is process:
+                        self._process = None
         except Exception as exc:
             LOGGER.exception('Runtime probe subprocess failed.')
             _safe_emit(self.failed, str(exc).strip() or exc.__class__.__name__, traceback.format_exc())

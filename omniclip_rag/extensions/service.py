@@ -36,6 +36,7 @@ from .models import ExtensionDirectoryState, ExtensionIndexState, TikaFormatSupp
 from .paths import build_extension_data_paths
 from .registry import ExtensionRegistry, ExtensionRegistryState
 from .runtimes import TikaParseError, TikaSidecarManager, parse_file_with_tika
+from .runtimes.tika_runtime import MAX_TIKA_FILE_BYTES
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ EXTENSION_TEXT_CARRIER_TARGET_WORDS_MAX = 140
 EXTENSION_TEXT_CARRIER_HARD_WORDS = 180
 EXTENSION_PDF_PARSER_SCHEMA_VERSION = 'pdf-parser-v1'
 EXTENSION_TIKA_PARSER_SCHEMA_VERSION = 'tika-parser-v1'
-EXTENSION_SUPPORTED_PYPDF_RANGE = '>=5.0.0,<6.0.0'
+EXTENSION_SUPPORTED_PYPDF_RANGE = '>=7.2.0,<8.0.0'
 EXTENSION_SUPPORTED_TIKA_SERVER_VERSION = '3.2.3'
 EXTENSION_SUPPORTED_JAVA_RANGE = '21+'
 EXTENSION_TEXT_CARRIER_TIKA_FORMATS = frozenset({'doc', 'docx', 'epub', 'txt', 'rtf', 'odt', 'eml', 'msg'})
@@ -713,7 +714,8 @@ class PdfExtensionService:
         if candidate_rows:
             hits = rank_candidates(query_text, candidate_rows, vector_candidates, query_profile)
         else:
-            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(), vector_candidates, query_profile)
+            fallback_limit = max(candidate_limit * 8, 500)
+            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(limit=fallback_limit), vector_candidates, query_profile)
         return [self._decorate_hit(hit) for hit in hits]
 
     def source_summaries(self, *, source_paths: list[str] | tuple[str, ...] | None = None) -> dict[str, ExtensionSourceIndexSummary]:
@@ -1218,9 +1220,17 @@ class PdfExtensionService:
             source_by_path[path_key] = (source_root, pdf_path.resolve())
 
         available_roots = tuple(str(root.resolve()) for root in source_dirs)
+        all_configured_roots = tuple(
+            str(Path(item.path).expanduser().resolve())
+            for item in self._state.pdf_config.source_directories
+            if str(item.path or '').strip() and item.state != ExtensionDirectoryState.REMOVED_CONFIRMED
+        )
         deleted_paths = [
             path for path in previous_manifest
-            if _path_belongs_to_roots(path, available_roots) and path not in current_manifest
+            if (
+                (_path_belongs_to_roots(path, available_roots) and path not in current_manifest)
+                or (all_configured_roots and not _path_belongs_to_roots(path, all_configured_roots))
+            )
         ]
         changed_paths = [
             path for path, metadata in current_manifest.items()
@@ -1526,12 +1536,19 @@ class PdfExtensionService:
     def _iter_pdf_files(self, source_dirs: list[Path]):
         seen: set[str] = set()
         for source_root in source_dirs:
-            for pdf_path in sorted(source_root.rglob('*.pdf')):
-                resolved = str(pdf_path.resolve())
+            resolved_root = source_root.resolve()
+            for pdf_path in sorted(resolved_root.rglob('*.pdf')):
+                if not pdf_path.is_file():
+                    continue
+                resolved_path = _resolve_path_within_root(pdf_path, resolved_root)
+                if resolved_path is None:
+                    LOGGER.warning('PDF extension skipped file resolving outside source root: %s', pdf_path)
+                    continue
+                resolved = str(resolved_path)
                 if resolved in seen:
                     continue
                 seen.add(resolved)
-                yield source_root, pdf_path.resolve()
+                yield resolved_root, resolved_path
 
     def _update_pdf_status(
         self,
@@ -1835,7 +1852,8 @@ class TikaExtensionService:
         if candidate_rows:
             hits = rank_candidates(query_text, candidate_rows, vector_candidates, query_profile)
         else:
-            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(), vector_candidates, query_profile)
+            fallback_limit = max(candidate_limit * 8, 500)
+            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(limit=fallback_limit), vector_candidates, query_profile)
         return [self._decorate_tika_hit(hit) for hit in hits]
 
     def source_summaries(self, *, source_paths: list[str] | tuple[str, ...] | None = None) -> dict[str, ExtensionSourceIndexSummary]:
@@ -2399,7 +2417,18 @@ class TikaExtensionService:
             source_by_path[path_key] = (source_root, file_path.resolve(), format_id)
 
         available_roots = tuple(str(root.resolve()) for root in source_dirs)
-        deleted_paths = [path for path in previous_manifest if _path_belongs_to_roots(path, available_roots) and path not in current_manifest]
+        all_configured_roots = tuple(
+            str(Path(item.path).expanduser().resolve())
+            for item in self._state.tika_config.source_directories
+            if str(item.path or '').strip() and item.state != ExtensionDirectoryState.REMOVED_CONFIRMED
+        )
+        deleted_paths = [
+            path for path in previous_manifest
+            if (
+                (_path_belongs_to_roots(path, available_roots) and path not in current_manifest)
+                or (all_configured_roots and not _path_belongs_to_roots(path, all_configured_roots))
+            )
+        ]
         changed_paths = [path for path, metadata in current_manifest.items() if previous_manifest.get(path) != metadata]
         if deleted_paths:
             self._delete_paths_from_index(deleted_paths)
@@ -2550,13 +2579,53 @@ class TikaExtensionService:
         if int(stat.st_size or 0) <= 0:
             LOGGER.info('Tika extension skipped empty file: %s', resolved)
             return TikaFileOutcome(status='expected_skip', reason=f'空文件 · {resolved.name}', path=str(resolved))
-        try:
-            runtime = self._state.snapshot.tika.runtime
-            parsed_content = parse_file_with_tika(
-                resolved,
-                port=runtime.port or 9998,
-                timeout=EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS,
+        if int(stat.st_size or 0) > MAX_TIKA_FILE_BYTES:
+            reason = f'{resolved.name} · 文件体积超过 Tika 单文件上限 ({int(stat.st_size)} > {MAX_TIKA_FILE_BYTES})'
+            LOGGER.warning('Tika extension skipped oversized file: %s (%s bytes)', resolved, int(stat.st_size))
+            _append_issue_log(
+                getattr(build_context, 'issue_log', None),
+                pipeline='tika',
+                build_id=str(getattr(build_context, 'build_id', '') or ''),
+                source_path=str(resolved),
+                format_id=normalized_format,
+                issue_type='skipped_oversized_file',
+                reason=reason,
+                file_size=int(stat.st_size or 0),
+                advice='请拆分超大文件或仅对核心章节单独导出后再导入。',
             )
+            return TikaFileOutcome(
+                status='expected_skip',
+                reason=reason,
+                path=str(resolved),
+                issue_type='skipped_oversized_file',
+                file_size=int(stat.st_size or 0),
+            )
+        try:
+            verify_ownership = getattr(self.runtime_manager, 'verify_endpoint_ownership', None)
+            if callable(verify_ownership) and not verify_ownership():
+                self._state.snapshot.tika.runtime = self.runtime_manager.ensure_started(self.paths)
+                if not verify_ownership():
+                    raise TikaParseError(
+                        'Tika sidecar endpoint ownership could not be verified.',
+                        code='tika_unverified_endpoint',
+                    )
+            runtime = self._state.snapshot.tika.runtime
+            identity_getter = getattr(self.runtime_manager, 'active_process_identity', None)
+            if callable(identity_getter):
+                expected_pid, job_handle = identity_getter()
+                parsed_content = parse_file_with_tika(
+                    resolved,
+                    port=runtime.port or 9998,
+                    timeout=EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS,
+                    expected_pid=expected_pid,
+                    job_handle=job_handle,
+                )
+            else:
+                parsed_content = parse_file_with_tika(
+                    resolved,
+                    port=runtime.port or 9998,
+                    timeout=EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS,
+                )
             parsed = _parse_tika_file(source_root, resolved, parsed_content, format_id=format_id)
         except Exception as exc:
             if isinstance(exc, TikaParseError) and 'timeout' in str(exc).lower():
@@ -2814,7 +2883,8 @@ class TikaExtensionService:
             return
         seen: set[str] = set()
         for source_root in source_dirs:
-            for file_path in sorted(source_root.rglob('*')):
+            resolved_root = source_root.resolve()
+            for file_path in sorted(resolved_root.rglob('*')):
                 if not file_path.is_file():
                     continue
                 last_suffix = file_path.suffix.lower()
@@ -2829,12 +2899,15 @@ class TikaExtensionService:
                         break
                 if not format_id:
                     continue
-                resolved_path = file_path.resolve()
+                resolved_path = _resolve_path_within_root(file_path, resolved_root)
+                if resolved_path is None:
+                    LOGGER.warning('Tika extension skipped file resolving outside source root: %s', file_path)
+                    continue
                 resolved = str(resolved_path)
                 if resolved in seen:
                     continue
                 seen.add(resolved)
-                yield source_root, resolved_path, format_id
+                yield resolved_root, resolved_path, format_id
 
     def _update_tika_status(
         self,
@@ -3081,6 +3154,17 @@ class ExtensionService:
 def _vector_backend_enabled(config: AppConfig) -> bool:
     backend = str(getattr(config, 'vector_backend', '') or '').strip().lower()
     return backend not in {'', 'disabled', 'none', 'off'}
+
+
+def _resolve_path_within_root(candidate: Path, root: Path) -> Path | None:
+    try:
+        root_resolved = root.resolve()
+        resolved = candidate.resolve()
+        if resolved == root_resolved or resolved.is_relative_to(root_resolved):
+            return resolved
+        return None
+    except (OSError, ValueError):
+        return None
 
 
 def _path_belongs_to_roots(path: str, roots: tuple[str, ...]) -> bool:

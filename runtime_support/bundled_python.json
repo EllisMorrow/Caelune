@@ -4,6 +4,7 @@
   "distribution": "nuget",
   "package_url": "https://www.nuget.org/api/v2/package/python/3.13.7",
   "package_filename": "python.3.13.7.nupkg",
+  "package_sha256": "e74272a824e23702dfb5f3e11c3660ceabac7487e3366d4551391db5cd762853",
   "python_executable_relative": "tools/python.exe",
   "notes": "Bundled runtime-only Python used by InstallRuntime.ps1 and runtime validation. Not the GUI interpreter."
 }

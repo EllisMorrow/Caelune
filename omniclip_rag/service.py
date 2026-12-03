@@ -129,6 +129,10 @@ LABELED_SECRET_PATTERNS = [
 RAW_SECRET_PATTERNS = [
     re.compile(r'\bsk-[A-Za-z0-9_-]{8,}\b'),
     re.compile(r'\bAIza[0-9A-Za-z_-]{20,}\b'),
+    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b'),
+    re.compile(r'\bgithub_pat_[A-Za-z0-9_]{20,}\b'),
+    re.compile(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'),
+    re.compile(r'(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----'),
     re.compile(r'(?i)\bbearer\s+[A-Za-z0-9._-]{10,}\b'),
 ]
 EXTENDED_REDACTION_PATTERNS = [
@@ -334,21 +338,28 @@ class OmniClipService:
     def iter_vault_files(self):
         if not self.config.vault_path:
             return
+        vault_root = self.config.vault_dir.resolve()
         ignore = set(self.config.ignore_dirs)
-        for root, dirnames, filenames in os.walk(self.config.vault_dir, topdown=True):
+        for root, dirnames, filenames in os.walk(vault_root, topdown=True):
             current_root = Path(root)
             dirnames[:] = sorted(
                 name
                 for name in dirnames
-                if not is_ignored_vault_relative_path(
-                    (current_root / name).relative_to(self.config.vault_dir),
+                if not (current_root / name).is_symlink()
+                and not is_ignored_vault_relative_path(
+                    (current_root / name).relative_to(vault_root),
                     ignore,
                 )
             )
             for filename in sorted(filenames):
                 if not filename.lower().endswith('.md'):
                     continue
-                yield (current_root / filename).resolve()
+                candidate = current_root / filename
+                resolved = _resolve_within_root(candidate, vault_root)
+                if resolved is None:
+                    LOGGER.warning('Skipping Markdown file resolving outside vault root: %s', candidate)
+                    continue
+                yield resolved
 
     def scan_vault(self) -> list[Path]:
         return list(self.iter_vault_files() or [])
@@ -356,12 +367,13 @@ class OmniClipService:
     def _scan_manifest_signature_and_count(self) -> tuple[str, int]:
         digest = hashlib.sha1()
         total = 0
+        vault_root = self.config.vault_dir.resolve()
         for path in self.iter_vault_files() or []:
             try:
+                relative = path.relative_to(vault_root).as_posix()
                 stat = path.stat()
-            except OSError:
+            except (OSError, ValueError):
                 continue
-            relative = path.relative_to(self.config.vault_dir).as_posix()
             digest.update(relative.encode('utf-8', errors='ignore'))
             digest.update(b'\0')
             digest.update(f"{stat.st_mtime_ns}:{stat.st_size}".encode('ascii', errors='ignore'))
@@ -631,14 +643,15 @@ class OmniClipService:
         watchdog_thread.start()
 
         try:
+            vault_root = self.config.vault_dir.resolve()
             for index, path in enumerate(self.iter_vault_files() or [], start=1):
                 _wait_for_worker_controls(pause_event, cancel_event)
                 if index <= indexing_cursor:
                     continue
-                relative_path = path.relative_to(self.config.vault_dir).as_posix()
                 try:
-                    parsed = parse_markdown_file(self.config.vault_dir, path)
-                except OSError:
+                    relative_path = path.relative_to(vault_root).as_posix()
+                    parsed = parse_markdown_file(vault_root, path)
+                except (OSError, ValueError):
                     skipped_count += 1
                 else:
                     duplicate_block_ids += len(self.store.replace_file(parsed))
@@ -2541,14 +2554,16 @@ class OmniClipService:
             errors.append(str(exc))
 
         try:
-            for root, dirnames, filenames in os.walk(vault_dir, topdown=True, onerror=onerror):
+            vault_root = vault_dir.resolve()
+            for root, dirnames, filenames in os.walk(vault_root, topdown=True, onerror=onerror):
                 _wait_for_worker_controls(None, cancel_event)
                 current_root = Path(root)
                 dirnames[:] = [
                     name
                     for name in dirnames
-                    if not is_ignored_vault_relative_path(
-                        (current_root / name).relative_to(vault_dir),
+                    if not (current_root / name).is_symlink()
+                    and not is_ignored_vault_relative_path(
+                        (current_root / name).relative_to(vault_root),
                         ignore,
                     )
                 ]
@@ -2556,13 +2571,18 @@ class OmniClipService:
                     _wait_for_worker_controls(None, cancel_event)
                     if not filename.lower().endswith('.md'):
                         continue
-                    absolute_path = (current_root / filename).resolve()
+                    candidate = current_root / filename
+                    absolute_path = _resolve_within_root(candidate, vault_root)
+                    if absolute_path is None:
+                        LOGGER.warning('Skipping Markdown file resolving outside vault root during snapshot: %s', candidate)
+                        continue
                     try:
                         stat = absolute_path.stat()
-                    except OSError as exc:
+                        relative_key = absolute_path.relative_to(vault_root).as_posix()
+                    except (OSError, ValueError) as exc:
                         errors.append(f'{absolute_path}: {exc}')
                         continue
-                    snapshot[absolute_path.relative_to(vault_dir).as_posix()] = (stat.st_mtime, stat.st_size)
+                    snapshot[relative_key] = (stat.st_mtime, stat.st_size)
         except OSError as exc:
             return None, str(exc)
         if errors:
@@ -3537,11 +3557,25 @@ def _should_skip_property(key: str) -> bool:
     return key.strip().lower() in LOGSEQ_HIDDEN_PROPERTIES
 
 
+def _resolve_within_root(candidate: Path, root: Path) -> Path | None:
+    try:
+        root_resolved = root.resolve()
+        target = candidate.resolve()
+        if not target.is_relative_to(root_resolved):
+            return None
+        return target
+    except (OSError, ValueError):
+        return None
+
+
 def _load_source_lines(vault_dir: Path, source_path: str, file_cache: dict[str, list[str]]) -> list[str]:
     cached = file_cache.get(source_path)
     if cached is not None:
         return cached
-    absolute_path = (vault_dir / source_path).resolve()
+    absolute_path = _resolve_within_root(vault_dir / source_path, vault_dir)
+    if absolute_path is None:
+        file_cache[source_path] = []
+        return []
     try:
         lines = absolute_path.read_text(encoding='utf-8', errors='ignore').splitlines()
     except OSError:

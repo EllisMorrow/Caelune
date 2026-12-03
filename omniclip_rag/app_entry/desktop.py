@@ -56,9 +56,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--probe-kind', default='')
     parser.add_argument('--query-worker', action='store_true')
     parser.add_argument('--watch-reindex-worker', action='store_true')
+    parser.add_argument('--pdf-parse-worker', action='store_true')
+    parser.add_argument('--worker-port', type=int, default=0)
     parser.add_argument('--request', default='')
     parser.add_argument('--progress', default='')
     args, _unknown = parser.parse_known_args(argv)
+    if bool(args.pdf_parse_worker):
+        from ..extensions.parsers.pdf import run_pdf_parse_worker
+
+        return run_pdf_parse_worker(worker_port=int(args.worker_port or 0))
     if bool(args.runtime_probe_worker):
         from ..startup_prewarm import run_runtime_probe_worker
 
@@ -407,6 +413,60 @@ def _probe_download_repo(repo_id: str, *, download_source: str, emit) -> None:
         emit(f'仓库元数据预检失败，但会继续尝试下载：{exc.__class__.__name__}: {exc}')
 
 
+def download_target_lock_path(target_dir: Path) -> Path:
+    resolved = Path(target_dir).expanduser().resolve()
+    return resolved.parent / f'.{resolved.name}.download.lock'
+
+
+def acquire_download_target_lock(target_dir: Path) -> int | None:
+    lock_path = download_target_lock_path(target_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def release_download_target_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def is_download_target_locked(target_dir: Path) -> bool:
+    lock_path = download_target_lock_path(target_dir)
+    if not lock_path.exists():
+        return False
+    fd = acquire_download_target_lock(target_dir)
+    if fd is None:
+        return True
+    release_download_target_lock(fd)
+    return False
+
+
 def run_download_worker(
     *,
     download_kind: str,
@@ -436,7 +496,11 @@ def run_download_worker(
     result_target = Path(str(result_path or '')).expanduser().resolve() if str(result_path or '').strip() else None
     stdio_streams = _ensure_download_worker_stdio(log_target)
     emit = _download_worker_logger(log_target)
+    target_lock_fd: int | None = None
     try:
+        target_lock_fd = acquire_download_target_lock(target)
+        if target_lock_fd is None:
+            raise RuntimeError(f'Another download worker is already active for target directory: {target}')
         if pid_target is not None:
             pid_target.parent.mkdir(parents=True, exist_ok=True)
             pid_target.write_text(str(os.getpid()), encoding='utf-8')
@@ -544,6 +608,7 @@ def run_download_worker(
         )
         return 1
     finally:
+        release_download_target_lock(target_lock_fd)
         for stream in stdio_streams:
             try:
                 stream.flush()

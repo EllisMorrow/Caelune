@@ -3391,7 +3391,11 @@ def _distance_to_score(distance: float) -> float:
 
 def _normalize_model_dir_name(model_name: str) -> str:
     normalized = re.sub(r"[^A-Za-z0-9._-]+", "__", (model_name or "").strip())
-    return normalized or "model"
+    normalized = re.sub(r"\.{2,}", "__", normalized)
+    normalized = normalized.strip(".-")
+    if not normalized or normalized in {".", ".."}:
+        return "model"
+    return normalized
 
 
 def _powershell_literal(value: str | Path) -> str:
@@ -3922,24 +3926,37 @@ def _detect_nvidia_gpus() -> list[str]:
         try:
             import ctypes
             nvml = ctypes.WinDLL(r"C:\Windows\System32\nvml.dll")
+            nvml.nvmlInit_v2.argtypes = []
             nvml.nvmlInit_v2.restype = ctypes.c_int
+            nvml.nvmlDeviceGetCount_v2.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+            nvml.nvmlDeviceGetCount_v2.restype = ctypes.c_int
+            nvml.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            nvml.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            nvml.nvmlDeviceGetName.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+            nvml.nvmlDeviceGetName.restype = ctypes.c_int
+            nvml.nvmlShutdown.argtypes = []
+            nvml.nvmlShutdown.restype = ctypes.c_int
             if nvml.nvmlInit_v2() != 0:
                 return []
-            
-            count = ctypes.c_uint()
-            nvml.nvmlDeviceGetCount_v2(ctypes.byref(count))
-            
-            names = []
-            for i in range(count.value):
-                handle = ctypes.c_void_p()
-                nvml.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(handle))
-                
-                name_buf = ctypes.create_string_buffer(256)
-                nvml.nvmlDeviceGetName(handle, name_buf, 256)
-                names.append(name_buf.value.decode('utf-8', errors='replace'))
-                
-            nvml.nvmlShutdown()
-            return names
+            try:
+                count = ctypes.c_uint()
+                if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+                    return []
+                names = []
+                for i in range(count.value):
+                    handle = ctypes.c_void_p()
+                    if nvml.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(handle)) != 0 or not handle.value:
+                        continue
+                    name_buf = ctypes.create_string_buffer(256)
+                    if nvml.nvmlDeviceGetName(handle, name_buf, 256) != 0:
+                        continue
+                    names.append(name_buf.value.decode('utf-8', errors='replace'))
+                return names
+            finally:
+                try:
+                    nvml.nvmlShutdown()
+                except Exception:
+                    pass
         except Exception:
             # Fallback to safe but empty if NVML fails (better than crash)
             return []

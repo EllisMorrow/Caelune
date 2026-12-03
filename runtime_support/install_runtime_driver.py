@@ -5,9 +5,11 @@ import hashlib
 import importlib
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -99,42 +101,61 @@ def _run_live(
         env=_merged_env(env),
     )
     lines: list[str] = []
+    line_queue: queue.Queue[str | None] = queue.Queue()
+
+    def _pump_stdout() -> None:
+        try:
+            if process.stdout is not None:
+                for line in iter(process.stdout.readline, ''):
+                    line_queue.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            line_queue.put(None)
+
+    reader = threading.Thread(target=_pump_stdout, daemon=True)
+    reader.start()
+
     started_at = time.monotonic()
     last_output_at = started_at
     last_heartbeat_at = started_at
+    eof_reached = False
     try:
         while True:
-            if process.stdout is None:
-                break
-            line = process.stdout.readline()
-            if line:
+            try:
+                item = line_queue.get(timeout=0.2)
+            except queue.Empty:
+                item = ''
+            if item is None:
+                eof_reached = True
+            elif item:
                 last_output_at = time.monotonic()
-                lines.append(line)
-                text = line.rstrip()
+                lines.append(item)
+                text = item.rstrip()
                 if text:
                     _print(text)
                 continue
-            if process.poll() is not None:
-                break
+
             now = time.monotonic()
+            if eof_reached and process.poll() is not None:
+                break
             if heartbeat_message and now - last_output_at >= 5 and now - last_heartbeat_at >= 5:
                 _print(heartbeat_message)
                 last_heartbeat_at = now
             if now - started_at > timeout:
                 process.kill()
+                process.wait(timeout=5)
                 raise TimeoutError(f'Command timed out after {timeout} seconds: {" ".join(args)}')
-            time.sleep(0.2)
-        if process.stdout is not None:
-            remaining = process.stdout.read()
-            if remaining:
-                lines.append(remaining)
-                for extra_line in remaining.splitlines():
-                    if extra_line.strip():
-                        _print(extra_line)
+            if eof_reached and process.poll() is None:
+                process.wait(timeout=max(0.1, min(1.0, timeout - (now - started_at))))
         return subprocess.CompletedProcess(args, process.returncode or 0, ''.join(lines), '')
     finally:
         if process.stdout is not None:
-            process.stdout.close()
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        reader.join(timeout=1.0)
 
 
 def _ensure_pip() -> None:
@@ -159,6 +180,15 @@ def _load_manifest(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _is_strictly_under(candidate: Path, root: Path) -> bool:
+    try:
+        root_resolved = root.resolve()
+        candidate_resolved = candidate.resolve()
+        return candidate_resolved != root_resolved and candidate_resolved.is_relative_to(root_resolved)
+    except (OSError, ValueError):
+        return False
+
+
 def _registered_component_root(runtime_root: Path, component_name: str) -> Path | None:
     registry_path = runtime_root / '_runtime_components.json'
     if registry_path.exists():
@@ -173,7 +203,7 @@ def _registered_component_root(runtime_root: Path, component_name: str) -> Path 
                 candidate = Path(raw_path)
                 if not candidate.is_absolute():
                     candidate = runtime_root / candidate
-                if candidate.exists() and candidate.is_dir():
+                if _is_strictly_under(candidate, runtime_root) and candidate.exists() and candidate.is_dir():
                     return candidate.resolve()
 
     components_root = runtime_root / 'components'
@@ -238,9 +268,11 @@ def _clone_runtime_payload(source_root: Path, payload_target: Path) -> None:
 def _clear_payload_patterns(payload_target: Path, patterns: list[str]) -> None:
     for raw_pattern in patterns:
         pattern = str(raw_pattern or '').strip()
-        if not pattern:
+        if not pattern or '..' in pattern or '/' in pattern or '\\' in pattern:
             continue
         for candidate in list(payload_target.glob(pattern)):
+            if not _is_strictly_under(candidate, payload_target):
+                continue
             if candidate.is_dir():
                 shutil.rmtree(candidate, ignore_errors=False)
             else:

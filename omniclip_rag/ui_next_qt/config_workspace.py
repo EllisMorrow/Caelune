@@ -1,4 +1,5 @@
 from __future__ import annotations
+import ctypes
 import json
 import os
 import stat
@@ -14,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from PySide6 import QtCore, QtGui, QtWidgets
+from .. import runtime_layout as runtime_layout_mod
 from ..app_logging import LOG_BACKUP_COUNT, configure_file_logging
 from ..build_control import ResourceSample, format_resource_sample, normalize_build_resource_profile
 from ..config import (
@@ -75,6 +77,7 @@ from .tika_format_dialog import TikaFormatDialog
 from .workers import FunctionWorker, ProgressFunctionWorker, RuntimeProbeWorker, ServiceTaskWorker, WatchWorker
 REPO_URL = 'https://github.com/EllisMorrow/Caelune'
 LOGGER = logging.getLogger(__name__)
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
 
 
 def _build_extension_source_summaries_payload(
@@ -133,6 +136,7 @@ class _DownloadTaskState:
     success_payload_builder: Any
     launcher_process: subprocess.Popen | None = None
     worker_pid: int | None = None
+    worker_job_handle: int | None = None
     log_offset: int = 0
     last_log_size: int = 0
     last_target_bytes: int = 0
@@ -142,6 +146,305 @@ class _DownloadTaskState:
     last_sample_at: float = 0.0
     started_at: float = 0.0
     source_switched: bool = False
+
+
+def _download_worker_kernel32():
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    return kernel32
+
+
+class _WindowsJobBoundProcess:
+    """Minimal Popen-compatible process wrapper spawned suspended into a JobObject."""
+
+    def __init__(self, proc_handle: int, pid: int, job_handle: int) -> None:
+        self._handle = int(proc_handle)
+        self.pid = int(pid)
+        self.job_handle = int(job_handle)
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        if not self._handle:
+            return self.returncode
+        import _winapi
+
+        if _winapi.WaitForSingleObject(self._handle, 0) == _winapi.WAIT_OBJECT_0:
+            self.returncode = _winapi.GetExitCodeProcess(self._handle)
+            self._close_handle()
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        import _winapi
+
+        timeout_ms = _winapi.INFINITE if timeout is None else max(0, int(float(timeout) * 1000))
+        result = _winapi.WaitForSingleObject(self._handle, timeout_ms)
+        if result == _winapi.WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired(cmd=f'pid:{self.pid}', timeout=timeout or 0)
+        self.returncode = _winapi.GetExitCodeProcess(self._handle)
+        self._close_handle()
+        return self.returncode
+
+    def terminate(self) -> None:
+        if self.poll() is not None:
+            return
+        if self._handle:
+            import _winapi
+
+            try:
+                _winapi.TerminateProcess(self._handle, 1)
+            except OSError:
+                pass
+
+    def kill(self) -> None:
+        self.terminate()
+
+    def _close_handle(self) -> None:
+        if self._handle:
+            import _winapi
+
+            try:
+                _winapi.CloseHandle(self._handle)
+            except OSError:
+                pass
+            self._handle = 0
+
+    def __del__(self) -> None:
+        self._close_handle()
+
+
+def _spawn_download_process_in_job(
+    command: list[str],
+    *,
+    cwd: str | None = None,
+    creationflags: int = 0,
+) -> _WindowsJobBoundProcess:
+    """Spawn a Windows process suspended, bind it to an unnamed JobObject, then resume.
+
+    Binding before ResumeThread eliminates any race where a shell or venv shim
+    spawns child workers before JobObject assignment completes.
+    """
+    import _winapi
+
+    create_suspended = 0x00000004
+    kernel32 = _download_worker_kernel32()
+    invalid_handle = ctypes.c_void_p(-1).value
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle or job_handle == invalid_handle:
+        raise OSError('Failed to create Windows JobObject for download worker.')
+
+    hp = 0
+    ht = 0
+    try:
+        hp, ht, pid, _tid = _winapi.CreateProcess(
+            None,
+            subprocess.list2cmdline([str(part) for part in command]),
+            None,
+            None,
+            0,
+            int(creationflags) | create_suspended,
+            None,
+            cwd,
+            subprocess.STARTUPINFO(),
+        )
+        assigned = bool(
+            kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(int(job_handle)),
+                ctypes.c_void_p(int(hp)),
+            )
+        )
+        if not assigned:
+            raise OSError('Failed to bind suspended download worker process to Windows JobObject.')
+        resumed = int(kernel32.ResumeThread(ctypes.c_void_p(int(ht))))
+        if resumed == 0xFFFFFFFF:
+            raise OSError('Failed to resume download worker primary thread after JobObject binding.')
+        _winapi.CloseHandle(ht)
+        ht = 0
+        proc = _WindowsJobBoundProcess(hp, pid, int(job_handle))
+        hp = 0
+        job_handle = 0
+        return proc
+    except Exception:
+        if hp:
+            try:
+                _winapi.TerminateProcess(hp, 1)
+            except OSError:
+                pass
+            try:
+                _winapi.CloseHandle(hp)
+            except OSError:
+                pass
+        if ht:
+            try:
+                _winapi.CloseHandle(ht)
+            except OSError:
+                pass
+        if job_handle:
+            try:
+                kernel32.CloseHandle(ctypes.c_void_p(int(job_handle)))
+            except Exception:
+                pass
+        raise
+
+
+def _job_object_active_processes(job_handle: int) -> int | None:
+    if os.name != 'nt' or not job_handle:
+        return None
+    from ctypes import wintypes
+
+    class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ('TotalUserTime', ctypes.c_int64),
+            ('TotalKernelTime', ctypes.c_int64),
+            ('ThisPeriodTotalUserTime', ctypes.c_int64),
+            ('ThisPeriodTotalKernelTime', ctypes.c_int64),
+            ('TotalPageFaultCount', wintypes.DWORD),
+            ('TotalProcesses', wintypes.DWORD),
+            ('ActiveProcesses', wintypes.DWORD),
+            ('TotalTerminatedProcesses', wintypes.DWORD),
+        ]
+
+    kernel32 = _download_worker_kernel32()
+    info = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+    # JobObjectBasicAccountingInformation = 1
+    if not kernel32.QueryInformationJobObject(
+        ctypes.c_void_p(int(job_handle)),
+        1,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+        None,
+    ):
+        return None
+    return int(info.ActiveProcesses)
+
+
+def _assign_download_worker_job(proc: subprocess.Popen) -> int | None:
+    """Bind the launched terminal/worker tree to an unnamed JobObject on Windows.
+
+    Intentionally avoids JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the handle
+    on completion preserves the `-NoExit` PowerShell progress window.
+    """
+    if os.name != 'nt' or proc is None:
+        return None
+    try:
+        kernel32 = _download_worker_kernel32()
+        invalid_handle = ctypes.c_void_p(-1).value
+        job_handle = kernel32.CreateJobObjectW(None, None)
+        if not job_handle or job_handle == invalid_handle:
+            return None
+        raw_handle = int(getattr(proc, '_handle', 0) or 0)
+        opened_proc_handle = None
+        target_proc_handle = raw_handle
+        if not target_proc_handle:
+            pid = int(getattr(proc, 'pid', 0) or 0)
+            if pid > 0:
+                opened_proc_handle = kernel32.OpenProcess(0x0101, False, pid)
+                if opened_proc_handle and opened_proc_handle != invalid_handle:
+                    target_proc_handle = int(opened_proc_handle)
+        try:
+            if not target_proc_handle or not kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(job_handle),
+                ctypes.c_void_p(target_proc_handle),
+            ):
+                kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+                return None
+            return int(job_handle)
+        finally:
+            if opened_proc_handle and opened_proc_handle != invalid_handle:
+                kernel32.CloseHandle(ctypes.c_void_p(opened_proc_handle))
+    except Exception:
+        return None
+
+
+def _close_download_worker_job(job_handle: int | None) -> None:
+    if os.name != 'nt' or not job_handle:
+        return
+    try:
+        kernel32 = _download_worker_kernel32()
+        kernel32.CloseHandle(ctypes.c_void_p(int(job_handle)))
+    except Exception:
+        return
+
+
+def _terminate_download_worker_job(job_handle: int | None, *, wait_timeout: float = 5.0) -> bool:
+    if os.name != 'nt' or not job_handle:
+        return False
+    kernel32 = _download_worker_kernel32()
+    try:
+        terminated = bool(kernel32.TerminateJobObject(ctypes.c_void_p(int(job_handle)), 1))
+        if not terminated:
+            return False
+        deadline = time.monotonic() + max(0.1, float(wait_timeout))
+        while True:
+            active = _job_object_active_processes(int(job_handle))
+            if active == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+    except Exception:
+        return False
+    finally:
+        try:
+            kernel32.CloseHandle(ctypes.c_void_p(int(job_handle)))
+        except Exception:
+            pass
+
+
+def _is_windows_pid_alive(pid: int, *, job_handle: int | None = None) -> bool:
+    if os.name != 'nt' or int(pid or 0) <= 0:
+        return False
+    from ctypes import wintypes
+
+    kernel32 = _download_worker_kernel32()
+    invalid_handle = ctypes.c_void_p(-1).value
+    # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h_proc = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not h_proc or h_proc == invalid_handle:
+        return False
+    try:
+        if job_handle:
+            in_job = wintypes.BOOL(False)
+            if not kernel32.IsProcessInJob(
+                ctypes.c_void_p(h_proc),
+                ctypes.c_void_p(int(job_handle)),
+                ctypes.byref(in_job),
+            ) or not in_job.value:
+                return False
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(ctypes.c_void_p(h_proc), ctypes.byref(exit_code)):
+            return False
+        return int(exit_code.value) == 259
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(h_proc))
 
 
 class _StartupActivityFilter(QtCore.QObject):
@@ -3115,60 +3418,78 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 patterns.append('_runtime_bootstrap.json')
         patterns = list(dict.fromkeys(patterns))
         components_root = runtime_dir / 'components'
-        component_targets: list[Path] = []
-        if component_id == 'all':
-            if components_root.exists():
-                component_targets.append(components_root)
-            registry_path = runtime_layout.runtime_component_registry_path(runtime_dir)
-            if registry_path.exists():
-                component_targets.append(registry_path)
-        else:
-            aliases = {lookup_component_id}
-            if lookup_component_id == 'semantic-core':
-                aliases.update({'compute-core', 'model-stack', 'gpu-acceleration'})
-            for alias in aliases:
-                for registered_root in runtime_layout.clear_runtime_component_registry(runtime_dir, alias):
-                    if registered_root.exists():
-                        component_targets.append(registered_root)
-                if components_root.exists():
-                    for candidate in components_root.glob(f'{runtime_layout.normalize_runtime_component_id(alias)}*'):
-                        component_targets.append(candidate)
-        seen_component_targets: list[Path] = []
-        for target_dir in component_targets:
-            resolved = target_dir.resolve() if target_dir.exists() else target_dir
-            if resolved in seen_component_targets:
-                continue
-            seen_component_targets.append(resolved)
-            try:
-                if target_dir.is_dir():
-                    shutil.rmtree(target_dir, ignore_errors=False)
+        try:
+            with runtime_layout_mod.runtime_update_lock(runtime_dir, timeout=15.0):
+                component_targets: list[Path] = []
+                if component_id == 'all':
+                    if components_root.exists():
+                        component_targets.append(components_root)
+                    registry_path = runtime_layout_mod.runtime_component_registry_path(runtime_dir)
+                    if registry_path.exists():
+                        component_targets.append(registry_path)
                 else:
-                    target_dir.unlink(missing_ok=True)
-            except OSError as exc:
-                LOGGER.warning('Failed to clear runtime component %s: %s', target_dir, exc)
-        for pattern in patterns:
-            for entry in runtime_dir.glob(pattern):
-                try:
-                    if entry.is_dir():
-                        shutil.rmtree(entry, ignore_errors=False)
-                    else:
-                        entry.unlink(missing_ok=True)
-                except OSError as exc:
-                    LOGGER.warning('Failed to clear runtime artifact %s: %s', entry, exc)
-        pending_root = runtime_dir / '.pending'
-        if component_id == 'all':
-            if pending_root.exists():
-                shutil.rmtree(pending_root, ignore_errors=True)
-            if components_root.exists():
-                shutil.rmtree(components_root, ignore_errors=True)
-        else:
-            aliases = {lookup_component_id}
-            if lookup_component_id == 'semantic-core':
-                aliases.update({'compute-core', 'model-stack', 'gpu-acceleration'})
-            for alias in aliases:
-                pending_dir = pending_root / alias
-                if pending_dir.exists():
-                    shutil.rmtree(pending_dir, ignore_errors=True)
+                    aliases = {lookup_component_id}
+                    if lookup_component_id == 'semantic-core':
+                        aliases.update({'compute-core', 'model-stack', 'gpu-acceleration'})
+                    for alias in aliases:
+                        for registered_root in runtime_layout_mod.clear_runtime_component_registry(runtime_dir, alias):
+                            if registered_root.exists():
+                                component_targets.append(registered_root)
+                        if components_root.exists():
+                            for candidate in components_root.glob(f'{runtime_layout_mod.normalize_runtime_component_id(alias)}*'):
+                                component_targets.append(candidate)
+                runtime_root_resolved = runtime_dir.resolve()
+                seen_component_targets: list[Path] = []
+                for target_dir in component_targets:
+                    resolved = target_dir.resolve() if target_dir.exists() else target_dir.resolve(strict=False)
+                    if resolved == runtime_root_resolved or not resolved.is_relative_to(runtime_root_resolved):
+                        LOGGER.warning('Blocked clearing out-of-root runtime component target: %s', target_dir)
+                        continue
+                    if resolved in seen_component_targets:
+                        continue
+                    seen_component_targets.append(resolved)
+                    try:
+                        if target_dir.is_dir():
+                            shutil.rmtree(target_dir, ignore_errors=False)
+                        else:
+                            target_dir.unlink(missing_ok=True)
+                    except OSError as exc:
+                        LOGGER.warning('Failed to clear runtime component %s: %s', target_dir, exc)
+                for pattern in patterns:
+                    if '..' in str(pattern) or '/' in str(pattern) or '\\' in str(pattern):
+                        continue
+                    for entry in runtime_dir.glob(pattern):
+                        if entry.name in runtime_layout_mod._RUNTIME_RESERVED_NAMES:
+                            continue
+                        resolved_entry = entry.resolve()
+                        if resolved_entry == runtime_root_resolved or not resolved_entry.is_relative_to(runtime_root_resolved):
+                            LOGGER.warning('Blocked clearing out-of-root runtime artifact: %s', entry)
+                            continue
+                        try:
+                            if entry.is_dir():
+                                shutil.rmtree(entry, ignore_errors=False)
+                            else:
+                                entry.unlink(missing_ok=True)
+                        except OSError as exc:
+                            LOGGER.warning('Failed to clear runtime artifact %s: %s', entry, exc)
+                pending_root = runtime_dir / '.pending'
+                if component_id == 'all':
+                    if pending_root.exists():
+                        shutil.rmtree(pending_root, ignore_errors=True)
+                    if components_root.exists():
+                        shutil.rmtree(components_root, ignore_errors=True)
+                else:
+                    aliases = {lookup_component_id}
+                    if lookup_component_id == 'semantic-core':
+                        aliases.update({'compute-core', 'model-stack', 'gpu-acceleration'})
+                    for alias in aliases:
+                        pending_dir = pending_root / alias
+                        if pending_dir.exists():
+                            shutil.rmtree(pending_dir, ignore_errors=True)
+        except TimeoutError as exc:
+            LOGGER.warning('Timed out waiting for runtime update lock while clearing %s: %s', component_id, exc)
+            QtWidgets.QMessageBox.warning(self, self._tr('runtime_clear_title'), str(exc))
+            return
         self._refresh_runtime_management_ui(force_refresh=True)
         self._refresh_device_options(detect_acceleration(force_refresh=True))
         self.statusMessageChanged.emit(self._tr('runtime_clear_done', component=component_name))
@@ -5307,12 +5628,19 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 "Get-Content -LiteralPath $logPath -Encoding UTF8 -Tail 20 -Wait"
             )
         creationflags = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)
+        use_windows_job_spawn = os.name == 'nt' and subprocess.Popen is _REAL_SUBPROCESS_POPEN
         if not powershell:
             if not worker_command:
                 self._append_log(self._tr('download_terminal_unavailable', path=str(log_path)))
                 return None
             self._append_log(self._tr('download_terminal_unavailable', path=str(log_path)))
             try:
+                if use_windows_job_spawn:
+                    return _spawn_download_process_in_job(
+                        worker_command,
+                        cwd=str(Path.cwd()),
+                        creationflags=creationflags,
+                    )
                 return subprocess.Popen(
                     worker_command,
                     cwd=str(Path.cwd()),
@@ -5322,8 +5650,15 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 self._append_log(self._tr('download_terminal_launch_failed', error=str(exc), path=str(log_path)), focus_log=True)
                 return None
         try:
+            command = [powershell, '-NoExit', '-Command', script]
+            if worker_command and use_windows_job_spawn:
+                return _spawn_download_process_in_job(
+                    command,
+                    cwd=str(Path.cwd()),
+                    creationflags=creationflags,
+                )
             return subprocess.Popen(
-                [powershell, '-NoExit', '-Command', script],
+                command,
                 cwd=str(Path.cwd()),
                 creationflags=creationflags,
             )
@@ -5427,45 +5762,93 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _is_download_worker_alive(self, pid: int) -> bool:
         if int(pid or 0) <= 0:
             return False
+        state = getattr(self, '_download_task_state', None)
+        if (
+            state is not None
+            and state.launcher_process is not None
+            and getattr(state.launcher_process, 'pid', None) == int(pid)
+        ):
+            return state.launcher_process.poll() is None
         if os.name != 'nt':
             try:
                 os.kill(int(pid), 0)
             except OSError:
                 return False
             return True
-        try:
-            create_no_window = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            completed = subprocess.run(
-                ['tasklist', '/FI', f'PID eq {int(pid)}'],
-                check=False,
-                capture_output=True,
-                text=True,
-                creationflags=create_no_window,
-            )
-        except Exception:
-            return True
-        return str(int(pid)) in str(completed.stdout or '')
+        job_handle = state.worker_job_handle if state is not None else None
+        return _is_windows_pid_alive(int(pid), job_handle=job_handle)
 
-    def _terminate_download_worker(self, state: _DownloadTaskState) -> None:
-        pid = self._read_download_worker_pid(state)
-        if not pid:
-            return
-        try:
-            create_no_window = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            subprocess.run(
-                ['taskkill', '/PID', str(pid), '/T', '/F'],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=create_no_window,
-            )
-        except Exception:
+    def _terminate_download_worker(self, state: _DownloadTaskState) -> bool:
+        if os.name == 'nt':
+            job_handle = getattr(state, 'worker_job_handle', None)
+            if job_handle:
+                stopped = _terminate_download_worker_job(job_handle)
+                state.worker_job_handle = None
+                launcher = getattr(state, 'launcher_process', None)
+                if launcher is not None and launcher.poll() is None:
+                    try:
+                        launcher.wait(timeout=1.0)
+                    except Exception:
+                        stopped = False
+                if not stopped:
+                    LOGGER.warning('Failed to confirm termination of download worker JobObject.')
+                return stopped
+
+            worker_pid = self._read_download_worker_pid(state)
+            launcher = getattr(state, 'launcher_process', None)
+            launcher_stopped = True
+            if launcher is not None:
+                try:
+                    if launcher.poll() is None:
+                        launcher.terminate()
+                        try:
+                            launcher.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            launcher.kill()
+                            launcher.wait(timeout=2.0)
+                    launcher_stopped = launcher.poll() is not None
+                except Exception:
+                    LOGGER.warning('Failed to terminate download launcher process via handle.')
+                    launcher_stopped = False
+
+            launcher_pid = getattr(launcher, 'pid', None) if launcher is not None else None
+            if worker_pid and int(worker_pid) != launcher_pid and _is_windows_pid_alive(int(worker_pid)):
+                LOGGER.warning(
+                    'Skipped terminating unverified download worker PID %s without an owned JobObject or process handle.',
+                    worker_pid,
+                )
+                return False
+            return launcher_stopped
+
+        worker_pid = self._read_download_worker_pid(state)
+        launcher = getattr(state, 'launcher_process', None)
+        launcher_stopped = True
+        if launcher is not None:
             try:
-                os.kill(pid, 9)
+                if launcher.poll() is None:
+                    launcher.terminate()
+                    try:
+                        launcher.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        launcher.kill()
+                        launcher.wait(timeout=2.0)
+                launcher_stopped = launcher.poll() is not None
             except Exception:
-                return
+                launcher_stopped = False
+        launcher_pid = getattr(launcher, 'pid', None) if launcher is not None else None
+        if worker_pid and int(worker_pid) != launcher_pid:
+            try:
+                os.kill(int(worker_pid), 0)
+            except OSError:
+                pass
+            else:
+                return False
+        return launcher_stopped
 
     def _launch_download_worker_for_state(self, state: _DownloadTaskState) -> bool:
+        if state.worker_job_handle:
+            _close_download_worker_job(state.worker_job_handle)
+            state.worker_job_handle = None
         self._clear_download_sidecar_files(state.pid_path, state.result_path)
         worker_command = self._build_download_worker_command(
             kind=state.kind,
@@ -5488,6 +5871,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
         now = time.monotonic()
         state.launcher_process = launcher
         state.worker_pid = None
+        bound_job = getattr(launcher, 'job_handle', None)
+        state.worker_job_handle = int(bound_job) if bound_job else _assign_download_worker_job(launcher)
         state.log_offset = state.log_path.stat().st_size if state.log_path.exists() else 0
         state.last_log_size = state.log_offset
         state.last_target_bytes = self._directory_bytes(state.target_dir)
@@ -5534,6 +5919,9 @@ class ConfigWorkspace(QtWidgets.QWidget):
 
     def _reset_download_task_state(self) -> _DownloadTaskState | None:
         state = self._download_task_state
+        if state is not None and state.worker_job_handle:
+            _close_download_worker_job(state.worker_job_handle)
+            state.worker_job_handle = None
         self._busy = False
         self._download_monitor_timer.stop()
         self._download_task_state = None
@@ -5582,7 +5970,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
             focus_log=True,
         )
         self.statusMessageChanged.emit(self._tr('status_download_switch_official'))
-        self._terminate_download_worker(state)
+        stopped = self._terminate_download_worker(state)
+        if stopped is False:
+            self._fail_download_task(
+                state,
+                f"{self._tr('download_log_switch_official')} (previous download worker could not be confirmed stopped)",
+            )
+            return
         state.active_source = 'official'
         state.source_switched = True
         if not self._launch_download_worker_for_state(state):
@@ -5662,6 +6056,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
             return
         if self._watch_active:
             QtWidgets.QMessageBox.information(self, self._tr('stop_watch_first_title'), self._tr('stop_watch_first_body'))
+            return
+        from ..app_entry.desktop import is_download_target_locked
+        if is_download_target_locked(Path(target_dir)):
+            QtWidgets.QMessageBox.information(self, self._tr('busy_title'), self._tr('busy_body'))
             return
         try:
             save_config(config, paths)
@@ -7645,8 +8043,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
         except Exception as exc:
             raise RuntimeError(self._tr('delete_path_failed', path=str(target), error=str(exc))) from exc
 
-    def _delete_model_cache_targets(self, targets: list[Path]) -> None:
+    def _delete_model_cache_targets(self, targets: list[Path], *, models_root: Path | None = None) -> None:
+        root_resolved = models_root.resolve() if models_root is not None else None
         for target in targets:
+            if root_resolved is not None:
+                resolved = target.resolve()
+                if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+                    raise RuntimeError(f'Refused to delete path outside models cache root: {target}')
             self._remove_path_tree(target)
 
     def _delete_local_model(self) -> None:
@@ -7682,7 +8085,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             release_process_vector_resources()
             release_process_reranker_resources()
             gc.collect()
-            self._delete_model_cache_targets(targets)
+            self._delete_model_cache_targets(targets, models_root=paths.cache_dir / 'models')
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, self._tr('delete_model_confirm_title'), str(exc))
             self.statusMessageChanged.emit(self._tr('status_failed', label=self._delete_model_button_text()))
@@ -7724,7 +8127,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         try:
             release_process_reranker_resources()
             gc.collect()
-            self._delete_model_cache_targets(targets)
+            self._delete_model_cache_targets(targets, models_root=paths.cache_dir / 'models')
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, self._tr('delete_reranker_confirm_title'), str(exc))
             self.statusMessageChanged.emit(self._tr('status_failed', label=self._delete_reranker_button_text()))

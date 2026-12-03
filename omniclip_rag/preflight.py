@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import threading
@@ -19,6 +20,7 @@ from .vector_index import is_local_model_ready
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
+LOGGER = logging.getLogger(__name__)
 
 
 _PRECHECK_TEXTS = {
@@ -284,16 +286,18 @@ def _scan_vault(
 ) -> list[Path]:
     if not config.vault_path:
         return []
+    vault_root = config.vault_dir.resolve()
     ignore = set(config.ignore_dirs)
     files: list[Path] = []
-    for root, dirnames, filenames in os.walk(config.vault_dir, topdown=True):
+    for root, dirnames, filenames in os.walk(vault_root, topdown=True):
         _wait_for_preflight_controls(pause_event, cancel_event)
         current_root = Path(root)
         dirnames[:] = [
             name
             for name in dirnames
-            if not is_ignored_vault_relative_path(
-                (current_root / name).relative_to(config.vault_dir),
+            if not (current_root / name).is_symlink()
+            and not is_ignored_vault_relative_path(
+                (current_root / name).relative_to(vault_root),
                 ignore,
             )
         ]
@@ -301,13 +305,21 @@ def _scan_vault(
             _wait_for_preflight_controls(pause_event, cancel_event)
             if not filename.lower().endswith('.md'):
                 continue
-            files.append((current_root / filename).resolve())
+            candidate = current_root / filename
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(vault_root):
+                    LOGGER.warning('Preflight skipped Markdown file resolving outside vault root: %s', candidate)
+                    continue
+            except (OSError, ValueError):
+                continue
+            files.append(resolved)
             if on_progress is not None and (len(files) <= 8 or len(files) % 32 == 0):
                 on_progress({
                     'stage': 'preflight_scan',
                     'current': len(files),
                     'total': 0,
-                    'current_path': _safe_relative_path(config.vault_dir, current_root / filename),
+                    'current_path': _safe_relative_path(vault_root, resolved),
                     'overall_percent': 0.0,
                 })
     return sorted(files)

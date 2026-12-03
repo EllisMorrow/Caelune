@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -9,7 +12,7 @@ import site
 import sys
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.request import urlretrieve
 
 
@@ -219,17 +222,52 @@ def _copy_support_files(target: BuildTarget) -> None:
             shutil.copy2(source, destination)
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
 def _download_file(url: str, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     urlretrieve(url, destination)
+
+
+def _safe_zip_member_target(destination_root: Path, info: zipfile.ZipInfo) -> Path:
+    raw_name = str(info.filename or '').replace('\\', '/')
+    if not raw_name or raw_name.startswith('/'):
+        raise RuntimeError(f'Unsafe archive entry path: {info.filename!r}')
+    drive, _ = ntpath.splitdrive(raw_name)
+    if drive:
+        raise RuntimeError(f'Unsafe archive entry drive path: {info.filename!r}')
+    parts = PurePosixPath(raw_name).parts
+    if not parts or any(part in ('', '.', '..') for part in parts):
+        raise RuntimeError(f'Unsafe archive entry traversal path: {info.filename!r}')
+    mode = (int(info.external_attr or 0) >> 16) & 0o170000
+    if mode == 0o120000:
+        raise RuntimeError(f'Symlink entries are not allowed in archive: {info.filename!r}')
+    target = (destination_root / Path(*parts)).resolve()
+    if target != destination_root and not target.is_relative_to(destination_root):
+        raise RuntimeError(f'Archive entry escaped destination directory: {info.filename!r}')
+    return target
 
 
 def _extract_zip(source: Path, destination: Path) -> None:
     if destination.exists():
         _remove_path(destination)
     destination.mkdir(parents=True, exist_ok=True)
+    destination_root = destination.resolve()
     with zipfile.ZipFile(source, 'r') as archive:
-        archive.extractall(destination)
+        for info in archive.infolist():
+            target = _safe_zip_member_target(destination_root, info)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info, 'r') as src, target.open('wb') as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 256)
 
 
 def _prepare_bundled_python(target: BuildTarget) -> None:
@@ -243,16 +281,24 @@ def _prepare_bundled_python(target: BuildTarget) -> None:
         raise RuntimeError(f'Invalid bundled Python metadata: {metadata_path}')
     package_url = str(payload.get('package_url') or '').strip()
     python_relative = str(payload.get('python_executable_relative') or '').strip()
-    if not package_url or not python_relative:
+    expected_sha256 = str(payload.get('package_sha256') or '').strip().lower()
+    if not package_url or not python_relative or not expected_sha256:
         raise RuntimeError(f'Bundled Python metadata is incomplete: {metadata_path}')
     cache_dir = ROOT / 'build' / 'support-cache'
     package_filename = str(payload.get('package_filename') or '').strip() or Path(package_url).name
     archive_path = cache_dir / package_filename
     _download_file(package_url, archive_path)
+    actual_sha256 = _sha256(archive_path)
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
+        archive_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f'Bundled Python checksum mismatch for {package_filename}: '
+            f'expected {expected_sha256}, got {actual_sha256}'
+        )
     bundled_root = target.output_dir / 'runtime_support' / 'python'
     _extract_zip(archive_path, bundled_root)
-    python_exe = bundled_root / python_relative
-    if not python_exe.exists():
+    python_exe = (bundled_root / python_relative).resolve()
+    if not python_exe.is_relative_to(bundled_root.resolve()) or not python_exe.exists():
         raise RuntimeError(f'Bundled Python executable is missing after extraction: {python_exe}')
 
 

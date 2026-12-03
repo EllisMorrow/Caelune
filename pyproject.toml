@@ -1,6 +1,6 @@
 [project]
 name = "caelune"
-version = "0.5.6"
+version = "0.5.7"
 description = "Caelune is a local-first desktop RAG for private Markdown, PDF, and Tika-backed knowledge bases."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -11,7 +11,7 @@ authors = [
 keywords = ["rag", "markdown", "logseq", "sqlite", "lancedb", "desktop"]
 dependencies = [
   "mcp>=1,<2",
-  "pypdf>=5.0.0,<6.0.0",
+  "pypdf>=7.2.0,<8.0.0",
 ]
 
 [project.urls]
