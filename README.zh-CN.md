@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/social-preview.png" alt="Caelune——私人知识，本地检索" width="900" />
+<img src="docs/assets/social-preview.jpg" alt="Caelune——私人知识，本地检索" width="900" />
 
 # Caelune（凯露恩）
 
@@ -15,7 +15,7 @@
 
 [下载 Windows 版](https://github.com/EllisMorrow/Caelune/releases/latest) ·
 [English README](README.md) ·
-[官方网站](https://ellismorrow.github.io/Caelune/) ·
+[官方网站](https://ellismorrow.github.io/Caelune/?lang=zh) ·
 [使用 Wiki](https://github.com/EllisMorrow/Caelune/wiki) ·
 [MCP 接入说明](MCP_SETUP.md)
 
@@ -28,7 +28,7 @@
 桌面版负责管理数据目录、Runtime、模型、知识库建库、热监听、查询和结果查看。可选的 MCP Server 则通过两个只读工具，把同一套检索能力提供给支持 MCP 的 AI 客户端。
 
 <div align="center">
-  <img src="docs/assets/caelune-local-search-flow.png" alt="凯露恩从本地私人文档中检索并排序带来源的结果，用户可直接查看，也可选择性提供给 AI" width="900" />
+  <img src="docs/assets/caelune-local-search-flow.webp" alt="凯露恩从本地私人文档中检索并排序带来源的结果，用户可直接查看，也可选择性提供给 AI" width="900" />
   <br />
   <sub>在本地查询 Markdown、PDF 和其他文档，直接查看带来源的结果，或将选定证据提供给 AI。</sub>
 </div>
@@ -75,6 +75,7 @@
 | `MCP-...-win64.zip` | 手动配置本地 `stdio` MCP 客户端 |
 | `.mcpb` | MCP Registry 或支持 MCPB 的客户端 |
 
+> [!IMPORTANT]
 > MCP 包不会建立或修改知识库。第一次使用必须先通过 Windows 桌面版完成建库。
 
 ## 核心能力
@@ -86,6 +87,7 @@
 - **事件驱动热监听**：只响应真实文件变化，等待可配置的安静时间后再进行增量更新，并使用一次性子进程释放资源。
 - **查询阶段可见**：准备、字面召回、语义召回、融合、重排、结果整理和上下文组装都会显示在查询台。
 - **根据资源自动执行**：Auto 会优先使用可用的 NVIDIA CUDA；Windows Commit、物理内存或显存不足时会安全降级。
+- **沙箱隔离与安全防护**：PDF 预检和解析运行在受内存限制的独立子进程中；Tika/JRE 组件校验哈希并仅在 `127.0.0.1` 校验对端 PID 后传输数据；扫描阶段拦截越界符号链接。
 - **只读 MCP 接口**：AI 客户端可以查看状态和查询，但不能建库、删除数据或修改配置。
 
 ## 隐私边界
@@ -139,7 +141,19 @@ flowchart LR
 
 1. 先用桌面版建立至少一个知识库。
 2. 手动配置 `stdio` 时下载 MCP ZIP；支持 Registry/MCPB 时使用对应发布包。
-3. 在兼容客户端中指向 `Caelune-MCP.exe`。
+3. 在兼容客户端（Claude Desktop、Cursor、Cline、OpenClaw 或 Jan.ai）中指向 `Caelune-MCP.exe`：
+
+```json
+{
+  "mcpServers": {
+    "caelune": {
+      "command": "C:\\Apps\\Caelune\\Caelune-MCP.exe",
+      "args": []
+    }
+  }
+}
+```
+
 4. 客户端可以调用：
    - `omniclip.status`：查看环境是否就绪以及当前检索模式
    - `omniclip.search`：取得带来源标签的检索结果
@@ -148,17 +162,11 @@ flowchart LR
 
 ## 使用文档
 
-### 用户指南
+### 更多 Wiki 指南
 
-| 主题 | 文档 |
-| --- | --- |
-| 安装与第一次建库 | [快速开始](https://github.com/EllisMorrow/Caelune/wiki/Getting-Started) |
-| Runtime、模型、CPU 与 CUDA | [Runtime 与模型](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models) |
-| 知识库与热监听 | [知识库与热监听](https://github.com/EllisMorrow/Caelune/wiki/Knowledge-Bases-and-Live-Watch) |
-| 查询阶段与资源提示 | [查询与资源管理](https://github.com/EllisMorrow/Caelune/wiki/Search-and-Resources) |
-| PDF 与 Tika 来源 | [PDF 与 Tika](https://github.com/EllisMorrow/Caelune/wiki/PDF-and-Tika) |
-| MCP 客户端和工具 | [MCP 接入](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
-| 常见问题 | [故障排查](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
+- [查询与资源管理](https://github.com/EllisMorrow/Caelune/wiki/Search-and-Resources) — 检索阶段与资源提示说明
+- [PDF 与 Tika](https://github.com/EllisMorrow/Caelune/wiki/PDF-and-Tika) — 独立扩展格式索引管线
+- [完整 Wiki 首页](https://github.com/EllisMorrow/Caelune/wiki) — 全部用户指南（常用入口见上方 [按目标选择入口](#按目标选择入口)）
 
 ### 项目参考
 
@@ -194,4 +202,5 @@ python launcher_mcp.py --mcp-selfcheck
 
 仓库级许可和分发说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
+> [!NOTE]
 > 凯露恩及其检索结果不提供任何担保。请核对重要结果、保留资料备份，也不要把检索内容或下游 AI 输出作为医疗、法律、金融、安全关键或其他高风险决策的唯一依据。

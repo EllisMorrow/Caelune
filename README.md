@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/social-preview.png" alt="Caelune — Private knowledge. Local retrieval." width="900" />
+<img src="docs/assets/social-preview.jpg" alt="Caelune — Private knowledge. Local retrieval." width="900" />
 
 # Caelune
 
@@ -28,7 +28,7 @@ Caelune builds searchable indexes from knowledge you already keep on your own co
 The desktop app manages data roots, Runtime components, models, knowledge-base builds, live watch, queries, and result review. The optional MCP server exposes the same retrieval core to MCP-capable AI clients through two read-only tools.
 
 <div align="center">
-  <img src="docs/assets/caelune-local-search-flow.png" alt="Caelune searches private local documents, ranks source-linked results for direct review, and can optionally provide selected evidence to AI" width="900" />
+  <img src="docs/assets/caelune-local-search-flow.webp" alt="Caelune searches private local documents, ranks source-linked results for direct review, and can optionally provide selected evidence to AI" width="900" />
   <br />
   <sub>Search local Markdown, PDF, and other documents, review source-linked results directly, or provide selected evidence to AI.</sub>
 </div>
@@ -75,6 +75,7 @@ Open the [latest release](https://github.com/EllisMorrow/Caelune/releases/latest
 | `MCP-...-win64.zip` | Manual `stdio` setup for an MCP client |
 | `.mcpb` | MCP Registry or MCPB-aware clients |
 
+> [!IMPORTANT]
 > The MCP package does not build or modify knowledge bases. Build the index with the Windows desktop app first.
 
 ## Highlights
@@ -86,6 +87,7 @@ Open the [latest release](https://github.com/EllisMorrow/Caelune/releases/latest
 - **Event-driven live watch** — reacts to real file changes, waits for the configurable quiet period, and performs incremental updates in disposable worker processes.
 - **Visible query stages** — preparing, lexical recall, semantic recall, fusion, reranking, finalization, and context packing remain visible in the Query Console.
 - **Resource-aware execution** — Auto mode prefers a usable NVIDIA CUDA path and falls back safely when Windows Commit, physical memory, or GPU memory is insufficient.
+- **Hardened local parsing** — runs PDF preflight and parsing in memory-capped worker subprocesses, verifies Tika/JRE checksums with `127.0.0.1` peer PID checks, and blocks out-of-root symlink escapes.
 - **Read-only MCP access** — MCP clients can inspect readiness and search, but cannot build indexes, delete data, or change configuration.
 
 ## Privacy boundary
@@ -139,7 +141,19 @@ flowchart LR
 
 1. Build at least one knowledge base with the desktop app.
 2. Download the MCP ZIP for manual `stdio` configuration, or use the Registry/MCPB package.
-3. Point a compatible client at `Caelune-MCP.exe`.
+3. Point a compatible client (Claude Desktop, Cursor, Cline, OpenClaw, or Jan.ai) at `Caelune-MCP.exe`:
+
+```json
+{
+  "mcpServers": {
+    "caelune": {
+      "command": "C:\\Apps\\Caelune\\Caelune-MCP.exe",
+      "args": []
+    }
+  }
+}
+```
+
 4. Let the client call:
    - `omniclip.status` to inspect readiness and active retrieval mode
    - `omniclip.search` to retrieve source-labelled results
@@ -148,17 +162,11 @@ Some clients do not accept local `stdio` servers directly and may require a loca
 
 ## Documentation
 
-### User guides
+### Additional Wiki guides
 
-| Topic | Guide |
-| --- | --- |
-| Installation and first build | [Getting Started](https://github.com/EllisMorrow/Caelune/wiki/Getting-Started) |
-| Runtime, models, CPU, and CUDA | [Runtime and Models](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models) |
-| Knowledge bases and live watch | [Knowledge Bases and Live Watch](https://github.com/EllisMorrow/Caelune/wiki/Knowledge-Bases-and-Live-Watch) |
-| Query stages and resource messages | [Search and Resources](https://github.com/EllisMorrow/Caelune/wiki/Search-and-Resources) |
-| PDF and Tika sources | [PDF and Tika](https://github.com/EllisMorrow/Caelune/wiki/PDF-and-Tika) |
-| MCP clients and tools | [MCP Integration](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
-| Common problems | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
+- [Search and Resources](https://github.com/EllisMorrow/Caelune/wiki/Search-and-Resources) — query stages and resource messages
+- [PDF and Tika](https://github.com/EllisMorrow/Caelune/wiki/PDF-and-Tika) — isolated extension pipelines
+- [Full Wiki index](https://github.com/EllisMorrow/Caelune/wiki) — all user guides (see [Choose your path](#choose-your-path) above for quick links)
 
 ### Project references
 
@@ -194,4 +202,5 @@ Caelune is released under the [MIT License](LICENSE). It relies on open-source p
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the repository-level legal and distribution notices.
 
+> [!NOTE]
 > Caelune and its retrieval results are provided without warranty. Verify important results, maintain backups, and do not use retrieved context or downstream AI output as the sole basis for medical, legal, financial, safety-critical, or other high-stakes decisions.
