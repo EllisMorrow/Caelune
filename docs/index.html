@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,19 +13,42 @@
   <meta property="og:description" content="A local-first Windows search engine for private Markdown, PDF, and Tika-backed documents, with a read-only MCP bridge for AI clients.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://ellismorrow.github.io/Caelune/">
-  <meta property="og:image" content="https://ellismorrow.github.io/Caelune/assets/social-preview.png">
-  <meta property="og:image:width" content="1536">
-  <meta property="og:image:height" content="768">
+  <meta property="og:image" content="https://ellismorrow.github.io/Caelune/assets/social-preview.jpg">
+  <meta property="og:image:width" content="1774">
+  <meta property="og:image:height" content="887">
   <meta property="og:image:alt" content="Caelune app icon with the words Private knowledge. Local retrieval.">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Caelune | Private Knowledge, Local Retrieval">
   <meta name="twitter:description" content="Local-first hybrid retrieval for private notes and documents on Windows.">
-  <meta name="twitter:image" content="https://ellismorrow.github.io/Caelune/assets/social-preview.png">
+  <meta name="twitter:image" content="https://ellismorrow.github.io/Caelune/assets/social-preview.jpg">
 
   <link rel="canonical" href="https://ellismorrow.github.io/Caelune/">
   <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="preload" as="image" href="./assets/caelune-knowledge-universe.jpg" fetchpriority="high">
   <link rel="stylesheet" href="./styles.css">
+
+  <script>
+    (() => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const paramLang = (params.get("lang") || "").toLowerCase();
+        let lang = paramLang.startsWith("zh") ? "zh" : (paramLang.startsWith("en") ? "en" : null);
+        if (!lang) {
+          const saved = window.localStorage.getItem("caelune-site-language")
+            || window.localStorage.getItem("omniclip-site-language");
+          if (saved === "zh" || saved === "en") lang = saved;
+        }
+        if (!lang) {
+          lang = String(navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+        }
+        document.documentElement.dataset.lang = lang;
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      } catch (_err) {
+        // Fallback to default en markup.
+      }
+    })();
+  </script>
 
   <script type="application/ld+json">
     {
@@ -34,6 +57,7 @@
       "name": "Caelune",
       "applicationCategory": "UtilitiesApplication",
       "operatingSystem": "Windows 10, Windows 11",
+      "softwareVersion": "0.5.7",
       "description": "A local-first desktop knowledge retrieval app and read-only MCP server for private Markdown, PDF, and Tika-backed search.",
       "url": "https://ellismorrow.github.io/Caelune/",
       "downloadUrl": "https://github.com/EllisMorrow/Caelune/releases/latest",
@@ -47,7 +71,7 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="Caelune home" data-aria-zh="Caelune 首页">
+      <a class="brand" href="#top" aria-label="Caelune home" data-aria-zh="凯露恩首页">
         <img src="./assets/favicon.svg" alt="" width="38" height="38">
         <span>Caelune</span>
       </a>
@@ -114,381 +138,438 @@
         <path d="M0 51C175 5 306 109 522 66C746 21 856 108 1055 78C1229 52 1322 19 1440 44V120H0Z"></path>
       </svg>
 
-    <section class="signal-strip" aria-label="Core capabilities" data-aria-zh="核心能力">
-      <div class="container signal-grid">
-        <div><strong>Markdown · PDF · Tika</strong><span data-i18n="signal_formats">One search surface</span></div>
-        <div><strong>FTS5 + LanceDB</strong><span data-i18n="signal_hybrid">Hybrid retrieval</span></div>
-        <div><strong>BGE-M3</strong><span data-i18n="signal_models">Local embedding and reranking</span></div>
-        <div><strong>Zero telemetry</strong><span data-i18n="signal_privacy">No usage tracking</span></div>
-      </div>
-    </section>
-
-    <section class="section" id="features">
-      <div class="container">
-        <div class="section-heading">
-          <p class="section-kicker" data-i18n="features_kicker">BUILT FOR PRIVATE KNOWLEDGE</p>
-          <h2 data-i18n="features_title">A retrieval engine, not another chat shell.</h2>
-          <p data-i18n="features_intro">Caelune prepares precise, traceable context. You decide where that context goes next.</p>
-        </div>
-
-        <div class="feature-ledger">
-          <article class="feature-row">
-            <span class="feature-index">01</span>
-            <div class="feature-copy">
-              <h3 data-i18n="feature_hybrid_title">Hybrid retrieval</h3>
-              <p data-i18n="feature_hybrid_body">Exact FTS5 matches and LanceDB semantic candidates are fused, filtered, and optionally reranked.</p>
-            </div>
-            <div class="mini-pipeline" aria-hidden="true">
-              <span>FTS5</span><i>+</i><span>Vector</span><i>→</i><span>Rerank</span>
-            </div>
-          </article>
-
-          <article class="feature-row">
-            <span class="feature-index">02</span>
-            <div class="feature-copy">
-              <h3 data-i18n="feature_watch_title">Calm incremental watch</h3>
-              <p data-i18n="feature_watch_body">File changes are collected and updated in batches. When nothing changes, the watcher stays light.</p>
-            </div>
-            <div class="feature-signal" aria-hidden="true"><span>IDLE</span><i>→</i><span>CHANGE</span><i>→</i><span>BATCH</span></div>
-          </article>
-
-          <article class="feature-row">
-            <span class="feature-index">03</span>
-            <div class="feature-copy">
-              <h3 data-i18n="feature_control_title">You control the context</h3>
-              <p data-i18n="feature_control_body">Inspect sources, select results, filter sensitive pages, and copy only the evidence you want.</p>
-            </div>
-            <div class="feature-signal" aria-hidden="true"><span>SOURCE</span><i>→</i><span>SELECT</span><i>→</i><span>COPY</span></div>
-          </article>
-
-          <article class="feature-row">
-            <span class="feature-index">04</span>
-            <div class="feature-copy">
-              <h3 data-i18n="feature_formats_title">Beyond Markdown</h3>
-              <p data-i18n="feature_formats_body">PDF and Apache Tika-backed formats use isolated indexes and background tasks that do not block the interface.</p>
-            </div>
-            <div class="feature-signal" aria-hidden="true"><span>MD</span><i>·</i><span>PDF</span><i>·</i><span>TIKA</span></div>
-          </article>
-
-          <article class="feature-row">
-            <span class="feature-index">05</span>
-            <div class="feature-copy">
-              <h3 data-i18n="feature_runtime_title">Resource-aware runtime</h3>
-              <p data-i18n="feature_runtime_body">Auto mode can use NVIDIA CUDA, recover safely, and explain when a stage falls back or needs attention.</p>
-            </div>
-            <div class="feature-signal" aria-hidden="true"><span>AUTO</span><i>·</i><span>CPU</span><i>·</i><span>CUDA</span></div>
-          </article>
-
-          <article class="feature-row feature-row-accent">
-            <span class="feature-index">06</span>
-            <div class="feature-copy">
-              <h3 data-i18n="feature_mcp_title">Read-only MCP</h3>
-              <p data-i18n="feature_mcp_body">Let compatible AI clients search the same local index through two focused, read-only tools.</p>
-            </div>
-            <div class="tool-pills" aria-hidden="true">
-              <code>omniclip.status</code>
-              <code>omniclip.search</code>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section section-soft" id="workflow">
-      <div class="container">
-        <div class="section-heading">
-          <p class="section-kicker" data-i18n="workflow_kicker">FROM FOLDER TO RESULT</p>
-          <h2 data-i18n="workflow_title">Choose a folder. Let it index. Start asking.</h2>
-          <p data-i18n="workflow_intro">Keep your folders and writing habits. Caelune works around them.</p>
-        </div>
-
-        <figure class="workflow-visual">
-          <img
-            src="./assets/caelune-local-search-flow.png"
-            alt="Caelune searches private local documents, ranks source-linked results for direct review, and can optionally provide selected evidence to AI"
-            data-alt-zh="凯露恩从本地私人文档中检索并排序带来源的结果，用户可直接查看，也可选择性提供给 AI"
-            width="1774"
-            height="887"
-            loading="lazy"
-            decoding="async"
-          >
-          <figcaption data-i18n="workflow_visual_caption">Search local Markdown, PDF, and other documents, review source-linked results directly, or provide selected evidence to AI.</figcaption>
-        </figure>
-
-        <ol class="workflow-grid">
-          <li>
-            <span>1</span>
-            <div>
-              <h3 data-i18n="workflow_one_title">Choose your folders</h3>
-              <p data-i18n="workflow_one_body">Add a Markdown vault and optional PDF or Tika directories. Each workspace stays isolated.</p>
-            </div>
-          </li>
-          <li>
-            <span>2</span>
-            <div>
-              <h3 data-i18n="workflow_two_title">Build the local index</h3>
-              <p data-i18n="workflow_two_body">Create lexical and semantic indexes locally, with visible progress and resumable work.</p>
-            </div>
-          </li>
-          <li>
-            <span>3</span>
-            <div>
-              <h3 data-i18n="workflow_three_title">Retrieve grounded context</h3>
-              <p data-i18n="workflow_three_body">Search in the desktop app, copy selected context, or expose results through read-only MCP.</p>
-            </div>
-          </li>
-        </ol>
-      </div>
-    </section>
-
-    <section class="section boundary-section">
-      <div class="container boundary-grid">
-        <div class="boundary-copy">
-          <p class="section-kicker" data-i18n="boundary_kicker">CLEAR PRIVACY BOUNDARY</p>
-          <h2 data-i18n="boundary_title">Local by default, explicit when data moves.</h2>
-          <p data-i18n="boundary_body">
-            Indexing and search run on your machine. Context leaves only when you copy it or a read-only MCP client requests a result.
-          </p>
-        </div>
-        <dl class="boundary-list">
+      <section class="signal-strip" aria-label="Core capabilities" data-aria-zh="核心能力">
+        <div class="container signal-grid">
           <div>
-            <dt data-i18n="boundary_stays">Stays local</dt>
-            <dd data-i18n="boundary_stays_body">Source files, indexes, embeddings, configuration, and query execution.</dd>
+            <strong>Markdown · PDF · Tika</strong>
+            <span data-i18n="signal_formats">One search surface</span>
           </div>
           <div>
-            <dt data-i18n="boundary_moves">Moves only by action</dt>
-            <dd data-i18n="boundary_moves_body">Selected clipboard context or read-only MCP search results.</dd>
+            <strong>FTS5 + LanceDB</strong>
+            <span data-i18n="signal_hybrid">Hybrid retrieval</span>
           </div>
           <div>
-            <dt data-i18n="boundary_network">Network is optional</dt>
-            <dd data-i18n="boundary_network_body">Used for user-initiated downloads of the app, Runtime, or models—not for telemetry.</dd>
+            <strong>BGE-M3</strong>
+            <span data-i18n="signal_models">Local embedding and reranking</span>
           </div>
-        </dl>
-      </div>
-    </section>
-
-    <section class="section section-dark" id="mcp">
-      <div class="container mcp-grid">
-        <div>
-          <p class="section-kicker section-kicker-light" data-i18n="mcp_kicker">READ-ONLY MCP BRIDGE</p>
-          <h2 data-i18n="mcp_title">One local index, available to compatible AI clients.</h2>
-          <p class="mcp-lead" data-i18n="mcp_body">
-            Caelune exposes only status and search over stdio—no write, delete, or file-editing tools.
-          </p>
-          <div class="mcp-actions">
-            <a class="button button-light" href="https://github.com/EllisMorrow/Caelune/blob/main/MCP_SETUP.md" target="_blank" rel="noopener noreferrer" data-i18n="mcp_setup">Read MCP setup</a>
-            <a class="button button-ghost" href="https://registry.modelcontextprotocol.io/v0/servers?search=io.github.EllisMorrow/caelune-mcp" target="_blank" rel="noopener noreferrer" data-i18n="mcp_registry">Open MCP Registry</a>
+          <div>
+            <strong data-i18n="signal_privacy_title">Zero telemetry</strong>
+            <span data-i18n="signal_privacy">No usage tracking</span>
           </div>
         </div>
-        <div class="mcp-terminal" aria-label="Example MCP tool flow" data-aria-zh="MCP 工具调用示例">
-          <div class="terminal-bar"><span></span><span></span><span></span><b>stdio · read-only</b></div>
-          <div class="terminal-line"><em>01</em><code>omniclip.status</code><strong data-i18n="mcp_ready">ready · hybrid</strong></div>
-          <div class="terminal-line"><em>02</em><code>omniclip.search</code><strong data-i18n="mcp_results">15 sourced results</strong></div>
-          <div class="terminal-rule"></div>
-          <p data-i18n="mcp_note">Your client receives selected evidence. Your archive remains local.</p>
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="section" id="interface">
-      <div class="container">
-        <div class="section-heading">
-          <p class="section-kicker" data-i18n="interface_kicker">DESKTOP INTERFACE</p>
-          <h2 data-i18n="interface_title">Every stage stays visible.</h2>
-          <p data-i18n="interface_intro">Stage status, source paths, and match reasons stay visible.</p>
-        </div>
-
-        <div class="real-interface">
-          <div class="real-interface-copy">
-            <span class="real-interface-badge" data-i18n="real_interface_badge">PRODUCT INTERFACE</span>
-            <div>
-              <h3 data-i18n="real_interface_title">Query Console and Results and Details</h3>
-              <p data-i18n="real_interface_body">Ask in natural language, follow each retrieval stage, and review the evidence before preparing context.</p>
-            </div>
+      <section class="section reveal" id="features">
+        <div class="container">
+          <div class="section-heading">
+            <p class="section-kicker" data-i18n="features_kicker">WHAT IT ACTUALLY DOES</p>
+            <h2 data-i18n="features_title">Turn scattered notes into a local index you can actually search.</h2>
+            <p data-i18n="features_intro">Exact matches, semantic recall, and source paths meet in one result list you can inspect.</p>
           </div>
-          <div class="live-interface-stage">
-            <div class="live-interface-gallery">
-              <article class="live-interface-example" aria-label="Caelune Query Console" data-aria-zh="凯露恩查询台">
-                <div class="live-example-heading">
-                  <span>01</span>
-                  <div>
-                    <small data-i18n="live_query_kicker">QUERY CONSOLE</small>
-                    <h4 data-i18n="live_query_title">Search your local knowledge base</h4>
-                  </div>
-                </div>
-                <div class="app-window live-interface-window">
-                  <div class="window-bar">
-                    <div class="window-brand">
-                      <img src="./assets/favicon.svg" alt="" width="28" height="28">
-                      <strong>Caelune</strong>
-                    </div>
-                    <span class="window-runtime"><i aria-hidden="true"></i><span data-i18n="runtime_ready">Runtime ready</span></span>
-                  </div>
-                  <div class="window-tabs live-interface-tabs" aria-hidden="true">
-                    <span class="is-active" data-i18n="tab_query">Query</span>
-                    <span data-i18n="tab_results">Results</span>
-                    <span data-i18n="tab_config">Config</span>
-                    <span data-i18n="tab_log">Activity log</span>
-                  </div>
-                  <div class="live-interface-panel">
-                    <div class="live-panel-heading">
-                      <div>
-                        <small data-i18n="live_query_kicker">QUERY CONSOLE</small>
-                        <h4 data-i18n="live_query_title">Search your local knowledge base</h4>
-                      </div>
-                      <span class="stage-badge"><i aria-hidden="true"></i><span data-i18n="stage_rerank">Reranking · 4/6</span></span>
-                    </div>
-                    <div class="live-query-field">
-                      <span data-i18n="demo_query">How did I define opportunity cost?</span>
-                      <b data-i18n="search_button">Search</b>
-                      <em data-i18n="live_status_reranking">Reranking</em>
-                    </div>
-                    <div class="live-query-options">
-                      <div><span data-i18n="live_min_relevance">Min relevance</span><strong>35</strong></div>
-                      <div><span data-i18n="live_result_count">Result count</span><strong>15</strong></div>
-                      <div class="live-query-sources">
-                        <span data-i18n="live_query_sources">Search sources</span>
-                        <b>✓ Markdown</b><b>✓ PDF</b><b>✓ Tika</b>
-                      </div>
-                    </div>
-                    <div class="live-stage-track" aria-label="Query stages" data-aria-zh="查询阶段">
-                      <span class="is-done" data-i18n="live_stage_lexical">Lexical</span>
-                      <span class="is-done" data-i18n="live_stage_semantic">Semantic</span>
-                      <span class="is-done" data-i18n="live_stage_fusion">Fusion</span>
-                      <span class="is-current" data-i18n="live_stage_rerank">Rerank</span>
-                      <span data-i18n="live_stage_context">Context</span>
-                    </div>
-                  </div>
-                </div>
-              </article>
 
-              <article class="live-interface-example" aria-label="Caelune Results and Details" data-aria-zh="凯露恩结果与详情">
-                <div class="live-example-heading">
-                  <span>02</span>
-                  <div>
-                    <small data-i18n="live_results_kicker">RESULTS AND DETAILS</small>
-                    <h4 data-i18n="live_results_title">Review evidence before using it</h4>
-                  </div>
-                </div>
-                <div class="app-window live-interface-window">
-                  <div class="window-bar">
-                    <div class="window-brand">
-                      <img src="./assets/favicon.svg" alt="" width="28" height="28">
-                      <strong>Caelune</strong>
-                    </div>
-                    <span class="window-runtime"><i aria-hidden="true"></i><span data-i18n="runtime_ready">Runtime ready</span></span>
-                  </div>
-                  <div class="window-tabs live-interface-tabs" aria-hidden="true">
-                    <span data-i18n="tab_query">Query</span>
-                    <span class="is-active" data-i18n="tab_results">Results</span>
-                    <span data-i18n="tab_config">Config</span>
-                    <span data-i18n="tab_log">Activity log</span>
-                  </div>
-                  <div class="live-interface-panel">
-                    <div class="live-panel-heading live-results-heading">
-                      <div>
-                        <small data-i18n="live_results_kicker">RESULTS AND DETAILS</small>
-                        <h4 data-i18n="live_results_title">Review evidence before using it</h4>
-                      </div>
-                      <div class="live-filter-pills">
-                        <span data-i18n="live_filter_titles">Filter titles</span>
-                        <span data-i18n="live_filter_sensitive">Sensitive content</span>
-                      </div>
-                    </div>
-                    <div class="live-results-table">
-                      <div class="live-results-row live-results-header">
-                        <span>#</span>
-                        <span data-i18n="live_col_page">Page</span>
-                        <span data-i18n="live_col_reason">Why it matched</span>
-                        <span data-i18n="live_col_relevance">Relevance</span>
-                      </div>
-                      <div class="live-results-row">
-                        <span>01</span>
-                        <strong data-i18n="demo_result_one">Decision journal / Opportunity cost</strong>
-                        <span data-i18n="demo_result_one_body">Matched by semantic meaning and source structure.</span>
-                        <b>94</b>
-                      </div>
-                      <div class="live-results-row">
-                        <span>02</span>
-                        <strong data-i18n="demo_result_two">Notes / Trade-offs</strong>
-                        <span data-i18n="demo_result_two_body">Related context from a different source.</span>
-                        <b>87</b>
-                      </div>
-                    </div>
-                    <div class="live-snippet">
-                      <div><span data-i18n="live_snippet_label">SNIPPET DETAILS</span><strong data-i18n="live_snippet_title">Evidence remains connected to its source.</strong></div>
-                      <p data-i18n="live_snippet_body">Select a result to inspect the matching passage and prepare only the context you want to use.</p>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            </div>
-          </div>
-        </div>
-
-        <p class="mobile-swipe-hint" data-i18n="interface_swipe_hint">Swipe the cards to see more interface states.</p>
-
-        <div class="interface-grid">
-          <article class="interface-card interface-card-wide">
-            <div class="interface-card-heading">
-              <div><span data-i18n="interface_query_label">QUERY</span><h3 data-i18n="interface_query_title">Know what the search is doing</h3></div>
-              <span class="stage-badge"><i aria-hidden="true"></i><span data-i18n="stage_semantic">Semantic recall · 3/6</span></span>
-            </div>
-            <div class="demo-query">
-              <div class="demo-search" data-i18n="demo_query">How did I define opportunity cost?</div>
-              <div class="demo-results">
-                <span class="demo-rank">01</span>
-                <div><strong data-i18n="demo_result_one">Decision journal / Opportunity cost</strong><p data-i18n="demo_result_one_body">Matched by semantic meaning and source structure.</p></div>
-                <b>94</b>
+          <div class="feature-ledger">
+            <article class="feature-row">
+              <span class="feature-index" aria-hidden="true">01</span>
+              <div class="feature-copy">
+                <h3 data-i18n="feature_hybrid_title">Hybrid retrieval</h3>
+                <p data-i18n="feature_hybrid_body">Exact FTS5 matches and LanceDB semantic candidates are fused, filtered, and optionally reranked.</p>
               </div>
-              <div class="demo-results">
-                <span class="demo-rank">02</span>
-                <div><strong data-i18n="demo_result_two">Notes / Trade-offs</strong><p data-i18n="demo_result_two_body">Related context from a different source.</p></div>
-                <b>87</b>
+              <div class="mini-pipeline" aria-hidden="true">
+                <span>FTS5</span><i>+</i><span>Vector</span><i>→</i><span>Rerank</span>
+              </div>
+            </article>
+
+            <article class="feature-row">
+              <span class="feature-index" aria-hidden="true">02</span>
+              <div class="feature-copy">
+                <h3 data-i18n="feature_watch_title">Calm incremental watch</h3>
+                <p data-i18n="feature_watch_body">File changes are collected and updated in batches. When nothing changes, the watcher stays light.</p>
+              </div>
+              <div class="feature-signal" aria-hidden="true"><span>IDLE</span><i>→</i><span>CHANGE</span><i>→</i><span>BATCH</span></div>
+            </article>
+
+            <article class="feature-row">
+              <span class="feature-index" aria-hidden="true">03</span>
+              <div class="feature-copy">
+                <h3 data-i18n="feature_control_title">You control the context</h3>
+                <p data-i18n="feature_control_body">Inspect sources, select results, filter sensitive pages, and copy only the evidence you want.</p>
+              </div>
+              <div class="feature-signal" aria-hidden="true"><span>SOURCE</span><i>→</i><span>SELECT</span><i>→</i><span>COPY</span></div>
+            </article>
+
+            <article class="feature-row">
+              <span class="feature-index" aria-hidden="true">04</span>
+              <div class="feature-copy">
+                <h3 data-i18n="feature_formats_title">Beyond Markdown</h3>
+                <p data-i18n="feature_formats_body">PDF and Apache Tika-backed formats use isolated indexes and background tasks that do not block the interface.</p>
+              </div>
+              <div class="feature-signal" aria-hidden="true"><span>MD</span><i>·</i><span>PDF</span><i>·</i><span>TIKA</span></div>
+            </article>
+
+            <article class="feature-row">
+              <span class="feature-index" aria-hidden="true">05</span>
+              <div class="feature-copy">
+                <h3 data-i18n="feature_runtime_title">Resource-aware runtime</h3>
+                <p data-i18n="feature_runtime_body">Auto mode can use NVIDIA CUDA, recover safely, and explain when a stage falls back or needs attention.</p>
+              </div>
+              <div class="feature-signal" aria-hidden="true"><span>AUTO</span><i>·</i><span>CPU</span><i>·</i><span>CUDA</span></div>
+            </article>
+
+            <article class="feature-row feature-row-accent">
+              <span class="feature-index" aria-hidden="true">06</span>
+              <div class="feature-copy">
+                <h3 data-i18n="feature_mcp_title">Read-only MCP</h3>
+                <p data-i18n="feature_mcp_body">Let compatible AI clients search the same local index through two focused, read-only tools.</p>
+              </div>
+              <div class="tool-pills" aria-hidden="true">
+                <code>omniclip.status</code>
+                <code>omniclip.search</code>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-soft reveal" id="workflow">
+        <div class="container">
+          <div class="section-heading">
+            <p class="section-kicker" data-i18n="workflow_kicker">FROM FOLDER TO RESULT</p>
+            <h2 data-i18n="workflow_title">Choose a folder. Let it index. Start asking.</h2>
+            <p data-i18n="workflow_intro">Keep your folders and writing habits. Caelune works around them.</p>
+          </div>
+
+          <figure class="workflow-visual">
+            <picture>
+              <source srcset="./assets/caelune-local-search-flow.webp" type="image/webp">
+              <img
+                src="./assets/caelune-local-search-flow.png"
+                alt="Caelune searches private local documents, ranks source-linked results for direct review, and can optionally provide selected evidence to AI"
+                data-alt-zh="凯露恩从本地私人文档中检索并排序带来源的结果，用户可直接查看，也可选择性提供给 AI"
+                width="1774"
+                height="887"
+                loading="lazy"
+                decoding="async"
+              >
+            </picture>
+            <figcaption data-i18n="workflow_visual_caption">Search local Markdown, PDF, and other documents, review source-linked results directly, or provide selected evidence to AI.</figcaption>
+          </figure>
+
+          <ol class="workflow-grid">
+            <li>
+              <span>01</span>
+              <div>
+                <h3 data-i18n="workflow_one_title">Choose your folders</h3>
+                <p data-i18n="workflow_one_body">Add a Markdown vault and optional PDF or Tika directories. Each workspace stays isolated.</p>
+              </div>
+            </li>
+            <li>
+              <span>02</span>
+              <div>
+                <h3 data-i18n="workflow_two_title">Build the local index</h3>
+                <p data-i18n="workflow_two_body">Create lexical and semantic indexes locally, with visible progress and resumable work.</p>
+              </div>
+            </li>
+            <li>
+              <span>03</span>
+              <div>
+                <h3 data-i18n="workflow_three_title">Retrieve grounded context</h3>
+                <p data-i18n="workflow_three_body">Search in the desktop app, copy selected context, or expose results through read-only MCP.</p>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="section boundary-section reveal">
+        <div class="container boundary-grid">
+          <div class="boundary-copy">
+            <p class="section-kicker" data-i18n="boundary_kicker">CLEAR PRIVACY BOUNDARY</p>
+            <h2 data-i18n="boundary_title">Local by default, explicit when data moves.</h2>
+            <p data-i18n="boundary_body">
+              Indexing and search run on your machine. Context leaves only when you copy it or a read-only MCP client requests a result.
+            </p>
+          </div>
+          <dl class="boundary-list">
+            <div>
+              <dt data-i18n="boundary_stays">Stays local</dt>
+              <dd data-i18n="boundary_stays_body">Source files, indexes, embeddings, configuration, and query execution.</dd>
+            </div>
+            <div>
+              <dt data-i18n="boundary_moves">Moves only by action</dt>
+              <dd data-i18n="boundary_moves_body">Selected clipboard context or read-only MCP search results.</dd>
+            </div>
+            <div>
+              <dt data-i18n="boundary_network">Network is optional</dt>
+              <dd data-i18n="boundary_network_body">Used for user-initiated downloads of the app, Runtime, or models—not for telemetry.</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="section section-dark reveal" id="mcp">
+        <div class="container mcp-grid">
+          <div>
+            <p class="section-kicker section-kicker-light" data-i18n="mcp_kicker">READ-ONLY MCP BRIDGE</p>
+            <h2 data-i18n="mcp_title">One local index, available to compatible AI clients.</h2>
+            <p class="mcp-lead" data-i18n="mcp_body">
+              Caelune exposes only status and search over stdio—no write, delete, or file-editing tools.
+            </p>
+            <div class="mcp-actions">
+              <a class="button button-light" href="https://github.com/EllisMorrow/Caelune/blob/main/MCP_SETUP.md" target="_blank" rel="noopener noreferrer" data-i18n="mcp_setup">Read MCP setup</a>
+              <a class="button button-ghost" href="https://registry.modelcontextprotocol.io/v0/servers?search=io.github.EllisMorrow/caelune-mcp" target="_blank" rel="noopener noreferrer" data-i18n="mcp_registry">MCP Registry API</a>
+            </div>
+          </div>
+
+          <div class="mcp-terminal" aria-label="Example MCP tool flow and client configuration" data-aria-zh="MCP 工具调用与客户端配置示例">
+            <div class="terminal-bar">
+              <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div class="terminal-switch" role="tablist" aria-label="MCP preview mode" data-aria-zh="MCP 示例视图">
+                <button type="button" role="tab" aria-selected="true" data-mcp-tab="flow" data-i18n="mcp_tab_flow">Tool flow</button>
+                <button type="button" role="tab" aria-selected="false" data-mcp-tab="config" data-i18n="mcp_tab_config">Client config</button>
+              </div>
+              <b class="terminal-tag" data-i18n="mcp_stdio_tag">stdio · read-only</b>
+            </div>
+
+            <div class="terminal-view" data-mcp-panel="flow">
+              <div class="terminal-line"><em>01</em><code>omniclip.status</code><strong data-i18n="mcp_ready">ready · hybrid</strong></div>
+              <div class="terminal-line"><em>02</em><code>omniclip.search</code><strong data-i18n="mcp_results">15 sourced results</strong></div>
+              <div class="terminal-rule"></div>
+              <p data-i18n="mcp_note">Your client receives selected evidence. Your archive remains local.</p>
+            </div>
+
+            <div class="terminal-view terminal-config" data-mcp-panel="config" hidden>
+              <div class="terminal-config-head">
+                <span data-i18n="mcp_config_hint">Claude Desktop / Cursor / OpenClaw</span>
+                <button type="button" class="terminal-copy" id="mcp-copy-btn" data-i18n="mcp_copy">Copy JSON</button>
+              </div>
+              <pre><code>{
+  "mcpServers": {
+    "caelune": {
+      "command": "C:\\Apps\\Caelune\\Caelune-MCP.exe",
+      "args": []
+    }
+  }
+}</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section reveal" id="interface">
+        <div class="container">
+          <div class="section-heading">
+            <p class="section-kicker" data-i18n="interface_kicker">DESKTOP INTERFACE</p>
+            <h2 data-i18n="interface_title">See the work behind every result.</h2>
+            <p data-i18n="interface_intro">Stage status, source paths, and match reasons stay visible.</p>
+          </div>
+
+          <div class="workbench">
+            <div class="workbench-header">
+              <div>
+                <span class="real-interface-badge" data-i18n="real_interface_badge">INTERACTIVE PREVIEW</span>
+                <h3 data-i18n="real_interface_title">Query Console &amp; Results Workbench</h3>
+                <p data-i18n="real_interface_body">Switch scenarios, run the 5-stage retrieval pipeline, and inspect source-linked hits before preparing context.</p>
+              </div>
+              <div class="preset-group" role="group" aria-label="Sample retrieval scenarios" data-aria-zh="示例检索场景">
+                <button type="button" class="preset-pill is-active" data-preset="notes" data-i18n="preset_notes">Markdown notes</button>
+                <button type="button" class="preset-pill" data-preset="pdf" data-i18n="preset_pdf">PDF paper</button>
+                <button type="button" class="preset-pill" data-preset="tika" data-i18n="preset_tika">Tika archive</button>
               </div>
             </div>
-          </article>
 
-          <article class="interface-card">
-            <div class="interface-card-heading">
-              <div><span data-i18n="interface_start_label">START</span><h3 data-i18n="interface_start_title">Runtime and index status</h3></div>
-            </div>
-            <div class="status-stack">
-              <div><i class="status-ok"></i><span data-i18n="status_runtime">Runtime ready</span><b data-i18n="status_detected">Detected</b></div>
-              <div><i class="status-ok"></i><span data-i18n="status_index">Semantic index</span><b data-i18n="status_ready">Ready</b></div>
-              <div><i class="status-idle"></i><span data-i18n="status_watch">Incremental watch</span><b data-i18n="status_waiting">Waiting for changes</b></div>
-            </div>
-          </article>
+            <div class="workbench-stage">
+              <div class="app-window workbench-window">
+                <div class="window-bar">
+                  <div class="window-brand">
+                    <img src="./assets/favicon.svg" alt="" width="28" height="28">
+                    <strong>Caelune</strong>
+                  </div>
+                  <span class="window-runtime"><i aria-hidden="true"></i><span data-i18n="runtime_ready">Runtime ready · CUDA</span></span>
+                </div>
 
-          <article class="interface-card">
-            <div class="interface-card-heading">
-              <div><span data-i18n="interface_formats_label">EXTENSIONS</span><h3 data-i18n="interface_formats_title">Isolated format pipelines</h3></div>
-            </div>
-            <div class="format-stack">
-              <div><strong>PDF</strong><span data-i18n="format_background">Background indexing</span><b>Ready</b></div>
-              <div><strong>Tika</strong><span data-i18n="format_documents">Office and document formats</span><b>Ready</b></div>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
+                <div class="window-tabs" role="tablist" aria-label="Desktop workspace tabs" data-aria-zh="桌面端工作区标签页">
+                  <button type="button" role="tab" id="tab-btn-query" aria-controls="panel-query" aria-selected="true" data-wb-tab="query" data-i18n="tab_query">Query</button>
+                  <button type="button" role="tab" id="tab-btn-results" aria-controls="panel-results" aria-selected="false" data-wb-tab="results" data-i18n="tab_results">Results</button>
+                  <button type="button" role="tab" id="tab-btn-config" aria-controls="panel-config" aria-selected="false" data-wb-tab="config" data-i18n="tab_config">Config</button>
+                  <button type="button" role="tab" id="tab-btn-log" aria-controls="panel-log" aria-selected="false" data-wb-tab="log" data-i18n="tab_log">Activity log</button>
+                </div>
 
-    <section class="download-section" id="download">
-      <div class="container download-panel">
-        <div>
-          <p class="section-kicker" data-i18n="download_kicker">GET STARTED</p>
-          <h2 data-i18n="download_title">Your knowledge base stays yours.</h2>
-          <p data-i18n="download_body">Download the Windows build, choose a folder, install the local Runtime, and build your first index.</p>
+                <div class="workbench-panel" id="panel-query" role="tabpanel" aria-labelledby="tab-btn-query" data-wb-panel="query">
+                  <div class="live-panel-heading">
+                    <div>
+                      <small data-i18n="live_query_kicker">QUERY CONSOLE</small>
+                      <h4 data-i18n="live_query_title">Search your local knowledge base</h4>
+                    </div>
+                    <span class="stage-badge" id="wb-stage-badge"><i aria-hidden="true"></i><span id="wb-stage-text">Context ready · 5/5</span></span>
+                  </div>
+
+                  <div class="live-query-field">
+                    <span class="live-query-text" id="wb-query-text">How did I define opportunity cost?</span>
+                    <button type="button" class="wb-run-btn" id="wb-run-btn" data-i18n="search_button">Search</button>
+                    <button type="button" class="wb-view-results-btn" id="wb-jump-results" data-i18n="wb_open_results">View results →</button>
+                  </div>
+
+                  <div class="live-query-options">
+                    <div><span data-i18n="live_min_relevance">Min relevance</span><strong>35</strong></div>
+                    <div><span data-i18n="live_result_count">Result count</span><strong>15</strong></div>
+                    <div class="live-query-sources">
+                      <span data-i18n="live_query_sources">Search sources</span>
+                      <button type="button" class="source-chip is-on" aria-pressed="true" data-source-chip="markdown">✓ Markdown</button>
+                      <button type="button" class="source-chip is-on" aria-pressed="true" data-source-chip="pdf">✓ PDF</button>
+                      <button type="button" class="source-chip is-on" aria-pressed="true" data-source-chip="tika">✓ Tika</button>
+                    </div>
+                  </div>
+
+                  <div class="live-stage-track" id="wb-stage-track" aria-label="Query stages" data-aria-zh="查询阶段">
+                    <span class="is-done" data-stage-idx="0" data-i18n="live_stage_lexical">Lexical</span>
+                    <span class="is-done" data-stage-idx="1" data-i18n="live_stage_semantic">Semantic</span>
+                    <span class="is-done" data-stage-idx="2" data-i18n="live_stage_fusion">Fusion</span>
+                    <span class="is-done" data-stage-idx="3" data-i18n="live_stage_rerank">Rerank</span>
+                    <span class="is-done" data-stage-idx="4" data-i18n="live_stage_context">Context</span>
+                  </div>
+                </div>
+
+                <div class="workbench-panel" id="panel-results" role="tabpanel" aria-labelledby="tab-btn-results" data-wb-panel="results" hidden>
+                  <div class="live-panel-heading live-results-heading">
+                    <div>
+                      <small data-i18n="live_results_kicker">RESULTS AND DETAILS</small>
+                      <h4 data-i18n="live_results_title">Review evidence before using it</h4>
+                    </div>
+                    <div class="live-filter-pills">
+                      <span class="wb-selection-pill" id="wb-selection-count">2 / 3 selected for context</span>
+                      <span data-i18n="live_filter_titles">Filter titles</span>
+                      <span data-i18n="live_filter_sensitive">Sensitive content</span>
+                    </div>
+                  </div>
+
+                  <div class="live-results-table" id="wb-results-table">
+                    <div class="live-results-row live-results-header">
+                      <span>#</span>
+                      <span data-i18n="live_col_page">Page</span>
+                      <span data-i18n="live_col_reason">Why it matched</span>
+                      <span data-i18n="live_col_relevance">Relevance</span>
+                    </div>
+                    <div id="wb-results-body"></div>
+                  </div>
+
+                  <div class="live-snippet" aria-live="polite">
+                    <div>
+                      <span data-i18n="live_snippet_label">SNIPPET DETAILS</span>
+                      <strong id="wb-snippet-source">Decision journal / Opportunity cost</strong>
+                      <em class="wb-snippet-meta" id="wb-snippet-meta">Markdown · Score 94</em>
+                    </div>
+                    <p id="wb-snippet-body"></p>
+                  </div>
+                </div>
+
+                <div class="workbench-panel" id="panel-config" role="tabpanel" aria-labelledby="tab-btn-config" data-wb-panel="config" hidden>
+                  <div class="live-panel-heading">
+                    <div>
+                      <small data-i18n="wb_config_kicker">WORKSPACE &amp; RUNTIME</small>
+                      <h4 data-i18n="wb_config_title">Isolated indexes and local hardware acceleration</h4>
+                    </div>
+                    <span class="stage-badge"><i aria-hidden="true"></i><span data-i18n="wb_config_badge">Auto · CUDA available</span></span>
+                  </div>
+                  <div class="wb-config-grid">
+                    <div class="wb-config-card">
+                      <strong data-i18n="wb_cfg_vault_title">Vault &amp; Extension Roots</strong>
+                      <p data-i18n="wb_cfg_vault_body">Markdown vaults, PDF directories, and Tika sources stay in separate workspaces and indexes.</p>
+                      <span class="wb-cfg-tag">FTS5 + LanceDB</span>
+                    </div>
+                    <div class="wb-config-card">
+                      <strong data-i18n="wb_cfg_watch_title">Event-driven Live Watch</strong>
+                      <p data-i18n="wb_cfg_watch_body">Debounces edits into quiet batch updates and runs isolated child workers to release memory.</p>
+                      <span class="wb-cfg-tag" data-i18n="wb_cfg_watch_tag">Calm batch mode</span>
+                    </div>
+                    <div class="wb-config-card">
+                      <strong data-i18n="wb_cfg_guard_title">Memory &amp; Sandbox Guards</strong>
+                      <p data-i18n="wb_cfg_guard_body">PDF preflight runs in a memory-capped worker; Tika binds 127.0.0.1 with checksum &amp; PID verification.</p>
+                      <span class="wb-cfg-tag">v0.5.7 hardened</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="workbench-panel" id="panel-log" role="tabpanel" aria-labelledby="tab-btn-log" data-wb-panel="log" hidden>
+                  <div class="live-panel-heading">
+                    <div>
+                      <small data-i18n="wb_log_kicker">ACTIVITY LOG</small>
+                      <h4 data-i18n="wb_log_title">Visible execution stages and recovery notes</h4>
+                    </div>
+                    <span class="stage-badge"><i aria-hidden="true"></i><span data-i18n="wb_log_badge">Local audit trail</span></span>
+                  </div>
+                  <ul class="wb-log-list">
+                    <li><span>10:42:08</span><strong data-i18n="wb_log_1_tag">RUNTIME</strong><p data-i18n="wb_log_1_body">Auto probe selected NVIDIA CUDA for BGE-M3 embedding &amp; cross-encoder rerank.</p></li>
+                    <li><span>10:42:19</span><strong data-i18n="wb_log_2_tag">WATCH</strong><p data-i18n="wb_log_2_body">Incremental batch reconciled 4 modified Markdown notes in 0.4s; watcher returned to idle.</p></li>
+                    <li><span>10:43:02</span><strong data-i18n="wb_log_3_tag">PDF WORKER</strong><p data-i18n="wb_log_3_body">Isolated subprocess parsed 2 PDF pages under JobObject memory guard; source metadata preserved.</p></li>
+                    <li><span>10:43:15</span><strong data-i18n="wb_log_4_tag">MCP</strong><p data-i18n="wb_log_4_body">Read-only stdio self-check passed; serving omniclip.status and omniclip.search.</p></li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="interface-grid">
+            <article class="interface-card">
+              <div class="interface-card-heading">
+                <div><span data-i18n="interface_start_label">START</span><h3 data-i18n="interface_start_title">Runtime and index status</h3></div>
+              </div>
+              <div class="status-stack">
+                <div><i class="status-ok" aria-hidden="true"></i><span data-i18n="status_runtime">Runtime ready</span><b data-i18n="status_detected">Detected</b></div>
+                <div><i class="status-ok" aria-hidden="true"></i><span data-i18n="status_index">Semantic index</span><b data-i18n="status_ready">Ready</b></div>
+                <div><i class="status-idle" aria-hidden="true"></i><span data-i18n="status_watch">Incremental watch</span><b data-i18n="status_waiting">Waiting for changes</b></div>
+              </div>
+            </article>
+
+            <article class="interface-card">
+              <div class="interface-card-heading">
+                <div><span data-i18n="interface_formats_label">EXTENSIONS</span><h3 data-i18n="interface_formats_title">Isolated format pipelines</h3></div>
+              </div>
+              <div class="format-stack">
+                <div><strong>PDF</strong><span data-i18n="format_background">Background indexing</span><b data-i18n="status_ready">Ready</b></div>
+                <div><strong>Tika</strong><span data-i18n="format_documents">Tika-supported documents</span><b data-i18n="status_ready">Ready</b></div>
+              </div>
+            </article>
+          </div>
         </div>
-        <div class="download-actions">
-          <a class="button button-primary" href="https://github.com/EllisMorrow/Caelune/releases/latest" target="_blank" rel="noopener noreferrer">
-            <span data-i18n="download_windows">Download Windows (WIN-EXE)</span>
-            <span aria-hidden="true">↗</span>
-          </a>
-          <a class="text-link" href="https://github.com/EllisMorrow/Caelune#readme" target="_blank" rel="noopener noreferrer" data-i18n="read_docs">Read installation guide</a>
+      </section>
+
+      <section class="download-section reveal" id="download">
+        <div class="container">
+          <div class="download-panel">
+            <div>
+              <p class="section-kicker" data-i18n="download_kicker">GET STARTED</p>
+              <h2 data-i18n="download_title">Your knowledge base stays yours.</h2>
+              <p data-i18n="download_body">Download the Windows build, choose a folder, install the local Runtime, and build your first index.</p>
+              <p class="download-meta" data-i18n="download_meta">Windows 10 / 11 (64-bit) · Latest v0.5.7 · CPU &amp; NVIDIA CUDA · MIT Open Source</p>
+            </div>
+            <div class="download-actions">
+              <a class="button button-primary" href="https://github.com/EllisMorrow/Caelune/releases/latest" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="download_windows">Download Windows (WIN-EXE)</span>
+                <span aria-hidden="true">↗</span>
+              </a>
+              <a class="text-link" href="https://github.com/EllisMorrow/Caelune/wiki/Getting-Started" target="_blank" rel="noopener noreferrer" data-i18n="read_docs">Read installation guide</a>
+            </div>
+          </div>
+
+          <div class="release-packages" aria-label="Release packages" data-aria-zh="发行包说明">
+            <article class="release-pkg">
+              <code>WIN-EXE</code>
+              <h3 data-i18n="pkg_gui_title">Desktop App</h3>
+              <p data-i18n="pkg_gui_body">Full Windows GUI for setup, initial indexing, Runtime management, live watch, and visual search.</p>
+            </article>
+            <article class="release-pkg">
+              <code>MCP-...-win64.zip</code>
+              <h3 data-i18n="pkg_mcp_title">Manual stdio MCP</h3>
+              <p data-i18n="pkg_mcp_body">Standalone headless Caelune-MCP.exe for Claude Desktop, Cursor, Cline, Jan.ai, or OpenClaw.</p>
+            </article>
+            <article class="release-pkg">
+              <code>.mcpb</code>
+              <h3 data-i18n="pkg_mcpb_title">MCPB Bundle</h3>
+              <p data-i18n="pkg_mcpb_body">Standard Registry-friendly extension package. Build your first index in the desktop app beforehand.</p>
+            </article>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
     </div>
   </main>
 
@@ -501,6 +582,7 @@
       <nav aria-label="Footer navigation" data-aria-zh="页脚导航">
         <a href="https://github.com/EllisMorrow/Caelune" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/EllisMorrow/Caelune/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footer_releases">Releases</a>
+        <a href="https://github.com/EllisMorrow/Caelune/wiki" target="_blank" rel="noopener noreferrer">Wiki</a>
         <a href="https://github.com/EllisMorrow/Caelune/blob/main/MCP_SETUP.md" target="_blank" rel="noopener noreferrer">MCP</a>
         <a href="https://opensource.org/license/mit" target="_blank" rel="noopener noreferrer">MIT</a>
       </nav>

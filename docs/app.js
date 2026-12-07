@@ -2,6 +2,7 @@
   const STORAGE_KEY = "caelune-site-language";
   const LEGACY_STORAGE_KEY = "omniclip-site-language";
   const HTML_KEYS = new Set(["hero_title"]);
+
   const translations = {
     en: {
       page_title: "Caelune | Private Knowledge, Local Retrieval",
@@ -22,22 +23,10 @@
       fact_local: "Indexing and queries stay on this device",
       fact_models: "CPU and NVIDIA CUDA supported",
       fact_license: "Open source under the MIT License",
-      runtime_ready: "Runtime ready",
-      tab_query: "Query",
-      tab_results: "Results",
-      tab_config: "Config",
-      tab_log: "Activity log",
-      query_label: "QUERY DESK",
-      query_question: "What matters most in these notes?",
-      stage_rerank: "Reranking · 4/6",
-      query_placeholder: "Search your local knowledge base",
-      search_button: "Search",
-      hybrid_cuda: "Hybrid · CUDA",
-      result_title: "Decision principles",
-      result_excerpt: "The best match is grounded in the original note and keeps its source path.",
       signal_formats: "One search surface",
       signal_hybrid: "Hybrid retrieval",
       signal_models: "Local embedding and reranking",
+      signal_privacy_title: "Zero telemetry",
       signal_privacy: "No usage tracking",
       features_kicker: "WHAT IT ACTUALLY DOES",
       features_title: "Turn scattered notes into a local index you can actually search.",
@@ -77,19 +66,34 @@
       mcp_title: "One local index, available to compatible AI clients.",
       mcp_body: "Caelune exposes only status and search over stdio—no write, delete, or file-editing tools.",
       mcp_setup: "Read MCP setup",
-      mcp_registry: "Open MCP Registry",
+      mcp_registry: "MCP Registry API",
+      mcp_tab_flow: "Tool flow",
+      mcp_tab_config: "Client config",
+      mcp_stdio_tag: "stdio · read-only",
       mcp_ready: "ready · hybrid",
       mcp_results: "15 sourced results",
       mcp_note: "Your client receives selected evidence. Your archive remains local.",
+      mcp_config_hint: "Claude Desktop / Cursor / OpenClaw",
+      mcp_copy: "Copy JSON",
+      mcp_copied: "Copied ✓",
       interface_kicker: "DESKTOP INTERFACE",
       interface_title: "See the work behind every result.",
       interface_intro: "Stage status, source paths, and match reasons stay visible.",
-      real_interface_badge: "PRODUCT INTERFACE",
-      real_interface_title: "Query Console and Results and Details",
-      real_interface_body: "Ask in natural language, follow each retrieval stage, and review the evidence before preparing context.",
+      real_interface_badge: "INTERACTIVE PREVIEW",
+      real_interface_title: "Query Console & Results Workbench",
+      real_interface_body: "Switch scenarios, run the 5-stage retrieval pipeline, and inspect source-linked hits before preparing context.",
+      preset_notes: "Markdown notes",
+      preset_pdf: "PDF paper",
+      preset_tika: "Tika archive",
+      runtime_ready: "Runtime ready · CUDA",
+      tab_query: "Query",
+      tab_results: "Results",
+      tab_config: "Config",
+      tab_log: "Activity log",
       live_query_kicker: "QUERY CONSOLE",
       live_query_title: "Search your local knowledge base",
-      live_status_reranking: "Reranking",
+      search_button: "Search",
+      wb_open_results: "View results →",
       live_min_relevance: "Min relevance",
       live_result_count: "Result count",
       live_query_sources: "Search sources",
@@ -106,17 +110,27 @@
       live_col_reason: "Why it matched",
       live_col_relevance: "Relevance",
       live_snippet_label: "SNIPPET DETAILS",
-      live_snippet_title: "Evidence remains connected to its source.",
-      live_snippet_body: "Select a result to inspect the matching passage and prepare only the context you want to use.",
-      interface_swipe_hint: "Swipe the cards to see more interface states.",
-      interface_query_label: "QUERY",
-      interface_query_title: "Know what the search is doing",
-      stage_semantic: "Semantic recall · 3/6",
-      demo_query: "How did I define opportunity cost?",
-      demo_result_one: "Decision journal / Opportunity cost",
-      demo_result_one_body: "Matched by semantic meaning and source structure.",
-      demo_result_two: "Notes / Trade-offs",
-      demo_result_two_body: "Related context from a different source.",
+      wb_config_kicker: "WORKSPACE & RUNTIME",
+      wb_config_title: "Isolated indexes and local hardware acceleration",
+      wb_config_badge: "Auto · CUDA available",
+      wb_cfg_vault_title: "Vault & Extension Roots",
+      wb_cfg_vault_body: "Markdown vaults, PDF directories, and Tika sources stay in separate workspaces and indexes.",
+      wb_cfg_watch_title: "Event-driven Live Watch",
+      wb_cfg_watch_body: "Debounces edits into quiet batch updates and runs isolated child workers to release memory.",
+      wb_cfg_watch_tag: "Calm batch mode",
+      wb_cfg_guard_title: "Memory & Sandbox Guards",
+      wb_cfg_guard_body: "PDF preflight runs in a memory-capped worker; Tika binds 127.0.0.1 with checksum & PID verification.",
+      wb_log_kicker: "ACTIVITY LOG",
+      wb_log_title: "Visible execution stages and recovery notes",
+      wb_log_badge: "Local audit trail",
+      wb_log_1_tag: "RUNTIME",
+      wb_log_1_body: "Auto probe selected NVIDIA CUDA for BGE-M3 embedding & cross-encoder rerank.",
+      wb_log_2_tag: "WATCH",
+      wb_log_2_body: "Incremental batch reconciled 4 modified Markdown notes in 0.4s; watcher returned to idle.",
+      wb_log_3_tag: "PDF WORKER",
+      wb_log_3_body: "Isolated subprocess parsed 2 PDF pages under JobObject memory guard; source metadata preserved.",
+      wb_log_4_tag: "MCP",
+      wb_log_4_body: "Read-only stdio self-check passed; serving omniclip.status and omniclip.search.",
       interface_start_label: "START",
       interface_start_title: "Runtime and index status",
       status_runtime: "Runtime ready",
@@ -132,12 +146,28 @@
       download_kicker: "GET STARTED",
       download_title: "Your knowledge base stays yours.",
       download_body: "Download the Windows build, choose a folder, install the local Runtime, and build your first index.",
+      download_meta: "Windows 10 / 11 (64-bit) · Latest v0.5.7 · CPU & NVIDIA CUDA · MIT Open Source",
       read_docs: "Read installation guide",
+      pkg_gui_title: "Desktop App",
+      pkg_gui_body: "Full Windows GUI for setup, initial indexing, Runtime management, live watch, and visual search.",
+      pkg_mcp_title: "Manual stdio MCP",
+      pkg_mcp_body: "Standalone headless Caelune-MCP.exe for Claude Desktop, Cursor, Cline, Jan.ai, or OpenClaw.",
+      pkg_mcpb_title: "MCPB Bundle",
+      pkg_mcpb_body: "Standard Registry-friendly extension package. Build your first index in the desktop app beforehand.",
       footer_tagline: "Private knowledge. Local retrieval.",
-      footer_releases: "Releases"
+      footer_releases: "Releases",
+      wb_stage_names: [
+        "Lexical recall · 1/5",
+        "Semantic recall · 2/5",
+        "Hybrid fusion · 3/5",
+        "Reranking · 4/5",
+        "Context ready · 5/5"
+      ],
+      wb_selection_tpl: "{selected} / {total} selected for context",
+      wb_score_label: "Score"
     },
     zh: {
-      page_title: "Caelune | 私人知识，本地检索",
+      page_title: "Caelune（凯露恩）| 私人知识，本地检索",
       page_description: "在 Windows 本地检索私人 Markdown、PDF 与 Tika 文档。通过桌面端使用混合检索，或用只读 MCP 连接兼容的 AI 客户端。",
       skip: "跳到主要内容",
       nav_features: "核心功能",
@@ -155,22 +185,10 @@
       fact_local: "索引和查询都在当前设备完成",
       fact_models: "支持 CPU 与 NVIDIA CUDA",
       fact_license: "MIT 许可的开源软件",
-      runtime_ready: "Runtime 已就绪",
-      tab_query: "查询",
-      tab_results: "结果与详情",
-      tab_config: "配置",
-      tab_log: "活动日志",
-      query_label: "查询台",
-      query_question: "这些笔记里最重要的是什么？",
-      stage_rerank: "正在重排 · 4/6",
-      query_placeholder: "搜索本地知识库",
-      search_button: "查询",
-      hybrid_cuda: "混合检索 · CUDA",
-      result_title: "决策原则",
-      result_excerpt: "结果来自原始笔记，并保留可追溯的来源路径。",
       signal_formats: "一个查询入口",
       signal_hybrid: "混合检索",
       signal_models: "本地向量与重排",
+      signal_privacy_title: "零遥测",
       signal_privacy: "不收集使用数据",
       features_kicker: "它实际做什么",
       features_title: "把散落的笔记，变成随时可查的本地索引。",
@@ -210,19 +228,34 @@
       mcp_title: "一个本地索引，供兼容的 AI 客户端调用。",
       mcp_body: "Caelune 只通过 stdio 提供状态和搜索，不提供写入、删除或修改文件的工具。",
       mcp_setup: "阅读 MCP 接入指南",
-      mcp_registry: "打开 MCP Registry",
+      mcp_registry: "MCP Registry 接口",
+      mcp_tab_flow: "调用流程",
+      mcp_tab_config: "客户端配置",
+      mcp_stdio_tag: "stdio · 只读",
       mcp_ready: "已就绪 · 混合模式",
       mcp_results: "15 条带来源结果",
       mcp_note: "客户端得到选定证据，完整知识库继续留在本地。",
+      mcp_config_hint: "Claude Desktop / Cursor / OpenClaw",
+      mcp_copy: "复制 JSON",
+      mcp_copied: "已复制 ✓",
       interface_kicker: "桌面端界面",
       interface_title: "查询做到哪一步，为什么命中，都摆在明面上。",
       interface_intro: "阶段状态、来源路径和命中原因始终清楚可查。",
-      real_interface_badge: "软件界面",
-      real_interface_title: "查询台与结果和详情",
-      real_interface_body: "输入自然语言问题，查看每个检索阶段，并在准备上下文前核对命中依据。",
+      real_interface_badge: "交互预览",
+      real_interface_title: "查询台与结果工作台",
+      real_interface_body: "切换示例场景、运行五阶段混合检索，并在组装上下文前核对每一条带来源的命中依据。",
+      preset_notes: "Markdown 笔记",
+      preset_pdf: "PDF 论文",
+      preset_tika: "Tika 扩展文档",
+      runtime_ready: "Runtime 已就绪 · CUDA",
+      tab_query: "查询",
+      tab_results: "结果与详情",
+      tab_config: "配置",
+      tab_log: "活动日志",
       live_query_kicker: "查询台",
       live_query_title: "查询本地知识库",
-      live_status_reranking: "正在重排",
+      search_button: "查询",
+      wb_open_results: "查看结果 →",
       live_min_relevance: "最低相关性",
       live_result_count: "查询条数",
       live_query_sources: "查询来源",
@@ -239,17 +272,27 @@
       live_col_reason: "命中原因",
       live_col_relevance: "相关性",
       live_snippet_label: "片段详情",
-      live_snippet_title: "检索依据始终与来源相连。",
-      live_snippet_body: "选择一条结果即可查看命中片段，并只准备你希望使用的上下文。",
-      interface_swipe_hint: "左右滑动卡片，可查看更多界面状态。",
-      interface_query_label: "查询",
-      interface_query_title: "清楚知道查询正在做什么",
-      stage_semantic: "语义召回 · 3/6",
-      demo_query: "我是怎样理解机会成本的？",
-      demo_result_one: "决策日志 / 机会成本",
-      demo_result_one_body: "根据语义含义与来源结构匹配。",
-      demo_result_two: "笔记 / 权衡取舍",
-      demo_result_two_body: "来自其他来源的相关上下文。",
+      wb_config_kicker: "工作区与 RUNTIME",
+      wb_config_title: "隔离的索引目录与本地硬件加速",
+      wb_config_badge: "Auto · CUDA 可用",
+      wb_cfg_vault_title: "知识库与扩展根目录",
+      wb_cfg_vault_body: "Markdown 主库、PDF 目录与 Tika 目录各自保持独立工作区与索引。",
+      wb_cfg_watch_title: "事件驱动增量监听",
+      wb_cfg_watch_body: "按安静时间将修改聚合成批量更新，并通过一次性子进程及时释放内存。",
+      wb_cfg_watch_tag: "克制批量模式",
+      wb_cfg_guard_title: "内存与沙箱防护",
+      wb_cfg_guard_body: "PDF 预检运行在受内存限制的独立子进程中；Tika 绑定 127.0.0.1 并校验哈希与 PID。",
+      wb_log_kicker: "活动日志",
+      wb_log_title: "可见的执行阶段与异常恢复记录",
+      wb_log_badge: "本地运行审计",
+      wb_log_1_tag: "RUNTIME",
+      wb_log_1_body: "Auto 探测已选用 NVIDIA CUDA 运行 BGE-M3 向量化与交叉编码重排。",
+      wb_log_2_tag: "热监听",
+      wb_log_2_body: "增量批次在 0.4 秒内完成 4 篇修改笔记的索引同步，监听回到轻量空闲。",
+      wb_log_3_tag: "PDF 子进程",
+      wb_log_3_body: "受 JobObject 内存约束的隔离进程完成 2 页 PDF 解析，来源元数据已保留。",
+      wb_log_4_tag: "MCP",
+      wb_log_4_body: "只读 stdio 自检通过，当前提供 omniclip.status 与 omniclip.search 工具。",
       interface_start_label: "开始",
       interface_start_title: "Runtime 与索引状态",
       status_runtime: "Runtime",
@@ -265,11 +308,212 @@
       download_kicker: "开始使用",
       download_title: "让知识库继续属于你。",
       download_body: "下载 Windows 版本，选择目录，安装本地 Runtime，然后建立第一个索引。",
+      download_meta: "Windows 10 / 11（64位）· 最新版本 v0.5.7 · 支持 CPU 与 NVIDIA CUDA · MIT 开源",
       read_docs: "阅读安装说明",
+      pkg_gui_title: "桌面端完整版",
+      pkg_gui_body: "完整的 Windows 图形界面，用于配置目录、首次建库、管理 Runtime、热监听与可视化查询。",
+      pkg_mcp_title: "独立 stdio MCP 包",
+      pkg_mcp_body: "无头运行包（Caelune-MCP.exe），适合手动接入 Claude Desktop、Cursor、Cline、Jan.ai 或 OpenClaw。",
+      pkg_mcpb_title: "MCPB 标准扩展包",
+      pkg_mcpb_body: "面向官方 MCP Registry 与支持 MCPB 客户端的标准分发包；使用前请先在桌面端完成建库。",
       footer_tagline: "私人知识，本地检索。",
-      footer_releases: "版本下载"
+      footer_releases: "版本下载",
+      wb_stage_names: [
+        "字面召回 · 1/5",
+        "语义召回 · 2/5",
+        "融合排序 · 3/5",
+        "交叉重排 · 4/5",
+        "上下文就绪 · 5/5"
+      ],
+      wb_selection_tpl: "已选 {selected} / {total} 条写入上下文",
+      wb_score_label: "相关性"
     }
   };
+
+  const scenarios = {
+    notes: {
+      en: {
+        query: "How did I define opportunity cost?",
+        hits: [
+          {
+            source: "Decision journal / Opportunity cost",
+            family: "Markdown",
+            reason: "Semantic match + Logseq block structure",
+            score: 94,
+            checked: true,
+            snippet: "Opportunity cost is not only what you spend, but the compounding attention and optionality you quietly forfeit by saying yes to a second-best commitment."
+          },
+          {
+            source: "Notes / Trade-offs",
+            family: "Markdown",
+            reason: "FTS5 exact phrase + heading link",
+            score: 87,
+            checked: true,
+            snippet: "When evaluating engineering refactors, weigh immediate delivery speed against long-term cognitive load—every abstraction carries an ongoing opportunity cost."
+          },
+          {
+            source: "Reading / Capital Allocation (p.14)",
+            family: "PDF",
+            reason: "Cross-encoder reranked semantic hit",
+            score: 79,
+            checked: false,
+            snippet: "Page 14: Explicit capital budgets make opportunity costs visible before resources fragment across overlapping initiatives."
+          }
+        ]
+      },
+      zh: {
+        query: "我是怎样理解机会成本的？",
+        hits: [
+          {
+            source: "决策日志 / 机会成本",
+            family: "Markdown",
+            reason: "语义高度匹配 + Logseq 块结构加权",
+            score: 94,
+            checked: true,
+            snippet: "机会成本不只是显性花费的时间或资金，更是当你答应一个次优选项时，隐性放弃的专注力与未来选择权。"
+          },
+          {
+            source: "笔记 / 权衡取舍",
+            family: "Markdown",
+            reason: "FTS5 字面命中 + 标题结构关联",
+            score: 87,
+            checked: true,
+            snippet: "评估架构重构时，应把短期交付速度与长期心智负担放在同一张表里比较——每一层抽象都有持续的机会成本。"
+          },
+          {
+            source: "阅读摘录 / 资本配置 (第14页)",
+            family: "PDF",
+            reason: "交叉编码器重排命中",
+            score: 79,
+            checked: false,
+            snippet: "第 14 页：显式预算约束能让机会成本在资源分散到多个并行项目之前就暴露出来。"
+          }
+        ]
+      }
+    },
+    pdf: {
+      en: {
+        query: "How does attention scaling affect long-context recall?",
+        hits: [
+          {
+            source: "Papers / Retrieval-Augmented-Survey.pdf (p.8)",
+            family: "PDF",
+            reason: "PDF page-level semantic + rerank",
+            score: 96,
+            checked: true,
+            snippet: "Page 8: Dense passage retrieval combined with late-stage cross-encoder reranking preserves recall precision even when chunk counts scale past 100k."
+          },
+          {
+            source: "Papers / Hybrid-Lexical-Vector.pdf (p.3)",
+            family: "PDF",
+            reason: "Exact terminology + vector fusion",
+            score: 89,
+            checked: true,
+            snippet: "Page 3: Reciprocal fusion prevents exact identifier queries from being diluted by broad semantic neighbors in long technical papers."
+          },
+          {
+            source: "Notes / RAG Benchmark Takeaways",
+            family: "Markdown",
+            reason: "Cross-family corroborating note",
+            score: 82,
+            checked: false,
+            snippet: "Local BGE-M3 + bge-reranker-v2-m3 consistently outperforms pure vector recall on domain jargon and mixed-language queries."
+          }
+        ]
+      },
+      zh: {
+        query: "长上下文召回中混合检索与重排的作用是什么？",
+        hits: [
+          {
+            source: "论文库 / Retrieval-Augmented-Survey.pdf (第8页)",
+            family: "PDF",
+            reason: "PDF 页级语义召回 + 交叉重排",
+            score: 96,
+            checked: true,
+            snippet: "第 8 页：在片段规模突破十万级时，稠密召回配合末段交叉编码重排仍能保持稳定的证据精确率。"
+          },
+          {
+            source: "论文库 / Hybrid-Lexical-Vector.pdf (第3页)",
+            family: "PDF",
+            reason: "精确术语命中 + 向量融合",
+            score: 89,
+            checked: true,
+            snippet: "第 3 页：倒数排序融合可以避免精确标识符查询在长篇技术论文中被宽泛的语义近邻稀释。"
+          },
+          {
+            source: "笔记 / RAG 基准测试复盘",
+            family: "Markdown",
+            reason: "跨格式来源互相印证",
+            score: 82,
+            checked: false,
+            snippet: "在专业术语与中英混杂场景下，本地 BGE-M3 加 bge-reranker-v2-m3 的组合明显优于纯向量召回。"
+          }
+        ]
+      }
+    },
+    tika: {
+      en: {
+        query: "Q3 vendor security review and data retention requirements",
+        hits: [
+          {
+            source: "Compliance / Security-Policy-2026.docx",
+            family: "Tika",
+            reason: "Tika extracted DOCX + FTS5 match",
+            score: 93,
+            checked: true,
+            snippet: "Section 4.2: Private knowledge stores must remain on local workstations; external API transmission requires explicit user review per snippet."
+          },
+          {
+            source: "Operations / Vendor-Audit-Matrix.xlsx",
+            family: "Tika",
+            reason: "Spreadsheet cell text + semantic hit",
+            score: 85,
+            checked: true,
+            snippet: "Row 19 — Local-first tools: Verified zero-telemetry posture, isolated subprocess parsing, and read-only MCP boundary."
+          },
+          {
+            source: "Reviews / Q3-Infra-Deck.pptx",
+            family: "Tika",
+            reason: "Slide notes semantic match",
+            score: 78,
+            checked: false,
+            snippet: "Slide 11: Keep raw documents in existing directories; avoid cloud sync lock-in when auditing sensitive internal archives."
+          }
+        ]
+      },
+      zh: {
+        query: "第三季度供应商安全评审与数据留存要求",
+        hits: [
+          {
+            source: "合规档案 / Security-Policy-2026.docx",
+            family: "Tika",
+            reason: "Tika 解析 DOCX + FTS5 字面命中",
+            score: 93,
+            checked: true,
+            snippet: "第 4.2 节：私有知识资料必须留存在本地工作站；向外部接口传递上下文前须经用户逐条确认筛选。"
+          },
+          {
+            source: "运营文档 / Vendor-Audit-Matrix.xlsx",
+            family: "Tika",
+            reason: "表格文本提取 + 语义匹配",
+            score: 85,
+            checked: true,
+            snippet: "第 19 行 — 本地优先工具：已核验零遥测策略、独立子进程解析隔离与只读 MCP 接口边界。"
+          },
+          {
+            source: "季度复盘 / Q3-Infra-Deck.pptx",
+            family: "Tika",
+            reason: "幻灯片备注语义命中",
+            score: 78,
+            checked: false,
+            snippet: "第 11 页：保留原始目录结构即可建库，避免在审计敏感资料时引入云端同步锁定。"
+          }
+        ]
+      }
+    }
+  };
+
+  document.documentElement.classList.add("js-ready");
 
   const languageButtons = [...document.querySelectorAll("[data-language]")];
   const textNodes = [...document.querySelectorAll("[data-i18n]")];
@@ -283,9 +527,28 @@
   const siteHeader = document.querySelector(".site-header");
   const siteNav = document.querySelector(".site-nav");
   const menuToggle = document.querySelector(".menu-toggle");
+  const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  const state = {
+    lang: "en",
+    preset: "notes",
+    tab: "query",
+    selectedHitIndex: 0,
+    checkedState: {
+      notes: [true, true, false],
+      pdf: [true, true, false],
+      tika: [true, true, false]
+    },
+    stageTimer: null,
+    currentStage: 4
+  };
 
   function storedLanguage() {
     try {
+      const params = new URLSearchParams(window.location.search);
+      const paramLang = (params.get("lang") || "").toLowerCase();
+      if (paramLang.startsWith("zh")) return "zh";
+      if (paramLang.startsWith("en")) return "en";
       return window.localStorage.getItem(STORAGE_KEY)
         || window.localStorage.getItem(LEGACY_STORAGE_KEY);
     } catch (_error) {
@@ -296,32 +559,39 @@
   function saveLanguage(language) {
     try {
       window.localStorage.setItem(STORAGE_KEY, language);
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("lang")) {
+        url.searchParams.set("lang", language);
+        window.history.replaceState(null, "", url.toString());
+      }
     } catch (_error) {
-      // A disabled storage surface should not block the language switch.
+      // Disabled storage or history restrictions should not block switching.
     }
   }
 
   function preferredLanguage() {
-    const stored = storedLanguage();
-    if (stored === "en" || stored === "zh") {
-      return stored;
-    }
+    const resolved = storedLanguage();
+    if (resolved === "en" || resolved === "zh") return resolved;
     return String(navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+  }
+
+  function currentDictionary() {
+    return translations[state.lang] || translations.en;
   }
 
   function applyLanguage(language) {
     const nextLanguage = language === "zh" ? "zh" : "en";
+    state.lang = nextLanguage;
     const dictionary = translations[nextLanguage];
-    document.documentElement.lang = nextLanguage;
+    document.documentElement.dataset.lang = nextLanguage;
+    document.documentElement.lang = nextLanguage === "zh" ? "zh-CN" : "en";
     document.body.dataset.language = nextLanguage;
     document.title = dictionary.page_title;
 
     textNodes.forEach((node) => {
       const key = node.dataset.i18n;
       const value = dictionary[key];
-      if (typeof value !== "string") {
-        return;
-      }
+      if (typeof value !== "string") return;
       if (HTML_KEYS.has(key)) {
         node.innerHTML = value;
       } else {
@@ -348,6 +618,7 @@
     });
 
     syncMenuToggleLabel(dictionary);
+    renderWorkbench();
 
     if (descriptionMeta) descriptionMeta.content = dictionary.page_description;
     if (ogTitle) ogTitle.content = dictionary.page_title;
@@ -361,7 +632,8 @@
     button.addEventListener("click", () => applyLanguage(button.dataset.language));
   });
 
-  function syncMenuToggleLabel(dictionary = translations[document.documentElement.lang] || translations.en) {
+  /* Mobile Menu */
+  function syncMenuToggleLabel(dictionary = currentDictionary()) {
     if (!menuToggle) return;
     const isOpen = menuToggle.getAttribute("aria-expanded") === "true";
     menuToggle.setAttribute("aria-label", isOpen ? dictionary.nav_menu_close : dictionary.nav_menu_open);
@@ -393,9 +665,266 @@
     setMenuOpen(false);
   });
 
+  /* Interactive Workbench */
+  const presetPills = [...document.querySelectorAll("[data-preset]")];
+  const wbTabs = [...document.querySelectorAll("[data-wb-tab]")];
+  const wbPanels = [...document.querySelectorAll("[data-wb-panel]")];
+  const wbQueryText = document.getElementById("wb-query-text");
+  const wbStageText = document.getElementById("wb-stage-text");
+  const wbStageNodes = [...document.querySelectorAll("#wb-stage-track [data-stage-idx]")];
+  const wbRunBtn = document.getElementById("wb-run-btn");
+  const wbJumpResults = document.getElementById("wb-jump-results");
+  const wbResultsBody = document.getElementById("wb-results-body");
+  const wbSelectionCount = document.getElementById("wb-selection-count");
+  const wbSnippetSource = document.getElementById("wb-snippet-source");
+  const wbSnippetMeta = document.getElementById("wb-snippet-meta");
+  const wbSnippetBody = document.getElementById("wb-snippet-body");
+  const sourceChips = [...document.querySelectorAll("[data-source-chip]")];
+
+  function renderStage(stageIdx) {
+    state.currentStage = stageIdx;
+    const dict = currentDictionary();
+    if (wbStageText) {
+      wbStageText.textContent = dict.wb_stage_names[stageIdx] || dict.wb_stage_names[4];
+    }
+    wbStageNodes.forEach((node, idx) => {
+      node.classList.remove("is-done", "is-current");
+      if (stageIdx === 4 || idx < stageIdx) {
+        node.classList.add("is-done");
+      } else if (idx === stageIdx) {
+        node.classList.add("is-current");
+      }
+    });
+  }
+
+  function runStageSimulation() {
+    if (state.stageTimer) {
+      window.clearInterval(state.stageTimer);
+      state.stageTimer = null;
+    }
+    if (reducedMotionQuery.matches) {
+      renderStage(4);
+      return;
+    }
+    let idx = 0;
+    renderStage(0);
+    state.stageTimer = window.setInterval(() => {
+      idx += 1;
+      if (idx >= 4) {
+        window.clearInterval(state.stageTimer);
+        state.stageTimer = null;
+        renderStage(4);
+      } else {
+        renderStage(idx);
+      }
+    }, 210);
+  }
+
+  function renderWorkbench() {
+    const scenario = scenarios[state.preset]?.[state.lang] || scenarios.notes.en;
+    const dict = currentDictionary();
+    const checks = state.checkedState[state.preset] || [true, true, false];
+
+    presetPills.forEach((pill) => {
+      pill.classList.toggle("is-active", pill.dataset.preset === state.preset);
+    });
+
+    if (wbQueryText) {
+      wbQueryText.textContent = scenario.query;
+    }
+
+    renderStage(state.currentStage);
+
+    if (wbResultsBody) {
+      wbResultsBody.replaceChildren();
+      scenario.hits.forEach((hit, idx) => {
+        const row = document.createElement("div");
+        row.className = "live-results-row live-result-item";
+        if (idx === state.selectedHitIndex) row.classList.add("is-selected-row");
+        row.setAttribute("role", "button");
+        row.setAttribute("tabindex", "0");
+
+        const checkCell = document.createElement("span");
+        checkCell.className = "wb-check-cell";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = Boolean(checks[idx]);
+        checkbox.setAttribute("aria-label", hit.source);
+        checkbox.addEventListener("click", (event) => {
+          event.stopPropagation();
+          checks[idx] = checkbox.checked;
+          updateSelectionCounter(checks, scenario.hits.length, dict);
+        });
+        const rank = document.createElement("span");
+        rank.textContent = `0${idx + 1}`;
+        checkCell.append(checkbox, rank);
+
+        const pageCell = document.createElement("span");
+        pageCell.className = "wb-page-cell";
+        const title = document.createElement("strong");
+        title.textContent = hit.source;
+        const badge = document.createElement("span");
+        badge.className = "wb-source-tag";
+        badge.textContent = hit.family;
+        pageCell.append(title, badge);
+
+        const reasonCell = document.createElement("span");
+        reasonCell.textContent = hit.reason;
+
+        const scoreCell = document.createElement("b");
+        scoreCell.textContent = String(hit.score);
+
+        row.append(checkCell, pageCell, reasonCell, scoreCell);
+
+        const selectRow = () => {
+          state.selectedHitIndex = idx;
+          renderWorkbench();
+        };
+        row.addEventListener("click", selectRow);
+        row.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            selectRow();
+          }
+        });
+
+        wbResultsBody.appendChild(row);
+      });
+    }
+
+    updateSelectionCounter(checks, scenario.hits.length, dict);
+
+    const activeHit = scenario.hits[state.selectedHitIndex] || scenario.hits[0];
+    if (activeHit) {
+      if (wbSnippetSource) wbSnippetSource.textContent = activeHit.source;
+      if (wbSnippetMeta) wbSnippetMeta.textContent = `${activeHit.family} · ${dict.wb_score_label} ${activeHit.score}`;
+      if (wbSnippetBody) wbSnippetBody.textContent = activeHit.snippet;
+    }
+  }
+
+  function updateSelectionCounter(checks, total, dict) {
+    if (!wbSelectionCount) return;
+    const selected = checks.filter(Boolean).length;
+    wbSelectionCount.textContent = dict.wb_selection_tpl
+      .replace("{selected}", String(selected))
+      .replace("{total}", String(total));
+  }
+
+  function switchWorkbenchTab(tabName) {
+    state.tab = tabName;
+    wbTabs.forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.wbTab === tabName));
+    });
+    wbPanels.forEach((panel) => {
+      panel.hidden = panel.dataset.wbPanel !== tabName;
+    });
+  }
+
+  presetPills.forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.preset = pill.dataset.preset;
+      state.selectedHitIndex = 0;
+      renderWorkbench();
+      runStageSimulation();
+    });
+  });
+
+  wbTabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => switchWorkbenchTab(tab.dataset.wbTab));
+    tab.addEventListener("keydown", (event) => {
+      let nextIdx = null;
+      if (event.key === "ArrowRight") nextIdx = (index + 1) % wbTabs.length;
+      else if (event.key === "ArrowLeft") nextIdx = (index - 1 + wbTabs.length) % wbTabs.length;
+      else if (event.key === "Home") nextIdx = 0;
+      else if (event.key === "End") nextIdx = wbTabs.length - 1;
+      if (nextIdx === null) return;
+      event.preventDefault();
+      wbTabs[nextIdx].focus();
+      switchWorkbenchTab(wbTabs[nextIdx].dataset.wbTab);
+    });
+  });
+
+  wbRunBtn?.addEventListener("click", () => {
+    switchWorkbenchTab("query");
+    runStageSimulation();
+  });
+
+  wbJumpResults?.addEventListener("click", () => {
+    switchWorkbenchTab("results");
+  });
+
+  sourceChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const next = !chip.classList.contains("is-on");
+      const activeCount = sourceChips.filter((c) => c.classList.contains("is-on")).length;
+      if (!next && activeCount <= 1) return;
+      chip.classList.toggle("is-on", next);
+      chip.setAttribute("aria-pressed", String(next));
+      const label = chip.textContent.replace(/^[✓○]\s*/, "");
+      chip.textContent = `${next ? "✓" : "○"} ${label}`;
+    });
+  });
+
+  /* MCP Terminal Switch & Copy */
+  const mcpTabBtns = [...document.querySelectorAll("[data-mcp-tab]")];
+  const mcpPanels = [...document.querySelectorAll("[data-mcp-panel]")];
+  const mcpCopyBtn = document.getElementById("mcp-copy-btn");
+  const MCP_SNIPPET = `{
+  "mcpServers": {
+    "caelune": {
+      "command": "C:\\\\Apps\\\\Caelune\\\\Caelune-MCP.exe",
+      "args": []
+    }
+  }
+}`;
+
+  mcpTabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.mcpTab;
+      mcpTabBtns.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.mcpTab === target)));
+      mcpPanels.forEach((p) => {
+        p.hidden = p.dataset.mcpPanel !== target;
+      });
+    });
+  });
+
+  mcpCopyBtn?.addEventListener("click", async () => {
+    const dict = currentDictionary();
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(MCP_SNIPPET);
+        copied = true;
+      }
+    } catch (_err) {
+      copied = false;
+    }
+    if (!copied) {
+      const textarea = document.createElement("textarea");
+      textarea.value = MCP_SNIPPET;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch (_err) {
+        copied = false;
+      }
+      textarea.remove();
+    }
+    if (copied) {
+      mcpCopyBtn.textContent = dict.mcp_copied;
+      window.setTimeout(() => {
+        mcpCopyBtn.textContent = currentDictionary().mcp_copy;
+      }, 1800);
+    }
+  });
+
+  /* Sticky Hero Theme Sync & Parallax */
   const pageContent = document.querySelector(".page-content");
   const heroMotionRoot = document.querySelector(".hero-stage .hero");
-  const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
   let headerFramePending = false;
 
   function syncHeaderTheme() {
@@ -427,6 +956,45 @@
   window.addEventListener("resize", () => {
     if (window.innerWidth > 700) setMenuOpen(false);
   });
+
+  /* Scroll Reveal & Active Nav Link Tracking */
+  const revealNodes = [...document.querySelectorAll(".reveal")];
+  const navLinks = [...document.querySelectorAll(".site-nav a[href^='#']")];
+  const trackedSections = navLinks
+    .map((link) => document.querySelector(link.getAttribute("href")))
+    .filter(Boolean);
+
+  if ("IntersectionObserver" in window && !reducedMotionQuery.matches) {
+    const revealObserver = new IntersectionObserver(
+      (entries, observer) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          entry.target.classList.add("is-visible");
+          observer.unobserve(entry.target);
+        });
+      },
+      { rootMargin: "0px 0px -8% 0px", threshold: 0.05 }
+    );
+    revealNodes.forEach((node) => revealObserver.observe(node));
+  } else {
+    revealNodes.forEach((node) => node.classList.add("is-visible"));
+  }
+
+  if ("IntersectionObserver" in window && trackedSections.length) {
+    const navObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const id = `#${entry.target.id}`;
+          navLinks.forEach((link) => {
+            link.classList.toggle("is-active", link.getAttribute("href") === id);
+          });
+        });
+      },
+      { rootMargin: "-35% 0px -55% 0px" }
+    );
+    trackedSections.forEach((sec) => navObserver.observe(sec));
+  }
 
   applyLanguage(preferredLanguage());
   syncHeaderTheme();
