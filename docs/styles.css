@@ -274,6 +274,7 @@ h3 {
 }
 
 .hero-scene,
+.hero-ambient,
 .hero-shade {
   position: absolute;
   inset: 0;
@@ -281,19 +282,39 @@ h3 {
 
 .hero-scene {
   z-index: -3;
-  background-image: url("./assets/caelune-knowledge-universe.jpg");
-  background-position: center center;
-  background-size: cover;
+  display: block;
   transform: translate3d(var(--scene-x), var(--scene-y), 0) scale(var(--scene-scale));
   transform-origin: 68% 48%;
   will-change: transform;
 }
 
+.hero-scene img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  object-position: 58% center;
+}
+
+.hero-ambient {
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 71% 50%, rgba(247, 212, 138, 0.14), transparent 22%),
+    radial-gradient(circle at 69% 50%, rgba(116, 211, 231, 0.12), transparent 32%);
+  animation: hero-glow 7s ease-in-out infinite alternate;
+}
+
+@keyframes hero-glow {
+  0% { opacity: 0.55; }
+  100% { opacity: 0.95; }
+}
+
 .hero-shade {
   z-index: -2;
   background:
-    linear-gradient(90deg, rgba(3, 16, 30, 0.96) 0%, rgba(4, 18, 33, 0.86) 26%, rgba(4, 18, 33, 0.3) 54%, rgba(4, 18, 33, 0.04) 76%),
-    linear-gradient(180deg, rgba(4, 17, 31, 0.34), transparent 46%, rgba(3, 15, 27, 0.32));
+    linear-gradient(90deg, rgba(3, 16, 30, 0.94) 0%, rgba(4, 18, 33, 0.72) 28%, rgba(4, 18, 33, 0.14) 50%, transparent 68%),
+    linear-gradient(180deg, rgba(4, 17, 31, 0.34), transparent 44%, rgba(3, 15, 27, 0.3));
 }
 
 .hero-grid {
@@ -1989,8 +2010,8 @@ html.js-ready .reveal:not(.is-visible) {
     padding-top: 124px;
   }
 
-  .hero-scene {
-    background-position: 58% center;
+  .hero-scene img {
+    object-position: 64% center;
   }
 
   .boundary-grid,
@@ -2180,22 +2201,34 @@ html.js-ready .reveal:not(.is-visible) {
   .hero {
     --scene-scale: 1.02;
     min-height: 580px;
+    background: #041322;
   }
 
   .hero-scene {
-    background-position: 67% center;
+    top: 68px;
+    transform-origin: 50% 70%;
+  }
+
+  .hero-scene img {
+    object-position: center center;
+  }
+
+  .hero-ambient {
+    background:
+      radial-gradient(circle at 50% 72%, rgba(247, 212, 138, 0.14), transparent 26%),
+      radial-gradient(circle at 50% 72%, rgba(116, 211, 231, 0.12), transparent 36%);
   }
 
   .hero-shade {
     background:
-      linear-gradient(180deg, rgba(3, 16, 30, 0.88) 0%, rgba(3, 16, 30, 0.72) 52%, rgba(3, 16, 30, 0.24) 78%, rgba(3, 15, 27, 0.5) 100%),
-      linear-gradient(90deg, rgba(3, 16, 30, 0.78), rgba(3, 16, 30, 0.16));
+      linear-gradient(180deg, rgba(4, 19, 34, 0.98) 0%, rgba(4, 19, 34, 0.88) 44%, rgba(4, 19, 34, 0.42) 58%, rgba(4, 19, 34, 0.06) 72%, rgba(3, 15, 27, 0.45) 100%),
+      linear-gradient(90deg, rgba(3, 16, 30, 0.3), transparent 55%);
   }
 
   .hero-grid {
     grid-template-columns: 1fr;
     align-items: start;
-    padding-top: 106px;
+    padding-top: 90px;
     padding-bottom: 120px;
   }
 
@@ -2205,7 +2238,7 @@ html.js-ready .reveal:not(.is-visible) {
 
   .eyebrow {
     max-width: 100%;
-    margin-bottom: 18px;
+    margin-bottom: 14px;
     padding: 7px 10px;
     font-size: 0.68rem;
     letter-spacing: 0.09em;
@@ -2213,19 +2246,19 @@ html.js-ready .reveal:not(.is-visible) {
 
   .hero h1,
   html[data-lang="zh"] .hero h1 {
-    max-width: 7.5em;
-    margin-bottom: 18px;
-    font-size: clamp(2.75rem, 13.5vw, 3.85rem);
-    line-height: 1.03;
+    max-width: 100%;
+    margin-bottom: 14px;
+    font-size: clamp(2.3rem, 10.4vw, 3.35rem);
+    line-height: 1.05;
     overflow-wrap: anywhere;
   }
 
   .hero-lead {
     max-width: 30em;
-    margin-bottom: 22px;
+    margin-bottom: 18px;
     color: #c5d0d8;
-    font-size: 0.96rem;
-    line-height: 1.55;
+    font-size: 0.94rem;
+    line-height: 1.52;
   }
 
   .hero-actions {
@@ -2236,21 +2269,23 @@ html.js-ready .reveal:not(.is-visible) {
 
   .hero-actions .button {
     width: min(100%, 320px);
-    min-height: 46px;
+    min-height: 45px;
   }
 
   .hero-facts {
     display: grid;
-    gap: 8px;
+    gap: 6px;
     max-width: 330px;
-    margin-top: 18px;
-    color: #bdc9d1;
+    margin-top: 14px;
+    color: #c9d5de;
     font-size: 0.78rem;
+    text-shadow: 0 1px 12px rgba(3, 16, 30, 0.92);
   }
 
   .hero-scroll-hint {
-    bottom: 84px;
+    bottom: 80px;
     font-size: 0.68rem;
+    text-shadow: 0 2px 12px rgba(3, 16, 30, 0.95);
   }
 
   .page-content {
@@ -2500,7 +2535,8 @@ html.js-ready .reveal:not(.is-visible) {
     transition-duration: 0.01ms !important;
   }
 
-  .hero-scroll-hint::after {
+  .hero-scroll-hint::after,
+  .hero-ambient {
     animation: none;
   }
 

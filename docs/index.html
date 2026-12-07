@@ -25,7 +25,8 @@
 
   <link rel="canonical" href="https://ellismorrow.github.io/Caelune/">
   <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
-  <link rel="preload" as="image" href="./assets/caelune-knowledge-universe.jpg" fetchpriority="high">
+  <link rel="preload" as="image" href="./assets/hero-desktop.webp" type="image/webp" media="(min-width: 701px)" fetchpriority="high">
+  <link rel="preload" as="image" href="./assets/hero-mobile.webp" type="image/webp" media="(max-width: 700px)" fetchpriority="high">
   <link rel="stylesheet" href="./styles.css">
 
   <script>
@@ -100,7 +101,13 @@
   <main id="main-content">
     <div class="hero-stage" id="top">
       <section class="hero" aria-labelledby="hero-title">
-        <div class="hero-scene" aria-hidden="true"></div>
+        <picture class="hero-scene" aria-hidden="true">
+          <source media="(max-width: 700px)" srcset="./assets/hero-mobile.webp" type="image/webp">
+          <source media="(max-width: 700px)" srcset="./assets/hero-mobile.jpg" type="image/jpeg">
+          <source srcset="./assets/hero-desktop.webp" type="image/webp">
+          <img src="./assets/hero-desktop.jpg" alt="" fetchpriority="high" decoding="async">
+        </picture>
+        <div class="hero-ambient" aria-hidden="true"></div>
         <div class="hero-shade" aria-hidden="true"></div>
         <div class="container hero-grid">
           <div class="hero-copy">
