@@ -24,10 +24,13 @@ from omniclip_rag.models import (
     SearchHit,
 )
 from omniclip_rag.query_subprocess import (
+    ResidentQueryWorkerManager,
+    _signal_query_worker_job_terminate,
     config_to_payload,
     execute_query_request,
     query_worker_command,
     query_worker_environment,
+    query_worker_runtime_signature,
     query_result_from_payload,
     query_result_to_payload,
     run_query_worker,
@@ -593,6 +596,474 @@ class MultiVaultQueryWorkerTests(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def _build_indexed_vault(self, data_root: Path, vault_dir: Path, note_text: str) -> AppConfig:
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        (vault_dir / 'note.md').write_text(note_text, encoding='utf-8')
+        paths = ensure_data_paths(str(data_root), str(vault_dir))
+        config = AppConfig(
+            vault_path=str(vault_dir),
+            data_root=str(paths.global_root),
+            vector_backend='disabled',
+            reranker_enabled=False,
+            query_score_threshold=0.0,
+        )
+        service = OmniClipService(config, paths)
+        try:
+            service.rebuild_index()
+        finally:
+            service.close()
+        return config
 
-if __name__ == '__main__':
-    unittest.main()
+    def test_resident_query_worker_reuses_pid_across_queries_and_vault_switches_but_recycles_on_config_change(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix='omniclip-resident-query-test-'))
+        manager = ResidentQueryWorkerManager(idle_timeout=30.0)
+        try:
+            data_root = root / 'data'
+            cfg_a = self._build_indexed_vault(
+                data_root,
+                root / 'vault_a',
+                '- AlphaVaultKeyword 专属内容\n  - 这是第一个库\n',
+            )
+            cfg_b = self._build_indexed_vault(
+                data_root,
+                root / 'vault_b',
+                '- BetaVaultKeyword 专属内容\n  - 这是第二个库\n',
+            )
+
+            progress_events: list[dict[str, object]] = []
+            req1 = {
+                'config': config_to_payload(cfg_a),
+                'query_text': 'AlphaVaultKeyword',
+                'copy_result': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'query_mode': 'hybrid',
+            }
+            payload1, err1 = manager.run_query(req1, on_progress=progress_events.append)
+            self.assertEqual(err1, '')
+            assert payload1 is not None
+            self.assertEqual(payload1['status'], 'ok')
+            pid1 = payload1['worker_pid']
+            self.assertEqual(manager.worker_pid, pid1)
+            self.assertTrue(progress_events)
+            self.assertTrue(any('AlphaVaultKeyword' in str(h.get('rendered_text') or '') for h in payload1['result']['hits']))
+
+            # Same data_root & model signature, different vault -> must reuse SAME resident PID!
+            req2 = {
+                'config': config_to_payload(cfg_b),
+                'query_text': 'BetaVaultKeyword',
+                'copy_result': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'query_mode': 'hybrid',
+            }
+            payload2, err2 = manager.run_query(req2)
+            self.assertEqual(err2, '')
+            assert payload2 is not None
+            self.assertEqual(payload2['worker_pid'], pid1)
+            self.assertTrue(any('BetaVaultKeyword' in str(h.get('rendered_text') or '') for h in payload2['result']['hits']))
+
+            # Changing runtime signature (e.g. vector_device='cpu') -> must spawn NEW resident PID!
+            cfg_b_cpu = AppConfig(**{**config_to_payload(cfg_b), 'vector_device': 'cpu'})
+            self.assertNotEqual(
+                query_worker_runtime_signature(cfg_b),
+                query_worker_runtime_signature(cfg_b_cpu),
+            )
+            req3 = {
+                'config': config_to_payload(cfg_b_cpu),
+                'query_text': 'BetaVaultKeyword',
+                'copy_result': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'query_mode': 'hybrid',
+            }
+            payload3, err3 = manager.run_query(req3)
+            self.assertEqual(err3, '')
+            assert payload3 is not None
+            self.assertNotEqual(payload3['worker_pid'], pid1)
+        finally:
+            manager.shutdown(graceful=False)
+            _close_fault_handler()
+            logging.shutdown()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_resident_query_worker_idle_exit_and_transparent_respawn(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix='omniclip-resident-idle-test-'))
+        manager = ResidentQueryWorkerManager(idle_timeout=0.5)
+        try:
+            cfg = self._build_indexed_vault(
+                root / 'data',
+                root / 'vault',
+                '- IdleTimeoutNote\n  - 空闲退出后再次唤醒\n',
+            )
+            req = {
+                'config': config_to_payload(cfg),
+                'query_text': 'IdleTimeoutNote',
+                'copy_result': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'query_mode': 'hybrid',
+            }
+            payload1, err1 = manager.run_query(req)
+            self.assertEqual(err1, '')
+            assert payload1 is not None
+            pid1 = payload1['worker_pid']
+
+            deadline = time.monotonic() + 5.0
+            while manager.worker_pid is not None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIsNone(manager.worker_pid)
+
+            payload2, err2 = manager.run_query(req)
+            self.assertEqual(err2, '')
+            assert payload2 is not None
+            self.assertNotEqual(payload2['worker_pid'], pid1)
+            self.assertGreaterEqual(len(payload2['result']['hits']), 1)
+        finally:
+            manager.shutdown(graceful=False)
+            _close_fault_handler()
+            logging.shutdown()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_resident_query_worker_recovers_when_idle_child_dies_between_queries(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix='omniclip-resident-dead-idle-'))
+        manager = ResidentQueryWorkerManager(idle_timeout=30.0)
+        try:
+            cfg = self._build_indexed_vault(
+                root / 'data',
+                root / 'vault',
+                '- CrashRecoverNote\n  - 崩溃后重新拉起\n',
+            )
+            req = {
+                'config': config_to_payload(cfg),
+                'query_text': 'CrashRecoverNote',
+                'copy_result': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'query_mode': 'hybrid',
+            }
+            payload1, err1 = manager.run_query(req)
+            self.assertEqual(err1, '')
+            assert payload1 is not None
+            pid1 = payload1['worker_pid']
+            with manager._state_lock:
+                proc = manager._process
+                job_handle = manager._job_handle
+            if job_handle:
+                _signal_query_worker_job_terminate(job_handle)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            if proc is not None:
+                proc.wait(timeout=5)
+
+            payload2, err2 = manager.run_query(req)
+            self.assertEqual(err2, '')
+            assert payload2 is not None
+            self.assertNotEqual(payload2['worker_pid'], pid1)
+            self.assertGreaterEqual(len(payload2['result']['hits']), 1)
+        finally:
+            manager.shutdown(graceful=False)
+            _close_fault_handler()
+            logging.shutdown()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_resident_query_worker_cancel_and_mid_query_crash_recovery(self) -> None:
+        slow_or_crash_script = """
+import json, os, socket, sys, time
+port = int(sys.argv[1])
+mode = sys.argv[2]
+token = os.environ['OMNICLIP_QUERY_WORKER_TOKEN']
+s = socket.create_connection(('127.0.0.1', port), timeout=10)
+s.sendall((json.dumps({'auth': token, 'pid': os.getpid()}) + '\\n').encode())
+buf = bytearray()
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    buf.extend(chunk)
+    while b'\\n' in buf:
+        idx = buf.find(b'\\n')
+        line = bytes(buf[:idx]).decode()
+        del buf[:idx + 1]
+        msg = json.loads(line)
+        op = msg.get('op')
+        if op == 'ping':
+            s.sendall((json.dumps({'type': 'pong', 'pid': os.getpid()}) + '\\n').encode())
+        elif op == 'shutdown':
+            s.sendall((json.dumps({'type': 'bye'}) + '\\n').encode())
+            sys.exit(0)
+        elif op == 'query':
+            if mode == 'crash':
+                os._exit(77)
+            s.sendall((json.dumps({'type': 'progress', 'request_id': msg['request_id'], 'payload': {'overall_percent': 10}}) + '\\n').encode())
+            time.sleep(30)
+"""
+        # 1) Test cancellation via worker.cancel()
+        mode_box = ['hang']
+        cancel_manager = ResidentQueryWorkerManager(
+            idle_timeout=30.0,
+            command_builder=lambda *, worker_port, idle_timeout: [
+                sys.executable, '-c', slow_or_crash_script, str(worker_port), mode_box[0],
+            ],
+        )
+        try:
+            from PySide6 import QtCore
+
+            config = AppConfig(vault_path=str(Path('vault').resolve()), data_root=str(Path('data-root').resolve()))
+            worker = QueryWorker(
+                config=config,
+                paths=SimpleNamespace(),
+                query_text='cancel-me',
+                copy_result=False,
+                score_threshold=0.0,
+                allowed_families=('markdown',),
+                worker_manager=cancel_manager,
+            )
+            progress_seen = threading.Event()
+            worker.progress.connect(lambda _p: progress_seen.set(), QtCore.Qt.ConnectionType.DirectConnection)
+            results: list[tuple[object, str]] = []
+
+            def run_in_thread() -> None:
+                worker._using_resident = True
+                try:
+                    results.append(cancel_manager.run_query(
+                        worker._request_payload(),
+                        on_progress=lambda p: worker.progress.emit(p),
+                        cancel_event=worker._cancel_event,
+                    ))
+                finally:
+                    worker._using_resident = False
+
+            th = threading.Thread(target=run_in_thread)
+            th.start()
+            self.assertTrue(progress_seen.wait(timeout=5.0))
+            worker.cancel()
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(results, [(None, '查询已取消')])
+            self.assertIsNone(cancel_manager.worker_pid)
+        finally:
+            cancel_manager.shutdown(graceful=False)
+
+        # 2) Test mid-query crash triggers QueryWorker CPU-semantic fallback
+        mode_box[0] = 'crash'
+        crash_manager = ResidentQueryWorkerManager(
+            idle_timeout=30.0,
+            command_builder=lambda *, worker_port, idle_timeout: [
+                sys.executable, '-c', slow_or_crash_script, str(worker_port), mode_box[0],
+            ],
+        )
+        try:
+            config = AppConfig(vault_path=str(Path('vault').resolve()), data_root=str(Path('data-root').resolve()))
+            worker = QueryWorker(
+                config=config,
+                paths=SimpleNamespace(),
+                query_text='crash-me',
+                copy_result=False,
+                score_threshold=0.0,
+                allowed_families=('markdown',),
+                worker_manager=crash_manager,
+            )
+            fallback_result = QueryResult(hits=[], context_text='', insights=QueryInsights())
+            fallback_payload = {
+                'status': 'ok',
+                'query_text': 'crash-me',
+                'copied': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'result': query_result_to_payload(fallback_result),
+                'status_snapshot': {},
+            }
+            successes: list[object] = []
+            worker.succeeded.connect(successes.append)
+            orig_run_child = worker._run_child
+
+            def fake_run_child(req, *, use_resident=False):
+                if use_resident:
+                    return orig_run_child(req, use_resident=True)
+                return fallback_payload, ''
+
+            with patch.object(worker, '_run_child', side_effect=fake_run_child):
+                worker._run()
+            self.assertEqual(len(successes), 1)
+            self.assertIn('semantic_query_process_cpu_recovered', successes[0].result.insights.runtime_warnings)
+            self.assertIsNone(crash_manager.worker_pid)
+        finally:
+            crash_manager.shutdown(graceful=False)
+
+    def test_query_workspace_lifecycle_shuts_down_or_invalidates_resident_worker(self) -> None:
+        from PySide6 import QtWidgets
+        from omniclip_rag.ui_next_qt.query_workspace import QueryWorkspace
+        from omniclip_rag.ui_next_qt.theme import build_theme
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        del app
+        root = Path(tempfile.mkdtemp(prefix='omniclip-qw-lifecycle-'))
+        try:
+            paths = ensure_data_paths(str(root / 'data'), str(root / 'vault'))
+            config = AppConfig(vault_path=str(root / 'vault'), data_root=str(paths.global_root))
+            qw = QueryWorkspace(
+                config=config,
+                paths=paths,
+                language_code='zh-CN',
+                theme=build_theme('dark', 100),
+            )
+            with patch('omniclip_rag.ui_next_qt.query_workspace.shutdown_resident_query_worker') as shutdown_mock, \
+                 patch('omniclip_rag.ui_next_qt.query_workspace.get_resident_query_worker_manager') as mgr_mock:
+                qw.update_runtime(config=config, paths=paths)
+                mgr_mock.return_value.invalidate_for_config.assert_called_once_with(config)
+                qw.set_external_block_state(blocked=False)
+                shutdown_mock.assert_not_called()
+                qw.set_external_block_state(blocked=True, title='重建中')
+                shutdown_mock.assert_called_once_with(graceful=True)
+                qw.shutdown()
+                self.assertEqual(shutdown_mock.call_count, 2)
+            qw.deleteLater()
+        finally:
+            _close_fault_handler()
+            logging.shutdown()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_resident_query_worker_cancel_during_startup_before_handshake_returns_promptly(self) -> None:
+        hang_before_connect = 'import time; time.sleep(30)'
+        manager = ResidentQueryWorkerManager(
+            idle_timeout=30.0,
+            startup_timeout=15.0,
+            command_builder=lambda *, worker_port, idle_timeout: [
+                sys.executable, '-c', hang_before_connect,
+            ],
+        )
+        try:
+            config = AppConfig(vault_path=str(Path('vault').resolve()), data_root=str(Path('data-root').resolve()))
+            worker = QueryWorker(
+                config=config,
+                paths=SimpleNamespace(),
+                query_text='cancel-before-handshake',
+                copy_result=False,
+                score_threshold=0.0,
+                allowed_families=('markdown',),
+                worker_manager=manager,
+            )
+            results: list[tuple[object, str]] = []
+
+            def run_in_thread() -> None:
+                worker._using_resident = True
+                try:
+                    results.append(manager.run_query(
+                        worker._request_payload(),
+                        cancel_event=worker._cancel_event,
+                    ))
+                finally:
+                    worker._using_resident = False
+
+            th = threading.Thread(target=run_in_thread)
+            th.start()
+            deadline = time.monotonic() + 5.0
+            spawned_proc = None
+            while time.monotonic() < deadline:
+                with manager._state_lock:
+                    spawned_proc = manager._process
+                if spawned_proc is not None:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(spawned_proc)
+
+            cancel_started = time.monotonic()
+            worker.cancel()
+            th.join(timeout=3.0)
+            elapsed = time.monotonic() - cancel_started
+
+            self.assertFalse(th.is_alive())
+            self.assertLess(elapsed, 2.5)
+            self.assertEqual(results, [(None, '查询已取消')])
+            self.assertIsNone(manager.worker_pid)
+            self.assertIsNone(manager._job_handle)
+            assert spawned_proc is not None
+            self.assertIsNotNone(spawned_proc.poll())
+        finally:
+            manager.shutdown(graceful=False)
+
+    def test_resident_query_worker_binds_owned_job_object_on_windows(self) -> None:
+        if sys.platform != 'win32':
+            self.skipTest('Windows JobObject ownership test')
+        root = Path(tempfile.mkdtemp(prefix='omniclip-resident-job-test-'))
+        manager = ResidentQueryWorkerManager(idle_timeout=30.0)
+        try:
+            cfg = self._build_indexed_vault(
+                root / 'data',
+                root / 'vault',
+                '- JobObjectOwnership\n  - 仅作用于自有句柄\n',
+            )
+            req = {
+                'config': config_to_payload(cfg),
+                'query_text': 'JobObjectOwnership',
+                'copy_result': False,
+                'score_threshold': 0.0,
+                'allowed_families': ['markdown'],
+                'query_mode': 'hybrid',
+            }
+            payload, err = manager.run_query(req)
+            self.assertEqual(err, '')
+            assert payload is not None
+            with manager._state_lock:
+                job_handle = manager._job_handle
+            self.assertIsNotNone(job_handle)
+            manager.shutdown(graceful=True)
+            with manager._state_lock:
+                self.assertIsNone(manager._job_handle)
+                self.assertIsNone(manager._process)
+        finally:
+            manager.shutdown(graceful=False)
+            _close_fault_handler()
+            logging.shutdown()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_windows_job_bind_failure_terminates_suspended_process_and_fails_explicitly(self) -> None:
+        if sys.platform != 'win32':
+            self.skipTest('Windows suspended JobObject bind failure test')
+        from omniclip_rag.query_subprocess import _query_worker_kernel32
+
+        real_kernel32 = _query_worker_kernel32()
+        resume_calls: list[int] = []
+        assign_calls: list[tuple[int, int]] = []
+
+        class _Kernel32Wrapper:
+            def __getattr__(self, name: str):
+                return getattr(real_kernel32, name)
+
+            def AssignProcessToJobObject(self, job, proc):
+                assign_calls.append((int(getattr(job, 'value', job) or 0), int(getattr(proc, 'value', proc) or 0)))
+                return 0
+
+            def ResumeThread(self, thread_handle):
+                resume_calls.append(int(getattr(thread_handle, 'value', thread_handle) or 0))
+                return real_kernel32.ResumeThread(thread_handle)
+
+        manager = ResidentQueryWorkerManager(
+            idle_timeout=30.0,
+            command_builder=lambda *, worker_port, idle_timeout: [
+                sys.executable, '-c', 'import time; time.sleep(10)',
+            ],
+        )
+        config = AppConfig(vault_path=str(Path('vault').resolve()), data_root=str(Path('data-root').resolve()))
+        req = {
+            'config': config_to_payload(config),
+            'query_text': 'bind-failure',
+            'copy_result': False,
+            'score_threshold': 0.0,
+            'allowed_families': ['markdown'],
+            'query_mode': 'hybrid',
+        }
+        try:
+            with patch('omniclip_rag.query_subprocess._query_worker_kernel32', return_value=_Kernel32Wrapper()):
+                payload, err = manager.run_query(req)
+            self.assertIsNone(payload)
+            self.assertIn('查询子进程启动失败', err)
+            self.assertTrue(assign_calls)
+            self.assertEqual(resume_calls, [])
+            self.assertIsNone(manager.worker_pid)
+            with manager._state_lock:
+                self.assertIsNone(manager._job_handle)
+                self.assertIsNone(manager._process)
+        finally:
+            manager.shutdown(graceful=False)

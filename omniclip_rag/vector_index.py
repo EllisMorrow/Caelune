@@ -97,6 +97,12 @@ _MIN_SAFE_WRITE_BATCH_ROWS = 32
 _MIN_RETRY_WRITE_BATCH_ROWS = 8
 _VECTOR_PROGRESS_HEARTBEAT_SECONDS = 0.75
 _VECTOR_PRESSURE_SLEEP_SECONDS = 0.35
+_VECTOR_PRESSURE_STALL_TIMEOUT_SECONDS = 45.0
+_VECTOR_CONTROL_POLL_SECONDS = 0.05
+_VECTOR_WRITER_JOIN_TIMEOUT_SECONDS = 1.0
+_VECTOR_WRITER_SETTLE_WAIT_SECONDS = 1.0
+_ACTIVE_VECTOR_WRITERS_LOCK = threading.Lock()
+_ACTIVE_VECTOR_WRITERS: dict[str, tuple[threading.Thread, threading.Event]] = {}
 _VECTOR_TEXT_CHAR_LIMITS = {
     'cpu': 8000,
     'cuda': 8000,
@@ -396,6 +402,86 @@ class LanceDbVectorIndex:
         self._vector_dimension: int | None = None
         self._last_execution_report: dict[str, object] = {}
 
+    def ensure_writer_idle(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wait_timeout: float | None = None,
+    ) -> None:
+        self._ensure_no_active_writer(cancel_event=cancel_event, wait_timeout=wait_timeout)
+
+    def _writer_registry_key(self) -> str:
+        try:
+            resolved = str(self._db_dir.resolve())
+        except Exception:
+            resolved = str(self._db_dir)
+        return resolved.lower() if os.name == 'nt' else resolved
+
+    def _ensure_no_active_writer(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wait_timeout: float | None = None,
+    ) -> None:
+        key = self._writer_registry_key()
+        with _ACTIVE_VECTOR_WRITERS_LOCK:
+            entry = _ACTIVE_VECTOR_WRITERS.get(key)
+        if entry is None:
+            return
+        active_thread, active_abort = entry
+        if active_thread is threading.current_thread():
+            return
+        if not active_thread.is_alive():
+            with _ACTIVE_VECTOR_WRITERS_LOCK:
+                if _ACTIVE_VECTOR_WRITERS.get(key) == entry:
+                    _ACTIVE_VECTOR_WRITERS.pop(key, None)
+            return
+
+        active_abort.set()
+        effective_timeout = (
+            max(float(_VECTOR_WRITER_SETTLE_WAIT_SECONDS), 0.0)
+            if wait_timeout is None
+            else max(float(wait_timeout), 0.0)
+        )
+        deadline = time.perf_counter() + effective_timeout
+        while active_thread.is_alive():
+            if cancel_event is not None and cancel_event.is_set():
+                raise BuildCancelledError('cancelled')
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                break
+            active_thread.join(timeout=min(remaining, _VECTOR_CONTROL_POLL_SECONDS))
+
+        if not active_thread.is_alive():
+            with _ACTIVE_VECTOR_WRITERS_LOCK:
+                if _ACTIVE_VECTOR_WRITERS.get(key) == entry:
+                    _ACTIVE_VECTOR_WRITERS.pop(key, None)
+            return
+
+        raise RuntimeError(
+            'Previous vector writer for this index is still active and has not exited; '
+            'refusing to start a new write operation until it finishes.'
+        )
+
+    def _register_active_writer(self, thread: threading.Thread, abort_event: threading.Event) -> None:
+        key = self._writer_registry_key()
+        with _ACTIVE_VECTOR_WRITERS_LOCK:
+            existing = _ACTIVE_VECTOR_WRITERS.get(key)
+            if existing is not None:
+                existing_thread, _existing_abort = existing
+                if existing_thread.is_alive() and existing_thread is not thread:
+                    raise RuntimeError(
+                        'Previous vector writer for this index is still active and has not exited; '
+                        'refusing to start a new write operation until it finishes.'
+                    )
+            _ACTIVE_VECTOR_WRITERS[key] = (thread, abort_event)
+
+    def _unregister_active_writer(self, thread: threading.Thread, abort_event: threading.Event) -> None:
+        key = self._writer_registry_key()
+        with _ACTIVE_VECTOR_WRITERS_LOCK:
+            if _ACTIVE_VECTOR_WRITERS.get(key) == (thread, abort_event):
+                _ACTIVE_VECTOR_WRITERS.pop(key, None)
+
     def rebuild(
         self,
         documents: Iterable[dict[str, str]],
@@ -407,6 +493,7 @@ class LanceDbVectorIndex:
         progress_offset: int = 0,
         reset_index: bool = True,
     ) -> None:
+        self._ensure_no_active_writer(cancel_event=cancel_event)
         if reset_index:
             self.reset()
         if total is None:
@@ -425,10 +512,13 @@ class LanceDbVectorIndex:
 
         processed = max(int(progress_offset or 0), 0)
         encoded = max(int(progress_offset or 0), 0)
+        model_load_elapsed_ms = 0.0
         encode_elapsed_total_ms = 0.0
         prepare_elapsed_total_ms = 0.0
         write_elapsed_total_ms = 0.0
+        pressure_wait_elapsed_ms = 0.0
         write_flush_count = 0
+        pressure_flush_count = 0
         staged_rows_hint = 0
         resolved_device = resolve_vector_device(self.config.vector_device)
         controller = BuildPerformanceController(self.config, resolved_device)
@@ -440,9 +530,14 @@ class LanceDbVectorIndex:
         write_queue: queue.Queue = queue.Queue(maxsize=max(int(write_queue_capacity), 1))
         completion_queue: queue.Queue = queue.Queue()
         writer_stop = threading.Event()
+        writer_abort = threading.Event()
+        force_flush_event = threading.Event()
         writer_thread: threading.Thread | None = None
+        completed_normally = False
         progress_emit_lock = threading.Lock()
         pending_prepared_document: tuple[dict[str, str], str, dict[str, int | bool]] | None = None
+        pressure_stall_started_at: float | None = None
+        pressure_stall_signature: tuple[int, int] = (encoded, processed)
 
         def progress_display_current() -> int:
             return min(total, processed) if total and total > 0 else processed
@@ -452,6 +547,13 @@ class LanceDbVectorIndex:
 
         def current_progress_ratio() -> float:
             return (pipeline_progress_current() / total) if total and total > 0 else 0.0
+
+        def note_forward_progress() -> None:
+            nonlocal pressure_stall_started_at, pressure_stall_signature
+            signature = (encoded, processed)
+            if signature != pressure_stall_signature:
+                pressure_stall_signature = signature
+                pressure_stall_started_at = None
 
         last_vector_heartbeat_at = 0.0
 
@@ -466,10 +568,13 @@ class LanceDbVectorIndex:
                     'write_queue_depth': write_queue.qsize(),
                     'write_queue_capacity': write_queue_capacity,
                     'staged_write_rows': staged_rows_hint,
+                    'model_load_elapsed_ms': round(model_load_elapsed_ms, 3),
                     'encode_elapsed_total_ms': round(encode_elapsed_total_ms, 3),
                     'prepare_elapsed_total_ms': round(prepare_elapsed_total_ms, 3),
                     'write_elapsed_total_ms': round(write_elapsed_total_ms, 3),
+                    'pressure_wait_elapsed_ms': round(pressure_wait_elapsed_ms, 3),
                     'write_flush_count': write_flush_count,
+                    'pressure_flush_count': pressure_flush_count,
                 }
                 if stage_status:
                     payload['stage_status'] = stage_status
@@ -488,7 +593,137 @@ class LanceDbVectorIndex:
             last_vector_heartbeat_at = now
             emit_vector_progress(snapshot, stage_status=stage_status, extra=extra)
 
+        def build_execution_report(status: str, *, extra: dict[str, object] | None = None) -> dict[str, object]:
+            report: dict[str, object] = {
+                'status': status,
+                'profile': controller.profile,
+                'resolved_device': resolved_device,
+                'total_documents': total,
+                'encoded_count': encoded,
+                'written_count': processed,
+                'model_load_elapsed_ms': round(model_load_elapsed_ms, 3),
+                'encode_elapsed_total_ms': round(encode_elapsed_total_ms, 3),
+                'prepare_elapsed_total_ms': round(prepare_elapsed_total_ms, 3),
+                'write_elapsed_total_ms': round(write_elapsed_total_ms, 3),
+                'pressure_wait_elapsed_ms': round(pressure_wait_elapsed_ms, 3),
+                'write_flush_count': write_flush_count,
+                'pressure_flush_count': pressure_flush_count,
+                'oom_events': controller.oom_events,
+            }
+            if extra:
+                report.update(extra)
+            return report
+
+        def wait_during_pressure(
+            max_wait_seconds: float,
+            *,
+            break_on_completion: bool = True,
+        ) -> tuple[float, float, float, bool]:
+            """Wait cooperatively in bounded slices so cancellation and writer flushes wake promptly."""
+            nonlocal pressure_wait_elapsed_ms
+            budget = max(float(max_wait_seconds), 0.0)
+            total_prepare_ms = 0.0
+            total_write_ms = 0.0
+            waited_ms = 0.0
+            was_paused = False
+            if pause_event is not None and pause_event.is_set():
+                was_paused = True
+            _wait_for_controls(pause_event, cancel_event)
+            deadline = time.perf_counter() + budget
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise BuildCancelledError('cancelled')
+                if pause_event is not None and pause_event.is_set():
+                    was_paused = True
+                    _wait_for_controls(pause_event, cancel_event)
+                    deadline = time.perf_counter() + max(budget - waited_ms / 1000.0, 0.0)
+                remaining = max(deadline - time.perf_counter(), 0.0)
+                slice_started = time.perf_counter()
+                slice_prepare_ms, slice_write_ms = drain_write_completions(
+                    wait_for_one=remaining > 0.0,
+                    wait_timeout=min(remaining, _VECTOR_CONTROL_POLL_SECONDS) if remaining > 0.0 else _VECTOR_CONTROL_POLL_SECONDS,
+                )
+                waited_ms += max((time.perf_counter() - slice_started) * 1000.0, 0.0)
+                total_prepare_ms += slice_prepare_ms
+                total_write_ms += slice_write_ms
+                if slice_prepare_ms > 0.0 or slice_write_ms > 0.0:
+                    note_forward_progress()
+                    if break_on_completion:
+                        break
+                if time.perf_counter() >= deadline:
+                    break
+            pressure_wait_elapsed_ms += waited_ms
+            return total_prepare_ms, total_write_ms, waited_ms, was_paused
+
+        def check_writer_alive_or_raise() -> None:
+            drained_prepare_ms, drained_write_ms = drain_write_completions()
+            observe_write_feedback(drained_prepare_ms, drained_write_ms)
+            if writer_thread is not None and not writer_thread.is_alive() and processed < encoded:
+                sample = controller.monitor.sample(force=False)
+                emit_vector_progress(
+                    controller.snapshot(sample, action='hold', reason='writer_stopped'),
+                    stage_status='resource_pressure_stalled',
+                    extra={'pressure_reason': 'writer_stopped'},
+                )
+                self._last_execution_report = build_execution_report('resource_pressure_stalled', extra={'reason': 'writer_stopped'})
+                raise RuntimeError(
+                    f'Vector writer exited before draining buffered batches (encoded={encoded}, written={processed}).'
+                )
+
+        def check_pressure_stall_timeout(reason: str, *, sample, backlog_rows: int, paused: bool = False) -> None:
+            nonlocal pressure_stall_started_at
+            note_forward_progress()
+            if paused:
+                pressure_stall_started_at = None
+                return
+            now_perf = time.perf_counter()
+            if pressure_stall_started_at is None:
+                pressure_stall_started_at = now_perf
+                return
+            stall_elapsed = now_perf - pressure_stall_started_at
+            limit_seconds = max(float(_VECTOR_PRESSURE_STALL_TIMEOUT_SECONDS), 0.05)
+            if stall_elapsed < limit_seconds:
+                return
+            memory = sample.memory_percent if sample and sample.memory_percent is not None else 0.0
+            gpu_memory = sample.gpu_memory_percent if sample and sample.gpu_memory_percent is not None else 0.0
+            emit_vector_progress(
+                controller.snapshot(sample, action='hold', reason=reason),
+                stage_status='resource_pressure_stalled',
+                extra={
+                    'pressure_reason': reason,
+                    'pressure_stall_seconds': round(stall_elapsed, 3),
+                    'pressure_memory_percent': memory,
+                    'pressure_gpu_memory_percent': gpu_memory,
+                },
+            )
+            LOGGER.error(
+                'Vector rebuild aborted after %.1fs without forward progress under %s (encoded=%s written=%s backlog=%s memory=%.1f%% gpu_memory=%.1f%%).',
+                stall_elapsed,
+                reason,
+                encoded,
+                processed,
+                backlog_rows,
+                memory,
+                gpu_memory,
+            )
+            self._last_execution_report = build_execution_report(
+                'resource_pressure_stalled',
+                extra={
+                    'reason': reason,
+                    'stall_seconds': round(stall_elapsed, 3),
+                    'memory_percent': memory,
+                    'gpu_memory_percent': gpu_memory,
+                },
+            )
+            raise RuntimeError(
+                f'Vector rebuild stalled under sustained resource pressure ({reason}) for {stall_elapsed:.1f}s '
+                f'(encoded={encoded}, written={processed}, backlog={backlog_rows}, memory={memory:.1f}%, gpu_memory={gpu_memory:.1f}%).'
+            )
+
         def guard_resource_pressure() -> bool:
+            nonlocal pressure_stall_started_at
+            check_writer_alive_or_raise()
+            note_forward_progress()
             sample = controller.monitor.sample(force=False)
             memory = sample.memory_percent if sample.memory_percent is not None else 0.0
             gpu_memory = sample.gpu_memory_percent if sample.gpu_memory_percent is not None else 0.0
@@ -498,16 +733,53 @@ class LanceDbVectorIndex:
             memory_guard = min(controller.targets['memory_soft'] + (6.0 if controller.profile == 'peak' else 4.0), 98.0)
             gpu_memory_guard = min(controller.targets['gpu_memory_soft'] + 3.0, 98.0)
             if pipeline_active and (memory >= memory_guard or gpu_memory >= gpu_memory_guard):
+                force_flush_event.set()
                 snapshot = controller.note_pressure(reason='memory_guard', action='hold', shrink_ratio=0.65, cooldown_seconds=1.4, sample=sample)
-                maybe_emit_vector_heartbeat(snapshot, stage_status='recovering', min_interval_seconds=0.4)
+                maybe_emit_vector_heartbeat(
+                    snapshot,
+                    stage_status='recovering',
+                    min_interval_seconds=0.4,
+                    extra={
+                        'pressure_reason': 'memory_guard',
+                        'pressure_memory_percent': memory,
+                        'pressure_gpu_memory_percent': gpu_memory,
+                    },
+                )
                 _release_vector_memory(clear_cuda=resolved_device == 'cuda')
-                time.sleep(_VECTOR_PRESSURE_SLEEP_SECONDS)
+                drained_prepare_ms, drained_write_ms, _waited_ms, was_paused = wait_during_pressure(_VECTOR_PRESSURE_SLEEP_SECONDS)
+                observe_write_feedback(drained_prepare_ms, drained_write_ms)
+                check_writer_alive_or_raise()
+                check_pressure_stall_timeout(
+                    'memory_guard',
+                    sample=sample,
+                    backlog_rows=max(encoded - processed, staged_rows_hint, 0),
+                    paused=was_paused,
+                )
                 return True
             if queue_fill >= 0.95:
+                force_flush_event.set()
                 snapshot = controller.note_pressure(reason='write_backpressure', action='hold', shrink_ratio=0.9, cooldown_seconds=0.6, sample=sample)
-                maybe_emit_vector_heartbeat(snapshot, stage_status='backpressure', min_interval_seconds=0.4)
-                time.sleep(min(_VECTOR_PRESSURE_SLEEP_SECONDS, 0.25))
+                maybe_emit_vector_heartbeat(
+                    snapshot,
+                    stage_status='backpressure',
+                    min_interval_seconds=0.4,
+                    extra={
+                        'pressure_reason': 'write_backpressure',
+                        'pressure_memory_percent': memory,
+                        'pressure_gpu_memory_percent': gpu_memory,
+                    },
+                )
+                drained_prepare_ms, drained_write_ms, _waited_ms, was_paused = wait_during_pressure(min(_VECTOR_PRESSURE_SLEEP_SECONDS, 0.25))
+                observe_write_feedback(drained_prepare_ms, drained_write_ms)
+                check_writer_alive_or_raise()
+                check_pressure_stall_timeout(
+                    'write_backpressure',
+                    sample=sample,
+                    backlog_rows=max(encoded - processed, staged_rows_hint, 0),
+                    paused=was_paused,
+                )
                 return True
+            pressure_stall_started_at = None
             return False
 
         def writer() -> None:
@@ -516,9 +788,9 @@ class LanceDbVectorIndex:
             staged_vectors: list[object] = []
             vector_dimension_hint = int(self._vector_dimension or 0)
 
-            def flush(force: bool = False) -> None:
+            def flush(force: bool = False, *, pressure_flush: bool = False) -> None:
                 nonlocal table, staged_documents, staged_vectors, vector_dimension_hint
-                while staged_documents:
+                while staged_documents and not writer_abort.is_set():
                     target_size = self._safe_write_batch_limit(
                         controller.current_write_batch_size,
                         resolved_device=resolved_device,
@@ -531,7 +803,7 @@ class LanceDbVectorIndex:
                     if target <= 0:
                         break
                     retry_target = target
-                    while retry_target > 0:
+                    while retry_target > 0 and not writer_abort.is_set():
                         batch_documents = staged_documents[:retry_target]
                         batch_vectors = staged_vectors[:retry_target]
                         if not batch_documents:
@@ -549,11 +821,15 @@ class LanceDbVectorIndex:
                             if table is None and rows:
                                 self._ensure_table(len(rows[0]['vector']))
                                 table = self._table()
+                            if writer_abort.is_set():
+                                return
                             write_started = time.perf_counter()
                             if rows:
                                 table.add(rows)
                             write_elapsed_ms = max((time.perf_counter() - write_started) * 1000.0, 0.0)
                         except Exception as exc:
+                            if writer_abort.is_set():
+                                return
                             if not _is_memory_pressure_exception(exc) or retry_target <= _MIN_RETRY_WRITE_BATCH_ROWS:
                                 raise
                             next_retry_target = max(_MIN_RETRY_WRITE_BATCH_ROWS, retry_target // 2)
@@ -567,6 +843,8 @@ class LanceDbVectorIndex:
                             _release_vector_memory(clear_cuda=resolved_device == 'cuda')
                             retry_target = next_retry_target
                             continue
+                        if writer_abort.is_set():
+                            return
                         del staged_documents[:retry_target]
                         del staged_vectors[:retry_target]
                         completion_queue.put(
@@ -578,6 +856,7 @@ class LanceDbVectorIndex:
                                     'write_elapsed_ms': write_elapsed_ms,
                                     'queue_depth': write_queue.qsize(),
                                     'staged_rows': len(staged_documents),
+                                    'pressure_flush': bool(pressure_flush),
                                 },
                             )
                         )
@@ -587,43 +866,63 @@ class LanceDbVectorIndex:
                     if retry_target <= 0:
                         break
 
+            current_thread = threading.current_thread()
             try:
-                while True:
+                while not writer_abort.is_set():
                     _wait_for_controls(pause_event, cancel_event)
+                    if writer_abort.is_set():
+                        break
+                    poll_timeout = _VECTOR_CONTROL_POLL_SECONDS if (staged_documents or force_flush_event.is_set()) else 0.15
                     try:
-                        item = write_queue.get(timeout=0.15)
+                        item = write_queue.get(timeout=poll_timeout)
                     except queue.Empty:
+                        if writer_abort.is_set():
+                            break
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise BuildCancelledError('cancelled')
                         if writer_stop.is_set():
                             flush(force=True)
                             break
+                        if force_flush_event.is_set():
+                            if staged_documents:
+                                flush(force=True, pressure_flush=True)
+                            if write_queue.empty() and not staged_documents:
+                                force_flush_event.clear()
                         continue
+                    if writer_abort.is_set():
+                        break
                     force = item is None
                     if force:
                         writer_stop.set()
-                    else:
-                        batch_documents, batch_vectors = item
-                        vector_batch = list(batch_vectors)
-                        if vector_dimension_hint <= 0:
-                            vector_dimension_hint = self._infer_vector_dimension(vector_batch)
-                        staged_documents.extend(batch_documents)
-                        staged_vectors.extend(vector_batch)
-                    flush(force=force)
-                    if force:
+                        flush(force=True)
                         break
+                    batch_documents, batch_vectors = item
+                    vector_batch = list(batch_vectors)
+                    if vector_dimension_hint <= 0:
+                        vector_dimension_hint = self._infer_vector_dimension(vector_batch)
+                    staged_documents.extend(batch_documents)
+                    staged_vectors.extend(vector_batch)
+                    pressure_requested = force_flush_event.is_set()
+                    flush(force=pressure_requested, pressure_flush=pressure_requested)
+                    if pressure_requested and write_queue.empty() and not staged_documents:
+                        force_flush_event.clear()
             except BuildCancelledError:
                 completion_queue.put(('cancelled', None))
             except Exception as exc:
                 completion_queue.put(('error', exc))
+            finally:
+                self._unregister_active_writer(current_thread, writer_abort)
 
-        def drain_write_completions(*, wait_for_one: bool = False) -> tuple[float, float]:
-            nonlocal processed, prepare_elapsed_total_ms, write_elapsed_total_ms, write_flush_count, staged_rows_hint
+        def drain_write_completions(*, wait_for_one: bool = False, wait_timeout: float = _VECTOR_CONTROL_POLL_SECONDS) -> tuple[float, float]:
+            nonlocal processed, prepare_elapsed_total_ms, write_elapsed_total_ms, write_flush_count, pressure_flush_count, staged_rows_hint
             drained_prepare_ms = 0.0
             drained_write_ms = 0.0
             waited = False
+            effective_timeout = max(float(wait_timeout), 0.0)
             while True:
                 try:
-                    if wait_for_one and not waited:
-                        kind, payload = completion_queue.get(timeout=0.25)
+                    if wait_for_one and not waited and effective_timeout > 0.0:
+                        kind, payload = completion_queue.get(timeout=effective_timeout)
                         waited = True
                     else:
                         kind, payload = completion_queue.get_nowait()
@@ -640,7 +939,11 @@ class LanceDbVectorIndex:
                     prepare_elapsed_total_ms += prepare_elapsed_ms
                     write_elapsed_total_ms += write_elapsed_ms
                     write_flush_count += 1
+                    if report.get('pressure_flush'):
+                        pressure_flush_count += 1
                     staged_rows_hint = int(report.get('staged_rows', 0) or 0)
+                    if written > 0:
+                        note_forward_progress()
                 elif kind == 'cancelled':
                     raise BuildCancelledError('cancelled')
                 elif kind == 'error':
@@ -663,19 +966,27 @@ class LanceDbVectorIndex:
             emit_vector_progress(tuning)
 
         def dispatch_encoded_batch(batch_documents: list[dict[str, str]], batch_vectors) -> None:
+            nonlocal pressure_wait_elapsed_ms
             while True:
                 _wait_for_controls(pause_event, cancel_event)
-                drained_prepare_ms, drained_write_ms = drain_write_completions()
-                observe_write_feedback(drained_prepare_ms, drained_write_ms)
+                check_writer_alive_or_raise()
                 try:
-                    write_queue.put((batch_documents, batch_vectors), timeout=0.15)
+                    write_queue.put((batch_documents, batch_vectors), timeout=_VECTOR_CONTROL_POLL_SECONDS)
                     return
                 except queue.Full:
-                    snapshot = controller.note_pressure(reason='write_backpressure', action='hold', shrink_ratio=0.9, cooldown_seconds=0.6, force_sample=False)
+                    force_flush_event.set()
+                    sample = controller.monitor.sample(force=False)
+                    snapshot = controller.note_pressure(reason='write_backpressure', action='hold', shrink_ratio=0.9, cooldown_seconds=0.6, sample=sample)
                     maybe_emit_vector_heartbeat(snapshot, stage_status='backpressure', min_interval_seconds=0.4)
-                    drained_prepare_ms, drained_write_ms = drain_write_completions(wait_for_one=True)
+                    drained_prepare_ms, drained_write_ms, _waited_ms, was_paused = wait_during_pressure(min(_VECTOR_PRESSURE_SLEEP_SECONDS, 0.25))
                     observe_write_feedback(drained_prepare_ms, drained_write_ms)
-                    time.sleep(min(_VECTOR_PRESSURE_SLEEP_SECONDS, 0.25))
+                    check_writer_alive_or_raise()
+                    check_pressure_stall_timeout(
+                        'write_backpressure',
+                        sample=sample,
+                        backlog_rows=max(encoded - processed, staged_rows_hint, 0),
+                        paused=was_paused,
+                    )
                     continue
 
         def collect_vector_batch(desired_batch: int, *, item_char_limit: int, batch_char_budget: int) -> tuple[list[dict[str, str]], list[str], dict[str, int]]:
@@ -779,7 +1090,9 @@ class LanceDbVectorIndex:
 
         _wait_for_controls(pause_event, cancel_event)
         emit_vector_progress(controller.snapshot(), stage_status='loading_model')
+        load_started = time.perf_counter()
         embedder = self._load_embedder()
+        model_load_elapsed_ms = max((time.perf_counter() - load_started) * 1000.0, 0.0)
         vector_text_char_limit = _infer_vector_text_char_limit(embedder, resolved_device=resolved_device)
         vector_batch_char_budget = _infer_vector_batch_char_budget(
             vector_text_char_limit,
@@ -794,7 +1107,12 @@ class LanceDbVectorIndex:
             controller.profile,
         )
         writer_thread = threading.Thread(target=writer, daemon=True)
-        writer_thread.start()
+        self._register_active_writer(writer_thread, writer_abort)
+        try:
+            writer_thread.start()
+        except Exception:
+            self._unregister_active_writer(writer_thread, writer_abort)
+            raise
 
         try:
             while True:
@@ -834,12 +1152,18 @@ class LanceDbVectorIndex:
                             _release_vector_memory(clear_cuda=True)
                             tuning = controller.note_oom()
                             emit_vector_progress(tuning, stage_status='recovering')
-                            time.sleep(_VECTOR_PRESSURE_SLEEP_SECONDS)
+                            waited_seconds, was_paused = _sleep_with_controls(_VECTOR_PRESSURE_SLEEP_SECONDS, pause_event, cancel_event)
+                            pressure_wait_elapsed_ms += waited_seconds * 1000.0
+                            if was_paused:
+                                pressure_stall_started_at = None
                             continue
+                        if _is_oom_error(exc):
+                            emit_vector_progress(controller.snapshot(action='hold', reason='oom_exhausted'), stage_status='resource_pressure_stalled')
                         raise
 
                 _wait_for_controls(pause_event, cancel_event)
                 encoded += len(batch)
+                note_forward_progress()
                 encode_elapsed_total_ms += encode_elapsed_ms
                 dispatch_encoded_batch(batch, vectors)
                 del batch_texts
@@ -858,35 +1182,61 @@ class LanceDbVectorIndex:
             _release_vector_memory(clear_cuda=resolved_device == 'cuda')
             while True:
                 _wait_for_controls(pause_event, cancel_event)
+                check_writer_alive_or_raise()
                 try:
-                    write_queue.put(None, timeout=0.15)
+                    write_queue.put(None, timeout=_VECTOR_CONTROL_POLL_SECONDS)
                     break
                 except queue.Full:
-                    snapshot = controller.note_pressure(reason='write_backpressure', action='hold', shrink_ratio=0.9, cooldown_seconds=0.6, force_sample=False)
+                    force_flush_event.set()
+                    sample = controller.monitor.sample(force=False)
+                    snapshot = controller.note_pressure(reason='write_backpressure', action='hold', shrink_ratio=0.9, cooldown_seconds=0.6, sample=sample)
                     maybe_emit_vector_heartbeat(snapshot, stage_status='backpressure', min_interval_seconds=0.4)
-                    drained_prepare_ms, drained_write_ms = drain_write_completions(wait_for_one=True)
+                    drained_prepare_ms, drained_write_ms, _waited_ms, was_paused = wait_during_pressure(min(_VECTOR_PRESSURE_SLEEP_SECONDS, 0.25))
                     observe_write_feedback(drained_prepare_ms, drained_write_ms)
-                    time.sleep(min(_VECTOR_PRESSURE_SLEEP_SECONDS, 0.25))
+                    check_writer_alive_or_raise()
+                    check_pressure_stall_timeout(
+                        'write_backpressure',
+                        sample=sample,
+                        backlog_rows=max(encoded - processed, staged_rows_hint, 0),
+                        paused=was_paused,
+                    )
             while (writer_thread is not None and writer_thread.is_alive()) or processed < encoded:
+                was_paused = bool(pause_event is not None and pause_event.is_set())
                 _wait_for_controls(pause_event, cancel_event)
-                drained_prepare_ms, drained_write_ms = drain_write_completions(wait_for_one=True)
+                check_writer_alive_or_raise()
+                drained_prepare_ms, drained_write_ms = drain_write_completions(wait_for_one=True, wait_timeout=_VECTOR_CONTROL_POLL_SECONDS)
                 observe_write_feedback(drained_prepare_ms, drained_write_ms)
                 if drained_prepare_ms <= 0.0 and drained_write_ms <= 0.0:
                     heartbeat_reason = 'cooldown_recovery' if controller.in_cooldown() else 'write_backpressure'
-                    heartbeat_snapshot = controller.snapshot(controller.monitor.sample(force=False), action='hold', reason=heartbeat_reason)
+                    sample = controller.monitor.sample(force=False)
+                    heartbeat_snapshot = controller.snapshot(sample, action='hold', reason=heartbeat_reason)
                     heartbeat_status = 'recovering' if heartbeat_reason == 'cooldown_recovery' else 'flushing'
                     maybe_emit_vector_heartbeat(heartbeat_snapshot, stage_status=heartbeat_status)
+                    check_pressure_stall_timeout(
+                        heartbeat_reason,
+                        sample=sample,
+                        backlog_rows=max(encoded - processed, staged_rows_hint, 0),
+                        paused=was_paused,
+                    )
+                else:
+                    pressure_stall_started_at = None
             remaining_prepare_ms, remaining_write_ms = drain_write_completions()
             observe_write_feedback(remaining_prepare_ms, remaining_write_ms)
+            emit_vector_progress(controller.snapshot(), stage_status='completed')
+            self._last_execution_report = build_execution_report('completed')
+            completed_normally = True
         finally:
+            if not completed_normally:
+                writer_abort.set()
             writer_stop.set()
             if writer_thread is not None and writer_thread.is_alive():
                 try:
                     write_queue.put_nowait(None)
                 except queue.Full:
                     pass
-                writer_thread.join(timeout=1.0)
-            drain_write_completions()
+                writer_thread.join(timeout=max(float(_VECTOR_WRITER_JOIN_TIMEOUT_SECONDS), 0.0))
+            if completed_normally:
+                drain_write_completions()
             _release_vector_memory(clear_cuda=resolved_device == 'cuda')
 
     def upsert(
@@ -899,6 +1249,7 @@ class LanceDbVectorIndex:
     ) -> None:
         if not documents:
             return
+        self._ensure_no_active_writer(cancel_event=cancel_event)
         chunk_ids = [str(item.get("chunk_id", "")).strip() for item in documents if str(item.get("chunk_id", "")).strip()]
         if chunk_ids:
             self.delete(chunk_ids)
@@ -914,7 +1265,10 @@ class LanceDbVectorIndex:
         )
 
     def delete(self, chunk_ids: list[str]) -> None:
-        if not chunk_ids or not self._table_exists():
+        if not chunk_ids:
+            return
+        self._ensure_no_active_writer()
+        if not self._table_exists():
             return
         table = self._table()
         batch_size = max(int(self.config.vector_batch_size or 16) * 16, 256)
@@ -970,6 +1324,7 @@ class LanceDbVectorIndex:
         return dict(self._last_execution_report)
 
     def reset(self) -> None:
+        self._ensure_no_active_writer()
         if self._db is not None and self._table_exists():
             self._db_connection().drop_table(self._table_name)
         self._vector_dimension = None
@@ -3988,4 +4343,43 @@ def _wait_for_controls(pause_event: threading.Event | None, cancel_event: thread
             raise BuildCancelledError("cancelled")
         if pause_event is None or not pause_event.is_set():
             return
-        time.sleep(0.12)
+        if cancel_event is not None:
+            if cancel_event.wait(_VECTOR_CONTROL_POLL_SECONDS):
+                raise BuildCancelledError("cancelled")
+        else:
+            time.sleep(_VECTOR_CONTROL_POLL_SECONDS)
+
+
+def _sleep_with_controls(
+    seconds: float,
+    pause_event: threading.Event | None,
+    cancel_event: threading.Event | None,
+) -> tuple[float, bool]:
+    """Sleep cooperatively up to `seconds`, waking promptly on cancel."""
+    target = max(float(seconds), 0.0)
+    was_paused = bool(pause_event is not None and pause_event.is_set())
+    _wait_for_controls(pause_event, cancel_event)
+    if target <= 0.0:
+        return 0.0, was_paused
+    elapsed_unpaused = 0.0
+    deadline = time.perf_counter() + target
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("cancelled")
+        if pause_event is not None and pause_event.is_set():
+            was_paused = True
+            _wait_for_controls(pause_event, cancel_event)
+            deadline = time.perf_counter() + max(target - elapsed_unpaused, 0.0)
+            continue
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0.0:
+            break
+        slice_seconds = min(remaining, _VECTOR_CONTROL_POLL_SECONDS)
+        slice_started = time.perf_counter()
+        if cancel_event is not None:
+            if cancel_event.wait(slice_seconds):
+                raise BuildCancelledError("cancelled")
+        else:
+            time.sleep(slice_seconds)
+        elapsed_unpaused += max(time.perf_counter() - slice_started, 0.0)
+    return elapsed_unpaused, was_paused

@@ -17,7 +17,9 @@ from PySide6 import QtCore
 
 from ..errors import BuildCancelledError, RuntimeDependencyError
 from ..query_subprocess import (
+    ResidentQueryWorkerManager,
     config_to_payload,
+    get_resident_query_worker_manager,
     query_result_from_payload,
     query_worker_command,
     query_worker_creationflags,
@@ -115,6 +117,7 @@ class _IsolatedQueryWorker(QtCore.QObject):
         copy_result: bool,
         score_threshold: float,
         allowed_families: tuple[str, ...],
+        worker_manager: ResidentQueryWorkerManager | None = None,
     ) -> None:
         super().__init__()
         self._config = config
@@ -122,8 +125,10 @@ class _IsolatedQueryWorker(QtCore.QObject):
         self._copy_result = copy_result
         self._score_threshold = score_threshold
         self._allowed_families = tuple(allowed_families)
+        self._worker_manager = worker_manager
         self._thread: threading.Thread | None = None
         self._process: subprocess.Popen | None = None
+        self._using_resident = False
         self._cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -132,6 +137,9 @@ class _IsolatedQueryWorker(QtCore.QObject):
 
     def cancel(self) -> None:
         self._cancel_event.set()
+        if self._using_resident:
+            manager = self._worker_manager or get_resident_query_worker_manager()
+            manager.cancel_active()
         process = self._process
         if process is not None and process.poll() is None:
             try:
@@ -178,7 +186,24 @@ class _IsolatedQueryWorker(QtCore.QObject):
             'query_mode': query_mode,
         }
 
-    def _run_child(self, request: dict[str, object]) -> tuple[dict[str, object] | None, str]:
+    def _run_child(
+        self,
+        request: dict[str, object],
+        *,
+        use_resident: bool = False,
+    ) -> tuple[dict[str, object] | None, str]:
+        normalized_mode = str(request.get('query_mode') or 'hybrid').strip().lower()
+        if use_resident and normalized_mode == 'hybrid':
+            manager = self._worker_manager or get_resident_query_worker_manager()
+            self._using_resident = True
+            try:
+                return manager.run_query(
+                    request,
+                    on_progress=lambda payload: _safe_emit(self.progress, dict(payload)),
+                    cancel_event=self._cancel_event,
+                )
+            finally:
+                self._using_resident = False
         with tempfile.TemporaryDirectory(prefix='omniclip-query-') as temp_dir:
             temp_root = Path(temp_dir)
             request_path = temp_root / 'request.json'
@@ -269,7 +294,7 @@ class _IsolatedQueryWorker(QtCore.QObject):
 
     def _run(self) -> None:
         try:
-            payload, crash_message = self._run_child(self._request_payload())
+            payload, crash_message = self._run_child(self._request_payload(), use_resident=True)
             if self._cancel_event.is_set():
                 return
             if payload is not None and str(payload.get('status') or '').lower() == 'ok':
@@ -342,7 +367,17 @@ class _IsolatedQueryWorker(QtCore.QObject):
 
 
 class QueryWorker(_IsolatedQueryWorker):
-    def __init__(self, *, config, paths, query_text: str, copy_result: bool, score_threshold: float, allowed_families: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        *,
+        config,
+        paths,
+        query_text: str,
+        copy_result: bool,
+        score_threshold: float,
+        allowed_families: tuple[str, ...],
+        worker_manager: ResidentQueryWorkerManager | None = None,
+    ) -> None:
         del paths
         super().__init__(
             config=config,
@@ -350,6 +385,7 @@ class QueryWorker(_IsolatedQueryWorker):
             copy_result=copy_result,
             score_threshold=score_threshold,
             allowed_families=allowed_families,
+            worker_manager=worker_manager,
         )
 
 
@@ -594,6 +630,7 @@ class MultiVaultQueryWorker(_IsolatedQueryWorker):
         copy_result: bool,
         score_threshold: float,
         allowed_families: tuple[str, ...],
+        worker_manager: ResidentQueryWorkerManager | None = None,
     ) -> None:
         super().__init__(
             config=config,
@@ -601,6 +638,7 @@ class MultiVaultQueryWorker(_IsolatedQueryWorker):
             copy_result=copy_result,
             score_threshold=score_threshold,
             allowed_families=allowed_families,
+            worker_manager=worker_manager,
         )
 
 

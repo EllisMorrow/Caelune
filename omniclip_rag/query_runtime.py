@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import QueryInsights, QueryLimitRecommendation, SearchHit
+from .text_search import extract_dedupe_tokens, has_conflicting_distinguishing_markers
 
 _QUERY_RUNTIME_VERSION = 1
 _QUERY_RUNTIME_MAX_SAMPLES = 40
@@ -273,11 +274,16 @@ def _fragment_similarity(left: str, right: str) -> float:
     if not left_lines or not right_lines:
         return 0.0
     line_overlap = len(left_lines & right_lines) / max(min(len(left_lines), len(right_lines)), 1)
-    left_tokens = set(_FRAGMENT_TOKEN_RE.findall(left.lower()))
-    right_tokens = set(_FRAGMENT_TOKEN_RE.findall(right.lower()))
+    left_tokens = extract_dedupe_tokens(left)
+    right_tokens = extract_dedupe_tokens(right)
     token_overlap = 0.0
     if left_tokens and right_tokens:
         token_overlap = len(left_tokens & right_tokens) / max(len(left_tokens | right_tokens), 1)
+    if has_conflicting_distinguishing_markers(left, right):
+        # Preserve sibling blocks whose wording overlaps heavily but whose
+        # numeric parameters, units, or polarity conclusions differ, without
+        # overriding strict line containment (line_overlap == 1.0).
+        token_overlap = min(token_overlap, 0.78)
     return max(line_overlap, token_overlap)
 
 

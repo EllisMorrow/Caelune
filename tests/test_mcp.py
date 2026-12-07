@@ -334,6 +334,33 @@ class McpTests(unittest.TestCase):
         self.assertTrue(payload['ok'])
         self.assertEqual(payload['query'], '我的思维')
 
+    def test_run_stdio_prewarms_acceleration_on_windows_before_starting_server(self) -> None:
+        context = _make_context()
+        app = OmniClipMcpApplication(context)
+        call_order: list[str] = []
+
+        def fake_detect(*, force_refresh: bool = False):
+            call_order.append(f'detect:{force_refresh}')
+            return {'torch_available': True}
+
+        def fake_server_run(*, transport: str = 'stdio') -> None:
+            call_order.append(f'run:{transport}')
+
+        with patch('omniclip_rag.mcp.core.os.name', 'nt'), \
+             patch('omniclip_rag.mcp.core.inspect_runtime_environment', return_value={'runtime_exists': True}), \
+             patch('omniclip_rag.mcp.core.detect_acceleration', side_effect=fake_detect), \
+             patch.object(app.server, 'run', side_effect=fake_server_run):
+            app.run_stdio()
+        self.assertEqual(call_order, ['detect:False', 'run:stdio'])
+
+        call_order.clear()
+        with patch('omniclip_rag.mcp.core.os.name', 'nt'), \
+             patch('omniclip_rag.mcp.core.inspect_runtime_environment', return_value={'runtime_exists': False}), \
+             patch('omniclip_rag.mcp.core.detect_acceleration', side_effect=fake_detect), \
+             patch.object(app.server, 'run', side_effect=fake_server_run):
+            app.run_stdio()
+        self.assertEqual(call_order, ['run:stdio'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,8 +9,9 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .models import ParsedFile, SpaceEstimate
+from .text_search import build_fts_queries, prepare_fts_text
 
-
+FTS_INDEX_VERSION = "2"
 QUERY_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff-]+", re.UNICODE)
 
 
@@ -115,6 +116,24 @@ class MetadataStore:
                 rendered_text,
                 tokenize = 'unicode61'
             );
+
+            CREATE TABLE IF NOT EXISTS store_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS chunks_fts_dirty_after_update
+            AFTER UPDATE OF rendered_text ON chunks
+            BEGIN
+                INSERT OR REPLACE INTO store_meta (key, value) VALUES ('fts_dirty', '1');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS chunks_fts_dirty_after_insert
+            AFTER INSERT ON chunks
+            WHEN NEW.rendered_text <> ''
+            BEGIN
+                INSERT OR REPLACE INTO store_meta (key, value) VALUES ('fts_dirty', '1');
+            END;
             """
         )
         self.connection.commit()
@@ -129,6 +148,67 @@ class MetadataStore:
         if 'depth' not in columns:
             self.connection.execute("ALTER TABLE chunks ADD COLUMN depth INTEGER NOT NULL DEFAULT 0")
         self.connection.commit()
+        self._ensure_fts_index_version()
+
+    def _ensure_fts_index_version(self) -> None:
+        meta_rows = {
+            row["key"]: str(row["value"])
+            for row in self.connection.execute(
+                "SELECT key, value FROM store_meta WHERE key IN ('fts_index_version', 'fts_dirty')"
+            ).fetchall()
+        }
+        if meta_rows.get("fts_index_version") == FTS_INDEX_VERSION and meta_rows.get("fts_dirty", "0") != "1":
+            return
+        with self.connection:
+            self._rebuild_fts_from_chunks_tx()
+
+    def _rebuild_fts_from_chunks_tx(self) -> None:
+        self.connection.execute("DELETE FROM chunks_fts")
+        cursor = self.connection.execute(
+            """
+            SELECT chunk_id, title, anchor, rendered_text
+            FROM chunks
+            WHERE rendered_text <> ''
+            """
+        )
+        batch: list[tuple[str, str, str, str]] = []
+        for row in cursor:
+            batch.append(
+                (
+                    row["chunk_id"],
+                    prepare_fts_text(row["title"]),
+                    prepare_fts_text(row["anchor"]),
+                    prepare_fts_text(row["rendered_text"]),
+                )
+            )
+            if len(batch) >= 500:
+                self.connection.executemany(
+                    """
+                    INSERT INTO chunks_fts (chunk_id, title, anchor, rendered_text)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    batch,
+                )
+                batch.clear()
+        if batch:
+            self.connection.executemany(
+                """
+                INSERT INTO chunks_fts (chunk_id, title, anchor, rendered_text)
+                VALUES (?, ?, ?, ?)
+                """,
+                batch,
+            )
+        self.connection.execute(
+            """
+            INSERT INTO store_meta (key, value)
+            VALUES ('fts_index_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (FTS_INDEX_VERSION,),
+        )
+        self.connection.execute(
+            "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('fts_dirty', '0')"
+        )
 
     def reset_all(self) -> None:
         self.connection.executescript(
@@ -137,6 +217,7 @@ class MetadataStore:
             DELETE FROM chunks_fts;
             DELETE FROM chunks;
             DELETE FROM files;
+            INSERT OR REPLACE INTO store_meta (key, value) VALUES ('fts_dirty', '0');
             """
         )
         self.connection.commit()
@@ -486,10 +567,28 @@ class MetadataStore:
         if not payloads:
             return
         with self.connection:
+            # Acquire the SQLite write lock before sampling `fts_dirty` and before
+            # updating `chunks` triggers flip `fts_dirty` to '1'.
+            self.connection.execute(
+                "UPDATE store_meta SET value = value WHERE key = 'fts_index_version'"
+            )
+            meta_rows = {
+                row["key"]: str(row["value"])
+                for row in self.connection.execute(
+                    "SELECT key, value FROM store_meta WHERE key IN ('fts_index_version', 'fts_dirty')"
+                ).fetchall()
+            }
+            needs_full_fts_heal = (
+                meta_rows.get("fts_index_version") != FTS_INDEX_VERSION
+                or meta_rows.get("fts_dirty", "0") == "1"
+            )
             self.connection.executemany(
                 "UPDATE chunks SET rendered_text = ? WHERE chunk_id = ?",
                 [(rendered, chunk_id) for chunk_id, rendered in payloads],
             )
+            if needs_full_fts_heal:
+                self._rebuild_fts_from_chunks_tx()
+                return
             chunk_ids = [chunk_id for chunk_id, _ in payloads if chunk_id]
             for batch in self._batched_values(chunk_ids):
                 placeholders = ",".join("?" for _ in batch)
@@ -510,8 +609,19 @@ class MetadataStore:
                     INSERT INTO chunks_fts (chunk_id, title, anchor, rendered_text)
                     VALUES (?, ?, ?, ?)
                     """,
-                    [(row["chunk_id"], row["title"], row["anchor"], row["rendered_text"]) for row in rows],
+                    [
+                        (
+                            row["chunk_id"],
+                            prepare_fts_text(row["title"]),
+                            prepare_fts_text(row["anchor"]),
+                            prepare_fts_text(row["rendered_text"]),
+                        )
+                        for row in rows
+                    ],
                 )
+            self.connection.execute(
+                "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('fts_dirty', '0')"
+            )
 
     def fetch_all_rendered_chunks(self, limit: int | None = None) -> list[sqlite3.Row]:
         sql = """
@@ -556,7 +666,8 @@ class MetadataStore:
     def fetch_vector_documents(self, source_paths: Iterable[str] | None = None) -> list[dict[str, str]]:
         return list(self.iter_vector_documents(source_paths))
 
-    def search_candidates(self, query_text: str, limit: int) -> list[sqlite3.Row]:
+    def search_candidates(self, query_text: str, limit: int) -> list[dict[str, object]]:
+        self._ensure_fts_index_version()
         candidate_map: dict[str, dict[str, object]] = {}
         for row in self._search_fts(query_text, limit):
             candidate_map[row["chunk_id"]] = dict(row)
@@ -569,7 +680,7 @@ class MetadataStore:
             existing["like_hits"] = max(int(existing.get("like_hits") or 0), int(payload.get("like_hits") or 0))
             if existing.get("fts_rank") is None and payload.get("fts_rank") is not None:
                 existing["fts_rank"] = payload["fts_rank"]
-        return [self._row_from_dict(item) for item in candidate_map.values()]
+        return list(candidate_map.values())
 
     def stats(self) -> dict[str, int]:
         file_count = self.connection.execute("SELECT COUNT(*) AS count FROM files").fetchone()["count"]
@@ -633,28 +744,40 @@ class MetadataStore:
         return f'dedup:{digest}'
 
     def _search_fts(self, query_text: str, limit: int) -> list[sqlite3.Row]:
-        fts_query = _build_fts_query(query_text)
-        if not fts_query:
+        fts_queries = build_fts_queries(query_text)
+        if not fts_queries:
             return []
-        try:
-            return self.connection.execute(
-                """
-                SELECT
-                    chunks.*,
-                    files.page_properties_json,
-                    bm25(chunks_fts, 8.0, 4.0, 1.0) AS fts_rank,
-                    0 AS like_hits
-                FROM chunks_fts
-                JOIN chunks ON chunks.chunk_id = chunks_fts.chunk_id
-                JOIN files ON files.source_path = chunks.source_path
-                WHERE chunks_fts MATCH ?
-                ORDER BY fts_rank
-                LIMIT ?
-                """,
-                (fts_query, limit),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return []
+        merged: list[sqlite3.Row] = []
+        seen_ids: set[str] = set()
+        for fts_query in fts_queries:
+            try:
+                rows = self.connection.execute(
+                    """
+                    SELECT
+                        chunks.*,
+                        files.page_properties_json,
+                        bm25(chunks_fts, 0.0, 8.0, 4.0, 1.0) AS fts_rank,
+                        0 AS like_hits
+                    FROM chunks_fts
+                    JOIN chunks ON chunks.chunk_id = chunks_fts.chunk_id
+                    JOIN files ON files.source_path = chunks.source_path
+                    WHERE chunks_fts MATCH ?
+                    ORDER BY fts_rank
+                    LIMIT ?
+                    """,
+                    (fts_query, limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for row in rows:
+                chunk_id = row["chunk_id"]
+                if chunk_id in seen_ids:
+                    continue
+                seen_ids.add(chunk_id)
+                merged.append(row)
+                if len(merged) >= limit:
+                    return merged
+        return merged
 
     def _search_like(self, query_text: str, limit: int) -> list[sqlite3.Row]:
         normalized = query_text.strip()
@@ -682,50 +805,6 @@ class MetadataStore:
             (like, like, like, like, like, like, limit),
         ).fetchall()
 
-    def _row_from_dict(self, payload: dict[str, object]) -> sqlite3.Row:
-        cursor = self.connection.execute(
-            """
-            SELECT
-                ? AS chunk_id,
-                ? AS source_path,
-                ? AS kind,
-                ? AS block_id,
-                ? AS parent_chunk_id,
-                ? AS title,
-                ? AS anchor,
-                ? AS raw_text,
-                ? AS rendered_text,
-                ? AS properties_json,
-                ? AS position,
-                ? AS depth,
-                ? AS line_start,
-                ? AS line_end,
-                ? AS page_properties_json,
-                ? AS fts_rank,
-                ? AS like_hits
-            """,
-            (
-                payload.get("chunk_id"),
-                payload.get("source_path"),
-                payload.get("kind"),
-                payload.get("block_id"),
-                payload.get("parent_chunk_id"),
-                payload.get("title"),
-                payload.get("anchor"),
-                payload.get("raw_text"),
-                payload.get("rendered_text"),
-                payload.get("properties_json"),
-                payload.get("position"),
-                payload.get("depth"),
-                payload.get("line_start"),
-                payload.get("line_end"),
-                payload.get("page_properties_json"),
-                payload.get("fts_rank"),
-                payload.get("like_hits"),
-            ),
-        )
-        return cursor.fetchone()
-
     def _resolve_variable_limit(self) -> int:
         if hasattr(self.connection, 'getlimit') and hasattr(sqlite3, 'SQLITE_LIMIT_VARIABLE_NUMBER'):
             try:
@@ -751,7 +830,5 @@ class MetadataStore:
 
 
 def _build_fts_query(query_text: str) -> str | None:
-    terms = [term.replace('"', "") for term in QUERY_TOKEN_RE.findall(query_text.strip()) if term.strip()]
-    if not terms:
-        return None
-    return " OR ".join(f'"{term}"' for term in terms[:8])
+    queries = build_fts_queries(query_text)
+    return queries[0] if queries else None

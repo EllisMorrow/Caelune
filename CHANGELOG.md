@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## V0.5.8 - 2026-12-07
+
+### Added
+
+- Improved Chinese lexical search for natural-language questions, short terms, and mixed Chinese/English or code queries, with automatic SQLite FTS5 backfill on first open of existing databases (no vector re-embedding required).
+- Split long Markdown sections and unusually long single lines into smaller searchable passages while displaying the matched passage directly and preserving distinct matches from the same note in context export.
+- Recorded detailed per-stage build timings (`scan`, `indexing`, `rendering`, `vector_load`, `vector_encode`, `vector_prepare`, `vector_write`, `vector_pressure_wait`, and flush counts) in build history and logs.
+
+### Performance
+
+- Reused a persistent, authenticated loopback query subprocess in the desktop app (contained inside a Windows JobObject via suspended spawn binding and automatically exiting after an idle period) so consecutive searches and vault switches keep embedding and reranking models warm.
+
+### Fixed
+
+- Fixed cross-encoder reranking score stretching by replacing batch min-max normalization with explicit per-backend score-space conversion, pre-filtering weak candidates against the search threshold before reranking, and fixing warm already-loaded reranker resource accounting.
+- Fixed `balanced` vector rebuild livelock under sustained memory/VRAM pressure by actively flushing staged rows during pressure pauses, making waits cooperatively cancellable, bounding stalled waits with explicit diagnostics, and rejecting immediate retries across both vector and service entrypoints until an active writer exits so existing SQLite/vector indexes and rebuild resume progress stay intact.
+- Fixed a Windows MCP stdio deadlock when an external semantic runtime is present by pre-probing runtime acceleration before starting the stdio reader loop.
+
+### Compatibility
+
+- Existing knowledge bases, indexes, Runtime components, model caches, configuration, MCP tool IDs (`omniclip.status`, `omniclip.search`), and Python package name (`omniclip_rag`) remain compatible.
+- Existing databases automatically backfill the updated SQLite FTS index on first use (about 90 seconds in testing on ~424,000 chunks; no re-embedding needed). Run a full rebuild when convenient to apply the new Markdown chunking to existing notes.
+- Updated package, Windows, MCP, MCPB, and Registry metadata to `0.5.8`.
+
 ## V0.5.7 - 2026-12-03
 
 ### Security

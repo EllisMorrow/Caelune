@@ -91,6 +91,41 @@ class QueryRuntimeTests(unittest.TestCase):
         self.assertLessEqual(recommendation.maximum, 24)
         self.assertGreaterEqual(recommendation.minimum, 8)
 
+    def test_select_query_hits_preserves_parameter_and_conclusion_variants_in_chinese(self) -> None:
+        hits = [
+            SearchHit(
+                score=96.0,
+                title='参数对比实验',
+                anchor='批处理参数对比实验记录 > 实验 A',
+                source_path='pages/exp.md',
+                rendered_text='在 Windows RTX 4060 环境跑向量建库时，设置 batch_size=8 可将显存峰值稳定在 2.1GB，建议开启自适应降批',
+                display_text='在 Windows RTX 4060 环境跑向量建库时，设置 batch_size=8 可将显存峰值稳定在 2.1GB，建议开启自适应降批',
+                chunk_id='exp-a',
+            ),
+            SearchHit(
+                score=94.0,
+                title='参数对比实验',
+                anchor='批处理参数对比实验记录 > 实验 B',
+                source_path='pages/exp.md',
+                rendered_text='在 Windows RTX 4060 环境跑向量建库时，设置 batch_size=64 会导致显存峰值飙升到 7.8GB，建议关闭大批量预分配',
+                display_text='在 Windows RTX 4060 环境跑向量建库时，设置 batch_size=64 会导致显存峰值飙升到 7.8GB，建议关闭大批量预分配',
+                chunk_id='exp-b',
+            ),
+            SearchHit(
+                score=92.0,
+                title='参数对比实验',
+                anchor='批处理参数对比实验记录 > 实验 B 补充',
+                source_path='pages/exp.md',
+                rendered_text='在 Windows RTX 4060 环境跑向量建库时，设置 batch_size=64 会导致显存峰值飙升到 7.8GB，建议关闭大批量预分配',
+                display_text='在 Windows RTX 4060 环境跑向量建库时，设置 batch_size=64 会导致显存峰值飙升到 7.8GB，建议关闭大批量预分配',
+                chunk_id='exp-b-dup',
+            ),
+        ]
+
+        selected, insights = select_query_hits(hits, 5)
+        self.assertEqual([hit.chunk_id for hit in selected], ['exp-a', 'exp-b'])
+        self.assertGreaterEqual(insights.suppressed_duplicates, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

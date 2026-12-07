@@ -27,6 +27,20 @@ class DesktopEntryTests(unittest.TestCase):
             progress_path='progress.json',
         )
 
+    def test_main_dispatches_resident_query_worker_daemon_when_worker_port_set(self) -> None:
+        with patch.object(desktop, '_apply_runtime_layout_if_needed', side_effect=AssertionError('query worker must not mutate runtime layout')), \
+             patch('omniclip_rag.query_subprocess.run_query_worker_daemon', return_value=23) as mocked:
+            result = desktop.main([
+                '--query-worker',
+                '--worker-port', '43210',
+                '--idle-timeout', '45',
+            ])
+        self.assertEqual(result, 23)
+        mocked.assert_called_once_with(
+            worker_port=43210,
+            idle_timeout=45.0,
+        )
+
     def test_main_dispatches_runtime_probe_before_runtime_layout(self) -> None:
         with patch.object(desktop, '_apply_runtime_layout_if_needed', side_effect=AssertionError('worker must not mutate runtime layout')), \
              patch('omniclip_rag.startup_prewarm.run_runtime_probe_worker', return_value=13) as mocked:

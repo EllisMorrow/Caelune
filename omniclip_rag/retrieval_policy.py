@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from .models import SearchHit
+from .text_search import contains_cjk, extract_query_units, extract_scoring_signals
 
 QUERY_TERM_RE = re.compile(r"[\w一-鿿-]+", re.UNICODE)
 
@@ -100,15 +101,22 @@ def build_query_profile(query_text: str, limit: int) -> QueryProfile:
 
 def rank_candidates(query_text: str, rows, vector_candidates: dict[str, float], profile: QueryProfile) -> list[SearchHit]:
     normalized_query = query_text.strip().lower()
+    signals = extract_scoring_signals(query_text)
     signal_rows: list[dict[str, object]] = []
     for row in rows:
         vector_similarity = float(vector_candidates.get(row['chunk_id'], 0.0) or 0.0)
-        lexical = _score_query(query_text, row['title'], row['anchor'], row['rendered_text'])
+        lexical = _score_query(query_text, row['title'], row['anchor'], row['rendered_text'], signals=signals)
         fts_rank = row['fts_rank'] if 'fts_rank' in row.keys() else None
         like_hits = row['like_hits'] if 'like_hits' in row.keys() else 0
         fts_score = _score_fts_rank(fts_rank)
         like_score = float(like_hits or 0) * 8.0
-        coverage = _query_coverage(query_text, row['title'], row['anchor'], row['rendered_text'])
+        coverage, matched_slots, total_slots = _query_coverage_details(
+            query_text,
+            row['title'],
+            row['anchor'],
+            row['rendered_text'],
+            signals=signals,
+        )
         signal_rows.append(
             {
                 'row': row,
@@ -119,13 +127,15 @@ def rank_candidates(query_text: str, rows, vector_candidates: dict[str, float], 
                 'like_score': like_score,
                 'vector_similarity': vector_similarity,
                 'coverage': coverage,
+                'matched_slots': matched_slots,
+                'total_slots': total_slots,
                 'title_direct': bool(normalized_query and normalized_query in str(row['title']).lower()),
                 'anchor_direct': bool(normalized_query and normalized_query in str(row['anchor']).lower()),
             }
         )
 
     rank_maps = _build_rank_maps(signal_rows)
-    hits: list[SearchHit] = []
+    ranked_hits: list[tuple[float, float, SearchHit]] = []
     for item in signal_rows:
         row = item['row']
         lexical = float(item['lexical']) * profile.lexical_weight
@@ -133,39 +143,64 @@ def rank_candidates(query_text: str, rows, vector_candidates: dict[str, float], 
         like_score = float(item['like_score']) * profile.like_weight
         vector_score = float(item['vector_similarity']) * 20.0 * profile.vector_weight
         coverage = float(item['coverage'])
+        matched_slots = int(item['matched_slots'])
+        total_slots = int(item['total_slots'])
         raw_score = lexical + fts_score + like_score + vector_score
         raw_score += _rrf_bonus(str(row['chunk_id']), rank_maps, profile.rrf_weight)
         raw_score -= _length_penalty(str(row['rendered_text']), coverage)
-        if len(profile.terms) > 1 and coverage < 0.45:
+        if total_slots > 1 and coverage < 0.45:
             raw_score -= profile.low_coverage_penalty
+        if (
+            total_slots >= 4
+            and coverage < 0.28
+            and not item['title_direct']
+            and not item['anchor_direct']
+            and float(item['vector_similarity']) <= 0.0
+        ):
+            if matched_slots <= 1:
+                raw_score = min(raw_score, 22.0)
+            else:
+                raw_score *= max(coverage / 0.28, 0.35)
+        if (
+            len(signals["units"]) == 1  # type: ignore[arg-type]
+            and len(signals["long_cjk_units"]) == 1  # type: ignore[arg-type]
+            and len(signals["long_cjk_units"][0]) <= 4  # type: ignore[index]
+            and coverage < 1.0
+            and float(item['vector_similarity']) <= 0.0
+        ):
+            raw_score = min(raw_score, 24.0)
         score = _normalize_score(raw_score)
         if lexical <= 0 and fts_score <= 0 and like_score <= 0 and float(item['vector_similarity']) > 0:
             score = max(score, _semantic_only_score(float(item['vector_similarity'])))
         if score <= 0:
             continue
-        hits.append(
-            SearchHit(
-                score=score,
-                title=row['title'],
-                anchor=row['anchor'],
-                source_path=row['source_path'],
-                rendered_text=row['rendered_text'],
-                chunk_id=row['chunk_id'],
-                display_text='',
-                preview_text=_build_preview_text(query_text, row['rendered_text']),
-                reason=_build_hit_reason(
-                    query_text,
-                    row['title'],
-                    row['anchor'],
-                    row['rendered_text'],
-                    item['fts_rank'],
-                    item['like_hits'],
-                    float(item['vector_similarity']),
+        ranked_hits.append(
+            (
+                score,
+                raw_score,
+                SearchHit(
+                    score=score,
+                    title=row['title'],
+                    anchor=row['anchor'],
+                    source_path=row['source_path'],
+                    rendered_text=row['rendered_text'],
+                    chunk_id=row['chunk_id'],
+                    display_text='',
+                    preview_text=_build_preview_text(query_text, row['rendered_text']),
+                    reason=_build_hit_reason(
+                        query_text,
+                        row['title'],
+                        row['anchor'],
+                        row['rendered_text'],
+                        item['fts_rank'],
+                        item['like_hits'],
+                        float(item['vector_similarity']),
+                    ),
                 ),
             )
         )
-    hits.sort(key=lambda item: item.score, reverse=True)
-    return hits
+    ranked_hits.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return [pair[2] for pair in ranked_hits]
 
 
 def _build_rank_maps(signal_rows: list[dict[str, object]]) -> dict[str, dict[str, int]]:
@@ -210,19 +245,27 @@ def _rrf_bonus(chunk_id: str, rank_maps: dict[str, dict[str, int]], weight: floa
 def _looks_like_natural_query(stripped: str, terms: tuple[str, ...]) -> bool:
     if len(terms) >= 3:
         return True
+    if _contains_cjk(stripped) and sum(1 for char in stripped if '一' <= char <= '鿿') >= 7:
+        return True
     return any(token in stripped for token in ('?', '？', '，', ',', '。', ';', '；', ':', '：', '怎么', '为什么', '如何'))
 
 
 def _contains_cjk(text: str) -> bool:
-    return any('一' <= char <= '鿿' for char in text)
+    return contains_cjk(text)
 
 
 def _tokenize_query(query_text: str) -> list[str]:
-    terms = [term.lower() for term in QUERY_TERM_RE.findall(query_text.strip()) if term.strip()]
-    return terms or ([query_text.strip().lower()] if query_text.strip() else [])
+    return extract_query_units(query_text)
 
 
-def _score_query(query_text: str, title: str, anchor: str, rendered_text: str) -> float:
+def _score_query(
+    query_text: str,
+    title: str,
+    anchor: str,
+    rendered_text: str,
+    *,
+    signals: dict[str, object] | None = None,
+) -> float:
     normalized_query = query_text.strip().lower()
     if not normalized_query:
         return 0.0
@@ -231,7 +274,11 @@ def _score_query(query_text: str, title: str, anchor: str, rendered_text: str) -
     title_lower = title.lower()
     anchor_lower = anchor.lower()
     text_lower = rendered_text.lower()
-    terms = _tokenize_query(query_text)
+    resolved_signals = signals or extract_scoring_signals(query_text)
+    units: list[str] = list(resolved_signals["units"])  # type: ignore[arg-type]
+    ascii_units: list[str] = list(resolved_signals["ascii_units"])  # type: ignore[arg-type]
+    short_cjk_units: list[str] = list(resolved_signals["short_cjk_units"])  # type: ignore[arg-type]
+    long_cjk_units: list[str] = list(resolved_signals["long_cjk_units"])  # type: ignore[arg-type]
 
     if normalized_query in title_lower:
         score += 64.0
@@ -241,31 +288,49 @@ def _score_query(query_text: str, title: str, anchor: str, rendered_text: str) -
         score += 28.0
 
     body_term_hits = 0
-    covered_terms = 0
-    for term in terms:
-        term_hit = False
+    for term in ascii_units + short_cjk_units:
         if term in title_lower:
             score += 16.0
-            term_hit = True
         if term in anchor_lower:
             score += 12.0
-            term_hit = True
         occurrences = text_lower.count(term)
         if occurrences:
             body_term_hits += min(occurrences, 6)
-            term_hit = True
-        if term_hit:
-            covered_terms += 1
+
+    for unit in long_cjk_units:
+        if unit in title_lower:
+            score += 10.0
+        if unit in anchor_lower:
+            score += 8.0
+        occurrences = text_lower.count(unit)
+        if occurrences:
+            body_term_hits += min(occurrences, 6)
 
     if body_term_hits:
         score += body_term_hits * 4.5
 
-    coverage = covered_terms / max(len(terms), 1)
+    unique_bigrams: list[str] = list(dict.fromkeys(resolved_signals["expanded_bigrams"]))  # type: ignore[arg-type]
+    if unique_bigrams:
+        denom = max(len(unique_bigrams), 1)
+        bg_title = sum(1 for bg in unique_bigrams if bg in title_lower)
+        bg_anchor = sum(1 for bg in unique_bigrams if bg in anchor_lower)
+        bg_body = sum(1 for bg in unique_bigrams if bg in text_lower)
+        score += 36.0 * (bg_title / denom)
+        score += 30.0 * (bg_anchor / denom)
+        score += 32.0 * (bg_body / denom)
+
+    coverage, _matched_slots, _total_slots = _query_coverage_details(
+        query_text,
+        title,
+        anchor,
+        rendered_text,
+        signals=resolved_signals,
+    )
     if coverage >= 1.0:
         score += 10.0
     elif coverage >= 0.66:
         score += 4.0
-    else:
+    elif coverage < 0.45 and len(units) >= 1:
         score -= 4.0
 
     if _contains_cjk(normalized_query) and normalized_query in text_lower:
@@ -281,18 +346,62 @@ def _score_fts_rank(fts_rank: object) -> float:
         rank = float(fts_rank)
     except (TypeError, ValueError):
         return 0.0
-    if rank <= 0:
-        return 24.0
-    return 24.0 / (1.0 + rank)
+    if rank < 0.0:
+        magnitude = abs(rank)
+        return 24.0 * (magnitude / (magnitude + 6.0))
+    if rank == 0.0:
+        return 4.0
+    return 4.0 / (1.0 + rank)
+
+
+def _query_coverage_details(
+    query_text: str,
+    title: str,
+    anchor: str,
+    rendered_text: str,
+    *,
+    signals: dict[str, object] | None = None,
+) -> tuple[float, int, int]:
+    resolved_signals = signals or extract_scoring_signals(query_text)
+    ascii_units: list[str] = list(resolved_signals["ascii_units"])  # type: ignore[arg-type]
+    short_cjk_units: list[str] = list(resolved_signals["short_cjk_units"])  # type: ignore[arg-type]
+    long_cjk_units: list[str] = list(resolved_signals["long_cjk_units"])  # type: ignore[arg-type]
+    cjk_chars: list[str] = list(resolved_signals["cjk_chars"])  # type: ignore[arg-type]
+
+    combined = f"{title}\n{anchor}\n{rendered_text}".lower()
+    total_slots = 0
+    matched_slots = 0
+    matched_bigrams = 0
+
+    for unit in ascii_units + short_cjk_units:
+        total_slots += 1
+        if unit in combined:
+            matched_slots += 1
+
+    for unit in long_cjk_units:
+        grams = list(dict.fromkeys(unit[i : i + 2] for i in range(len(unit) - 1)))
+        total_slots += len(grams)
+        if unit in combined:
+            matched_slots += len(grams)
+            matched_bigrams += len(grams)
+        else:
+            hits = sum(1 for bg in grams if bg in combined)
+            matched_slots += hits
+            matched_bigrams += hits
+
+    if total_slots == 0:
+        return 0.0, 0, 0
+
+    slot_cov = matched_slots / total_slots
+    if len(cjk_chars) >= 6 and matched_bigrams >= 2:
+        char_cov = sum(1 for ch in cjk_chars if ch in combined) / len(cjk_chars)
+        return max(slot_cov, char_cov * 0.72), matched_slots, total_slots
+    return slot_cov, matched_slots, total_slots
 
 
 def _query_coverage(query_text: str, title: str, anchor: str, rendered_text: str) -> float:
-    terms = _tokenize_query(query_text)
-    if not terms:
-        return 0.0
-    combined = f"{title}\n{anchor}\n{rendered_text}".lower()
-    matched = sum(1 for term in terms if term in combined)
-    return matched / len(terms)
+    coverage, _matched, _total = _query_coverage_details(query_text, title, anchor, rendered_text)
+    return coverage
 
 
 def _length_penalty(rendered_text: str, coverage: float) -> float:
@@ -331,6 +440,13 @@ def _build_preview_text(query_text: str, rendered_text: str, limit: int = 220) -
         return ''
     lowered = source.lower()
     positions = [lowered.find(term) for term in _tokenize_query(query_text) if term and lowered.find(term) >= 0]
+    if not positions:
+        signals = extract_scoring_signals(query_text)
+        positions = [
+            lowered.find(bg)
+            for bg in signals["expanded_bigrams"]  # type: ignore[union-attr]
+            if bg and lowered.find(bg) >= 0
+        ]
     if not positions:
         return _truncate(source, limit=limit)
     start = max(min(positions) - 48, 0)

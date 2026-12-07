@@ -12,8 +12,9 @@ import shutil
 import unittest
 from unittest.mock import patch
 
+from omniclip_rag.build_control import ResourceMonitor, ResourceSample
 from omniclip_rag.config import AppConfig, ensure_data_paths
-from omniclip_rag.errors import RuntimeDependencyError
+from omniclip_rag.errors import BuildCancelledError, RuntimeDependencyError
 from omniclip_rag.canary_backend import CANARY_VECTOR_MODEL_ID
 from omniclip_rag.vector_index import LanceDbVectorIndex, _MODEL_DOWNLOAD_IGNORE_PATTERNS, _discover_active_runtime_dir, _preferred_runtime_dir_path, _probe_runtime_semantic_core_inprocess, _query_memory_pressure_snapshot, _runtime_component_dependency_ids, _runtime_import_environment, _runtime_search_roots, _sanitize_local_model_snapshot, build_runtime_install_command, create_vector_index, detect_acceleration, inspect_runtime_environment, is_local_model_ready, model_download_guidance_context, prepare_local_model_snapshot, probe_runtime_gpu_execution, query_cuda_memory_requirements, refresh_runtime_capability_snapshot, resolve_vector_device, runtime_dependency_issue, runtime_guidance_context, runtime_management_snapshot, probe_runtime_gpu_query_execution, semantic_query_session
 
@@ -1519,6 +1520,368 @@ class VectorIndexTests(unittest.TestCase):
 
         self.assertTrue(any(item.get('stage_status') == 'encoding' and int(item.get('current', 0) or 0) == 0 for item in progress))
         self.assertEqual(progress[-1]['written_count'], 1)
+
+    def test_lancedb_rebuild_balanced_flushes_staged_rows_under_sustained_gpu_pressure(self) -> None:
+        data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "balanced_sustained_gpu_pressure"))
+        config = AppConfig(
+            vault_path=str(ROOT),
+            data_root=str(data_paths.global_root),
+            vector_backend="lancedb",
+            vector_batch_size=16,
+            build_resource_profile="balanced",
+            vector_device="cuda",
+        )
+        documents = [
+            {
+                "chunk_id": f"bal{index}",
+                "source_path": f"pages/{index}.md",
+                "title": f"T{index}",
+                "anchor": f"A{index}",
+                "rendered_text": f"balanced sustained pressure chunk {index}",
+            }
+            for index in range(190)
+        ]
+        progress: list[dict[str, object]] = []
+        high_vram_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=28.0,
+            memory_percent=66.0,
+            gpu_percent=42.0,
+            gpu_memory_percent=93.4,
+            gpu_memory_used_mb=11480.0,
+            gpu_memory_total_mb=12288.0,
+        )
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                max_memory_allocated=lambda _device=None: 0,
+                reset_peak_memory_stats=lambda _device=None: None,
+                synchronize=lambda _device=None: None,
+            )
+        )
+        with patch.dict(sys.modules, {**_fake_lancedb_modules(), "torch": fake_torch}), \
+             patch("omniclip_rag.vector_index._runtime_import_environment", side_effect=lambda **_: nullcontext()), \
+             patch("omniclip_rag.vector_index.resolve_vector_device", return_value="cuda"), \
+             patch("omniclip_rag.vector_index._release_vector_memory"), \
+             patch.object(ResourceMonitor, "sample", return_value=high_vram_sample), \
+             patch("omniclip_rag.vector_index._VECTOR_PRESSURE_SLEEP_SECONDS", 0.05):
+            started = time.perf_counter()
+            index = LanceDbVectorIndex(config, data_paths, embedder_factory=FakeEmbedder)
+            index.rebuild(documents, on_progress=progress.append)
+            elapsed = time.perf_counter() - started
+            table = index._table()
+
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(len(table.rows), len(documents))
+        self.assertEqual(progress[-1]["written_count"], len(documents))
+        self.assertEqual(progress[-1]["encoded_count"], len(documents))
+        self.assertEqual(progress[-1]["stage_status"], "completed")
+        self.assertGreaterEqual(int(progress[-1]["pressure_flush_count"]), 1)
+        self.assertGreaterEqual(float(progress[-1]["pressure_wait_elapsed_ms"]), 0.0)
+        intermediate_written = [
+            int(item.get("written_count", 0) or 0)
+            for item in progress
+            if item.get("stage_status") != "completed"
+        ]
+        self.assertTrue(any(0 < count < len(documents) for count in intermediate_written))
+
+    def test_lancedb_rebuild_cancels_promptly_under_sustained_resource_pressure(self) -> None:
+        data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "pressure_cancel"))
+        config = AppConfig(
+            vault_path=str(ROOT),
+            data_root=str(data_paths.global_root),
+            vector_backend="lancedb",
+            vector_batch_size=16,
+            build_resource_profile="balanced",
+            vector_device="cuda",
+        )
+        documents = [
+            {
+                "chunk_id": f"pc{index}",
+                "source_path": f"pages/{index}.md",
+                "title": f"T{index}",
+                "anchor": f"A{index}",
+                "rendered_text": f"pressure cancel chunk {index}",
+            }
+            for index in range(400)
+        ]
+        cancel_event = threading.Event()
+        release_writer = threading.Event()
+
+        class _SlowWriteTable(_FakeTable):
+            def add(self, rows):
+                release_writer.wait(timeout=10.0)
+                super().add(rows)
+
+        high_vram_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=35.0,
+            memory_percent=92.0,
+            gpu_percent=50.0,
+            gpu_memory_percent=95.0,
+            gpu_memory_used_mb=11673.0,
+            gpu_memory_total_mb=12288.0,
+        )
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                max_memory_allocated=lambda _device=None: 0,
+                reset_peak_memory_stats=lambda _device=None: None,
+                synchronize=lambda _device=None: None,
+            )
+        )
+        timer = threading.Timer(0.15, cancel_event.set)
+        timer.start()
+        try:
+            with patch.dict(sys.modules, {**_fake_lancedb_modules(_SlowWriteTable), "torch": fake_torch}), \
+                 patch("omniclip_rag.vector_index._runtime_import_environment", side_effect=lambda **_: nullcontext()), \
+                 patch("omniclip_rag.vector_index.resolve_vector_device", return_value="cuda"), \
+                 patch("omniclip_rag.vector_index._release_vector_memory"), \
+                 patch.object(ResourceMonitor, "sample", return_value=high_vram_sample), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_SLEEP_SECONDS", 5.0):
+                started = time.perf_counter()
+                index = LanceDbVectorIndex(config, data_paths, embedder_factory=FakeEmbedder)
+                with self.assertRaises(BuildCancelledError):
+                    index.rebuild(documents, cancel_event=cancel_event)
+                elapsed = time.perf_counter() - started
+        finally:
+            timer.cancel()
+            release_writer.set()
+
+        self.assertLess(elapsed, 1.5)
+
+    def test_lancedb_rebuild_aborts_with_explicit_status_when_pressure_stalls_writer(self) -> None:
+        data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "pressure_stall_abort"))
+        config = AppConfig(
+            vault_path=str(ROOT),
+            data_root=str(data_paths.global_root),
+            vector_backend="lancedb",
+            vector_batch_size=16,
+            build_resource_profile="balanced",
+            vector_device="cuda",
+        )
+        documents = [
+            {
+                "chunk_id": f"ps{index}",
+                "source_path": f"pages/{index}.md",
+                "title": f"T{index}",
+                "anchor": f"A{index}",
+                "rendered_text": f"pressure stall chunk {index}",
+            }
+            for index in range(220)
+        ]
+        release_writer = threading.Event()
+        progress: list[dict[str, object]] = []
+
+        class _BlockingAddTable(_FakeTable):
+            def add(self, rows):
+                release_writer.wait(timeout=5.0)
+                super().add(rows)
+
+        high_vram_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=35.0,
+            memory_percent=92.0,
+            gpu_percent=50.0,
+            gpu_memory_percent=95.0,
+            gpu_memory_used_mb=11673.0,
+            gpu_memory_total_mb=12288.0,
+        )
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                max_memory_allocated=lambda _device=None: 0,
+                reset_peak_memory_stats=lambda _device=None: None,
+                synchronize=lambda _device=None: None,
+            )
+        )
+        try:
+            with patch.dict(sys.modules, {**_fake_lancedb_modules(_BlockingAddTable), "torch": fake_torch}), \
+                 patch("omniclip_rag.vector_index._runtime_import_environment", side_effect=lambda **_: nullcontext()), \
+                 patch("omniclip_rag.vector_index.resolve_vector_device", return_value="cuda"), \
+                 patch("omniclip_rag.vector_index._release_vector_memory"), \
+                 patch.object(ResourceMonitor, "sample", return_value=high_vram_sample), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_SLEEP_SECONDS", 0.05), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_STALL_TIMEOUT_SECONDS", 0.25):
+                started = time.perf_counter()
+                index = LanceDbVectorIndex(config, data_paths, embedder_factory=FakeEmbedder)
+                with self.assertRaises(RuntimeError) as ctx:
+                    index.rebuild(documents, on_progress=progress.append)
+                elapsed = time.perf_counter() - started
+        finally:
+            release_writer.set()
+
+        self.assertLess(elapsed, 2.5)
+        self.assertIn("resource pressure", str(ctx.exception).lower())
+        self.assertIn("encoded=", str(ctx.exception))
+        self.assertIn("written=", str(ctx.exception))
+        self.assertTrue(any(item.get("stage_status") == "resource_pressure_stalled" for item in progress))
+        self.assertEqual(index._last_execution_report.get("status"), "resource_pressure_stalled")
+
+    def test_lancedb_rebuild_reports_staged_timing_metrics(self) -> None:
+        data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "staged_timing_metrics"))
+        config = AppConfig(
+            vault_path=str(ROOT),
+            data_root=str(data_paths.global_root),
+            vector_backend="lancedb",
+            vector_batch_size=4,
+            vector_device="cpu",
+        )
+        documents = [
+            {
+                "chunk_id": f"tm{index}",
+                "source_path": f"pages/{index}.md",
+                "title": f"T{index}",
+                "anchor": f"A{index}",
+                "rendered_text": f"staged timing chunk {index}",
+            }
+            for index in range(10)
+        ]
+
+        def slow_load_embedder():
+            time.sleep(0.03)
+            return FakeEmbedder()
+
+        progress: list[dict[str, object]] = []
+        with patch.dict(sys.modules, _fake_lancedb_modules()):
+            index = LanceDbVectorIndex(config, data_paths, embedder_factory=slow_load_embedder)
+            index.rebuild(documents, on_progress=progress.append)
+
+        final = progress[-1]
+        self.assertEqual(final["stage_status"], "completed")
+        self.assertGreater(float(final["model_load_elapsed_ms"]), 10.0)
+        self.assertGreaterEqual(float(final["encode_elapsed_total_ms"]), 0.0)
+        self.assertGreaterEqual(float(final["prepare_elapsed_total_ms"]), 0.0)
+        self.assertGreaterEqual(float(final["write_elapsed_total_ms"]), 0.0)
+        self.assertGreaterEqual(float(final["pressure_wait_elapsed_ms"]), 0.0)
+        self.assertEqual(index._last_execution_report.get("status"), "completed")
+        self.assertGreater(float(index._last_execution_report.get("model_load_elapsed_ms", 0.0)), 10.0)
+
+    def test_lancedb_rebuild_blocks_retry_until_stalled_writer_exits(self) -> None:
+        data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "retry_blocks_active_writer"))
+        config = AppConfig(
+            vault_path=str(ROOT),
+            data_root=str(data_paths.global_root),
+            vector_backend="lancedb",
+            vector_batch_size=16,
+            build_resource_profile="balanced",
+            vector_device="cuda",
+        )
+        first_docs = [
+            {
+                "chunk_id": f"old_{index}",
+                "source_path": f"pages/old_{index}.md",
+                "title": f"Old{index}",
+                "anchor": f"A{index}",
+                "rendered_text": f"first attempt chunk {index}",
+            }
+            for index in range(220)
+        ]
+        retry_docs = [
+            {
+                "chunk_id": f"new_{index}",
+                "source_path": f"pages/new_{index}.md",
+                "title": f"New{index}",
+                "anchor": f"A{index}",
+                "rendered_text": f"retry attempt chunk {index}",
+            }
+            for index in range(20)
+        ]
+        release_writer = threading.Event()
+        add_started = threading.Event()
+        block_first_add = {"enabled": True}
+        concurrency_lock = threading.Lock()
+        concurrency_state = {"in_flight": 0, "max_concurrent": 0}
+        recorded_batches: list[list[str]] = []
+
+        class _TrackedBlockingTable(_FakeTable):
+            def add(self, rows):
+                batch_rows = [dict(row) for row in rows]
+                with concurrency_lock:
+                    concurrency_state["in_flight"] += 1
+                    concurrency_state["max_concurrent"] = max(
+                        concurrency_state["max_concurrent"],
+                        concurrency_state["in_flight"],
+                    )
+                recorded_batches.append([str(row["chunk_id"]) for row in batch_rows])
+                try:
+                    if block_first_add["enabled"]:
+                        add_started.set()
+                        release_writer.wait(timeout=5.0)
+                    self.add_calls += 1
+                    self.add_batch_sizes.append(len(batch_rows))
+                    self.rows.extend(batch_rows)
+                finally:
+                    with concurrency_lock:
+                        concurrency_state["in_flight"] -= 1
+
+        high_vram_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=35.0,
+            memory_percent=92.0,
+            gpu_percent=50.0,
+            gpu_memory_percent=95.0,
+            gpu_memory_used_mb=11673.0,
+            gpu_memory_total_mb=12288.0,
+        )
+        healthy_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=15.0,
+            memory_percent=30.0,
+            gpu_percent=20.0,
+            gpu_memory_percent=25.0,
+            gpu_memory_used_mb=3072.0,
+            gpu_memory_total_mb=12288.0,
+        )
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                max_memory_allocated=lambda _device=None: 0,
+                reset_peak_memory_stats=lambda _device=None: None,
+                synchronize=lambda _device=None: None,
+            )
+        )
+        try:
+            with patch.dict(sys.modules, {**_fake_lancedb_modules(_TrackedBlockingTable), "torch": fake_torch}), \
+                 patch("omniclip_rag.vector_index._runtime_import_environment", side_effect=lambda **_: nullcontext()), \
+                 patch("omniclip_rag.vector_index.resolve_vector_device", return_value="cuda"), \
+                 patch("omniclip_rag.vector_index._release_vector_memory"), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_SLEEP_SECONDS", 0.05), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_STALL_TIMEOUT_SECONDS", 0.2), \
+                 patch("omniclip_rag.vector_index._VECTOR_WRITER_JOIN_TIMEOUT_SECONDS", 0.05), \
+                 patch("omniclip_rag.vector_index._VECTOR_WRITER_SETTLE_WAIT_SECONDS", 0.05):
+                index = LanceDbVectorIndex(config, data_paths, embedder_factory=FakeEmbedder)
+                with patch.object(ResourceMonitor, "sample", return_value=high_vram_sample):
+                    with self.assertRaises(RuntimeError) as first_exc:
+                        index.rebuild(first_docs)
+                self.assertIn("resource pressure", str(first_exc.exception).lower())
+                self.assertTrue(add_started.is_set())
+
+                with self.assertRaises(RuntimeError) as retry_exc:
+                    index.rebuild(retry_docs, reset_index=True)
+                self.assertIn("still active", str(retry_exc.exception).lower())
+
+                with self.assertRaises(RuntimeError) as reset_exc:
+                    index.reset()
+                self.assertIn("still active", str(reset_exc.exception).lower())
+
+                second_index = LanceDbVectorIndex(config, data_paths, embedder_factory=FakeEmbedder)
+                with self.assertRaises(RuntimeError) as peer_exc:
+                    second_index.rebuild(retry_docs, reset_index=True)
+                self.assertIn("still active", str(peer_exc.exception).lower())
+
+                # Unblock old writer and verify retry cleanly waits/replaces without overlap or extra stale writes.
+                block_first_add["enabled"] = False
+                release_writer.set()
+                with patch("omniclip_rag.vector_index._VECTOR_WRITER_SETTLE_WAIT_SECONDS", 2.0), \
+                     patch.object(ResourceMonitor, "sample", return_value=healthy_sample):
+                    index.rebuild(retry_docs, reset_index=True)
+                table = index._table()
+        finally:
+            block_first_add["enabled"] = False
+            release_writer.set()
+
+        self.assertEqual(concurrency_state["max_concurrent"], 1)
+        first_attempt_batches = [batch for batch in recorded_batches if batch and batch[0].startswith("old_")]
+        self.assertEqual(len(first_attempt_batches), 1)
+        final_ids = [str(row["chunk_id"]) for row in table.rows]
+        self.assertEqual(final_ids, [f"new_{idx}" for idx in range(len(retry_docs))])
 
     def test_lancedb_warmup_returns_dimension(self) -> None:
         data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "warmup"))

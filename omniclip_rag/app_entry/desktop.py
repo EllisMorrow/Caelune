@@ -58,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--watch-reindex-worker', action='store_true')
     parser.add_argument('--pdf-parse-worker', action='store_true')
     parser.add_argument('--worker-port', type=int, default=0)
+    parser.add_argument('--idle-timeout', type=float, default=0.0)
     parser.add_argument('--request', default='')
     parser.add_argument('--progress', default='')
     args, _unknown = parser.parse_known_args(argv)
@@ -74,6 +75,14 @@ def main(argv: list[str] | None = None) -> int:
             data_root=args.data_root,
         )
     if bool(args.query_worker):
+        if int(args.worker_port or 0) > 0:
+            from ..query_subprocess import DEFAULT_QUERY_WORKER_IDLE_SECONDS, run_query_worker_daemon
+
+            idle_seconds = float(args.idle_timeout or 0.0) or DEFAULT_QUERY_WORKER_IDLE_SECONDS
+            return run_query_worker_daemon(
+                worker_port=int(args.worker_port),
+                idle_timeout=idle_seconds,
+            )
         from ..query_subprocess import run_query_worker
 
         return run_query_worker(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import sys
 import time
 import weakref
@@ -44,9 +45,13 @@ _RERANKER_CUDA_WEIGHT_FACTOR = 1.15
 _RERANKER_COMMIT_RESERVE_BYTES = 768 * MIB
 _RERANKER_PHYSICAL_RESERVE_BYTES = 512 * MIB
 _RERANKER_CUDA_RESERVE_BYTES = 512 * MIB
+_RERANKER_WARM_COMMIT_RESERVE_BYTES = 256 * MIB
+_RERANKER_WARM_PHYSICAL_RESERVE_BYTES = 256 * MIB
+_RERANKER_WARM_CUDA_RESERVE_BYTES = 256 * MIB
 _RERANKER_MIN_ACTIVATION_BYTES = 256 * MIB
 _RERANKER_MAX_ACTIVATION_BYTES = 1 * GIB
 LOGGER = logging.getLogger(__name__)
+_RERANKER_MODEL_CACHE: dict[tuple[str, str], object] = {}
 
 
 def _classify_reranker_exception(exc: Exception) -> tuple[str, str, str]:
@@ -117,6 +122,7 @@ def _estimate_reranker_resource_requirements(
     *,
     batch_size: int,
     max_chars: int,
+    already_loaded: bool = False,
 ) -> dict[str, object]:
     measured_weight_bytes = _reranker_weight_bytes(local_dir)
     weight_bytes = measured_weight_bytes or _RERANKER_FALLBACK_WEIGHT_BYTES
@@ -130,24 +136,33 @@ def _estimate_reranker_resource_requirements(
             _RERANKER_MAX_ACTIVATION_BYTES,
         ),
     )
-    return {
-        'model_weight_bytes': int(weight_bytes),
-        'model_weight_measured': bool(measured_weight_bytes),
-        'min_commit_headroom_bytes': int(
+    if already_loaded:
+        min_commit = int(_RERANKER_WARM_COMMIT_RESERVE_BYTES + activation_bytes * 0.5)
+        min_physical = int(_RERANKER_WARM_PHYSICAL_RESERVE_BYTES + activation_bytes * 0.5)
+        min_cuda = int(_RERANKER_WARM_CUDA_RESERVE_BYTES + activation_bytes)
+    else:
+        min_commit = int(
             weight_bytes * _RERANKER_COMMIT_WEIGHT_FACTOR
             + _RERANKER_COMMIT_RESERVE_BYTES
             + activation_bytes * 0.5
-        ),
-        'min_physical_available_bytes': int(
+        )
+        min_physical = int(
             weight_bytes * _RERANKER_PHYSICAL_WEIGHT_FACTOR
             + _RERANKER_PHYSICAL_RESERVE_BYTES
             + activation_bytes * 0.5
-        ),
-        'min_cuda_free_bytes': int(
+        )
+        min_cuda = int(
             weight_bytes * _RERANKER_CUDA_WEIGHT_FACTOR
             + _RERANKER_CUDA_RESERVE_BYTES
             + activation_bytes
-        ),
+        )
+    return {
+        'model_weight_bytes': int(weight_bytes),
+        'model_weight_measured': bool(measured_weight_bytes),
+        'model_already_loaded': bool(already_loaded),
+        'min_commit_headroom_bytes': min_commit,
+        'min_physical_available_bytes': min_physical,
+        'min_cuda_free_bytes': min_cuda,
         'estimated_activation_bytes': int(activation_bytes),
     }
 
@@ -158,6 +173,7 @@ def _evaluate_reranker_resources(
     device: str,
     batch_size: int,
     max_chars: int,
+    already_loaded: bool = False,
 ) -> RerankerResourceDecision:
     current = dict(_query_memory_pressure_snapshot())
     current.update(_query_cuda_memory_snapshot(device))
@@ -165,6 +181,7 @@ def _evaluate_reranker_resources(
         local_dir,
         batch_size=batch_size,
         max_chars=max_chars,
+        already_loaded=already_loaded,
     )
     checks = (
         (
@@ -260,9 +277,25 @@ class CrossEncoderReranker:
     def __init__(self, config: AppConfig, paths: DataPaths, *, loader: Callable[[Path, str], object] | None = None) -> None:
         self.config = config
         self.paths = paths
+        self._uses_default_loader = loader is None
         self._loader = loader or self._default_loader
         self._models: dict[str, object] = {}
         _LIVE_RERANKERS.add(self)
+
+    @staticmethod
+    def _cache_key(local_dir: Path, device: str) -> tuple[str, str]:
+        return (str(local_dir.resolve()), str(device or '').strip().lower())
+
+    def _get_cached_model(self, local_dir: Path, device: str) -> object | None:
+        cached = self._models.get(device)
+        if cached is not None:
+            return cached
+        if self._uses_default_loader:
+            shared = _RERANKER_MODEL_CACHE.get(self._cache_key(local_dir, device))
+            if shared is not None:
+                self._models[device] = shared
+                return shared
+        return None
 
     def warmup(
         self,
@@ -337,13 +370,16 @@ class CrossEncoderReranker:
                 skipped_reason='model_missing',
             )
         batch_size = self._initial_batch_size(resolved_device)
+        local_dir = get_local_reranker_dir(self.config, self.paths)
+        already_loaded = self._get_cached_model(local_dir, resolved_device) is not None
         resource_decision: RerankerResourceDecision | None = None
         if resolved_device == 'cuda':
             resource_decision = _evaluate_reranker_resources(
-                get_local_reranker_dir(self.config, self.paths),
+                local_dir,
                 device=resolved_device,
                 batch_size=batch_size,
                 max_chars=self.config.reranker_max_chars,
+                already_loaded=already_loaded,
             )
             # Auto is allowed to make a conservative resource choice, but an
             # explicit GPU selection must remain an actual user override. GUI
@@ -377,7 +413,11 @@ class CrossEncoderReranker:
 
         while True:
             try:
-                scores, model_device, cuda_before, cuda_after, cuda_delta = self._predict(pairs, used_device, batch_size)
+                scores, model_device, cuda_before, cuda_after, cuda_delta, score_space = self._predict(
+                    pairs,
+                    used_device,
+                    batch_size,
+                )
                 break
             except Exception as exc:
                 if _is_oom_error(exc) and used_device == 'cuda':
@@ -419,7 +459,7 @@ class CrossEncoderReranker:
                     resource_requirements=resource_decision.required if resource_decision else {},
                 )
 
-        normalized_scores = _normalize_rerank_scores(scores or [])
+        normalized_scores = _normalize_rerank_scores(scores or [], score_space=score_space)
         rescored: list[SearchHit] = []
         for hit, rerank_score in zip(prefix, normalized_scores, strict=True):
             combined = hit.score * 0.35 + rerank_score * 0.65
@@ -450,9 +490,10 @@ class CrossEncoderReranker:
         )
         return rescored + suffix, outcome
 
-    def _predict(self, pairs: list[tuple[str, str]], device: str, batch_size: int) -> tuple[list[float], str, int, int, int]:
+    def _predict(self, pairs: list[tuple[str, str]], device: str, batch_size: int) -> tuple[list[float], str, int, int, int, str]:
         model = self._load_model(device)
         model_device = _resolve_model_device(model, device)
+        score_space = _resolve_model_score_space(model)
         cuda_before = 0
         cuda_after = 0
         cuda_delta = 0
@@ -470,15 +511,17 @@ class CrossEncoderReranker:
                 raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
         else:
             raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
-        return [float(value) for value in raw_scores], str(model_device or device), cuda_before, cuda_after, cuda_delta
+        return [float(value) for value in raw_scores], str(model_device or device), cuda_before, cuda_after, cuda_delta, score_space
 
     def _load_model(self, device: str):
-        cached = self._models.get(device)
+        local_dir = get_local_reranker_dir(self.config, self.paths)
+        cached = self._get_cached_model(local_dir, device)
         if cached is not None:
             return cached
-        local_dir = get_local_reranker_dir(self.config, self.paths)
         model = self._loader(local_dir, device)
         self._models[device] = model
+        if self._uses_default_loader:
+            _RERANKER_MODEL_CACHE[self._cache_key(local_dir, device)] = model
         return model
 
     def _release_models(self) -> None:
@@ -489,6 +532,13 @@ class CrossEncoderReranker:
 
     def _discard_model(self, device: str) -> None:
         model = self._models.pop(str(device or ''), None)
+        if self._uses_default_loader:
+            local_dir = get_local_reranker_dir(self.config, self.paths)
+            _RERANKER_MODEL_CACHE.pop(self._cache_key(local_dir, device), None)
+            if model is not None:
+                for key, cached in list(_RERANKER_MODEL_CACHE.items()):
+                    if cached is model:
+                        _RERANKER_MODEL_CACHE.pop(key, None)
         del model
         try:
             gc.collect()
@@ -603,7 +653,7 @@ class CanaryTorchReranker:
                 error_class=error_class,
                 error_message=error_message,
             )
-        normalized_scores = _normalize_rerank_scores(scores)
+        normalized_scores = _normalize_rerank_scores(scores, score_space='probability')
         rescored: list[SearchHit] = []
         for hit, rerank_score in zip(hits[:limit], normalized_scores, strict=True):
             combined = hit.score * 0.35 + rerank_score * 0.65
@@ -660,6 +710,7 @@ def release_process_reranker_resources(*, clear_cuda: bool = True) -> None:
             reranker._release_models()
         except Exception:
             continue
+    _RERANKER_MODEL_CACHE.clear()
     try:
         gc.collect()
     except Exception:
@@ -706,14 +757,31 @@ def _compact_hit_text(hit: SearchHit, limit: int) -> str:
     return prefix[: max(limit - 1, 0)].rstrip() + '…'
 
 
-def _normalize_rerank_scores(scores: list[float]) -> list[float]:
+def _resolve_model_score_space(model: object) -> str:
+    declared = getattr(model, 'score_space', None) or getattr(model, 'rerank_score_space', None)
+    normalized_declared = str(declared or '').strip().lower()
+    if normalized_declared in {'probability', 'logit'}:
+        return normalized_declared
+    activation_fn = getattr(model, 'activation_fn', None) or getattr(model, 'default_activation_function', None)
+    if activation_fn is not None:
+        activation_name = type(activation_fn).__name__.lower()
+        if 'sigmoid' in activation_name:
+            return 'probability'
+        if 'identity' in activation_name:
+            return 'logit'
+    return 'probability'
+
+
+def _normalize_rerank_scores(scores: list[float], *, score_space: str = 'probability') -> list[float]:
+    """Map cross-encoder scores independently to [0, 100] from the declared backend space."""
     if not scores:
         return []
-    minimum = min(scores)
-    maximum = max(scores)
-    if abs(maximum - minimum) < 1e-9:
-        return [60.0 for _ in scores]
-    return [20.0 + ((value - minimum) / (maximum - minimum)) * 80.0 for value in scores]
+    space = str(score_space or 'probability').strip().lower()
+    if space == 'probability':
+        return [max(0.0, min(float(value), 1.0)) * 100.0 for value in scores]
+    if space == 'logit':
+        return [100.0 / (1.0 + math.exp(-max(min(float(value), 60.0), -60.0))) for value in scores]
+    raise ValueError(f'Unsupported reranker score_space: {score_space}')
 
 
 def _is_oom_error(exc: Exception) -> bool:

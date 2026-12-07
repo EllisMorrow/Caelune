@@ -11,6 +11,7 @@ from omniclip_rag.models import SearchHit
 from omniclip_rag.reranker import (
     CanaryTorchReranker,
     CrossEncoderReranker,
+    _normalize_rerank_scores,
     create_reranker,
     get_local_reranker_dir,
     is_local_reranker_ready,
@@ -422,6 +423,233 @@ class RerankerTests(unittest.TestCase):
         cross_encoder_ctor.assert_called_once()
         self.assertTrue(cross_encoder_ctor.call_args.kwargs.get('local_files_only'))
         self.assertNotIn('automodel_args', cross_encoder_ctor.call_args.kwargs)
+
+    def test_already_loaded_cuda_reranker_skips_weight_double_count_in_resource_guard(self) -> None:
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / 'warm_reranker_guard'))
+        model_dir = paths.cache_dir / 'models' / 'BAAI__bge-reranker-v2-m3'
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / 'config.json').write_text('{}', encoding='utf-8')
+        # Simulate a ~2.1 GiB local weight file via stat size check or fallback; empty file uses fallback 2 GiB
+        (model_dir / 'pytorch_model.bin').write_text('x', encoding='utf-8')
+        config = AppConfig(
+            vault_path='.',
+            data_root=str(paths.global_root),
+            reranker_enabled=True,
+            vector_device='auto',
+        )
+        loader = Mock(side_effect=lambda _local_dir, device: _SuccessfulFakeModel(device))
+        reranker = CrossEncoderReranker(config, paths, loader=loader)
+        # Pre-seed loaded CUDA model as if q1 already loaded it
+        reranker._models['cuda'] = _SuccessfulFakeModel('cuda')
+        hits = [
+            SearchHit(score=40.0, title='A', anchor='A', source_path='a.md', rendered_text='alpha', chunk_id='a'),
+            SearchHit(score=30.0, title='B', anchor='B', source_path='b.md', rendered_text='beta', chunk_id='b'),
+        ]
+        # Free VRAM = 2.0 GiB (below cold ~3.05 GiB requirement, well above warm ~0.75 GiB reserve + activation)
+        mem_snapshot = {
+            'commit_headroom_bytes': 2 * 1024**3,
+            'available_physical_bytes': 2 * 1024**3,
+        }
+        cuda_snapshot = {
+            'cuda_free_bytes': 2 * 1024**3,
+            'cuda_total_bytes': 12 * 1024**3,
+        }
+        with patch('omniclip_rag.reranker.resolve_vector_device', return_value='cuda'), \
+             patch('omniclip_rag.reranker._query_memory_pressure_snapshot', return_value=mem_snapshot), \
+             patch('omniclip_rag.reranker._query_cuda_memory_snapshot', return_value=cuda_snapshot):
+            reranked, outcome = reranker.rerank('test', hits, 2)
+
+        self.assertTrue(outcome.applied)
+        self.assertTrue(outcome.resource_requirements.get('model_already_loaded'))
+        self.assertLess(outcome.resource_requirements['min_cuda_free_bytes'], 2 * 1024**3)
+        self.assertEqual(len(reranked), 2)
+        loader.assert_not_called()
+
+    def test_already_loaded_cuda_reranker_still_guards_critical_low_vram(self) -> None:
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / 'warm_reranker_critical_vram'))
+        model_dir = paths.cache_dir / 'models' / 'BAAI__bge-reranker-v2-m3'
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / 'config.json').write_text('{}', encoding='utf-8')
+        (model_dir / 'pytorch_model.bin').write_text('x', encoding='utf-8')
+        config = AppConfig(
+            vault_path='.',
+            data_root=str(paths.global_root),
+            reranker_enabled=True,
+            vector_device='auto',
+        )
+        reranker = CrossEncoderReranker(config, paths, loader=lambda _dir, dev: _SuccessfulFakeModel(dev))
+        reranker._models['cuda'] = _SuccessfulFakeModel('cuda')
+        hits = [
+            SearchHit(score=40.0, title='A', anchor='A', source_path='a.md', rendered_text='alpha', chunk_id='a'),
+            SearchHit(score=30.0, title='B', anchor='B', source_path='b.md', rendered_text='beta', chunk_id='b'),
+        ]
+        with patch('omniclip_rag.reranker.resolve_vector_device', return_value='cuda'), \
+             patch('omniclip_rag.reranker._query_memory_pressure_snapshot', return_value={
+                 'commit_headroom_bytes': 4 * 1024**3,
+                 'available_physical_bytes': 4 * 1024**3,
+             }), \
+             patch('omniclip_rag.reranker._query_cuda_memory_snapshot', return_value={
+                 'cuda_free_bytes': 150 * 1024**2,
+                 'cuda_total_bytes': 12 * 1024**3,
+             }):
+            reranked, outcome = reranker.rerank('test', hits, 2)
+
+        self.assertFalse(outcome.applied)
+        self.assertEqual(outcome.fallback_reason, 'reranker_resource_guard')
+        self.assertEqual(outcome.error_class, 'LowCudaMemory')
+        self.assertEqual(reranked, hits)
+
+    def test_default_loader_shares_reranker_model_across_instances_and_clears_on_release(self) -> None:
+        release_process_reranker_resources(clear_cuda=False)
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / 'shared_reranker_cache'))
+        model_dir = paths.cache_dir / 'models' / 'BAAI__bge-reranker-v2-m3'
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / 'config.json').write_text('{}', encoding='utf-8')
+        (model_dir / 'pytorch_model.bin').write_text('x', encoding='utf-8')
+        config = AppConfig(vault_path='.', data_root=str(paths.global_root), reranker_enabled=True)
+
+        created_models: list[object] = []
+
+        def fake_cross_encoder(*args, **kwargs):
+            del args, kwargs
+            obj = _SuccessfulFakeModel('cpu')
+            created_models.append(obj)
+            return obj
+
+        fake_module = types.SimpleNamespace(CrossEncoder=Mock(side_effect=fake_cross_encoder))
+        try:
+            with patch.dict(sys.modules, {'sentence_transformers': fake_module}):
+                first = CrossEncoderReranker(config, paths)
+                second = CrossEncoderReranker(config, paths)
+                m1 = first._load_model('cpu')
+                m2 = second._load_model('cpu')
+            self.assertIs(m1, m2)
+            self.assertEqual(len(created_models), 1)
+            self.assertIsNotNone(second._get_cached_model(model_dir, 'cpu'))
+            release_process_reranker_resources(clear_cuda=False)
+            self.assertIsNone(first._get_cached_model(model_dir, 'cpu'))
+            self.assertIsNone(second._get_cached_model(model_dir, 'cpu'))
+        finally:
+            release_process_reranker_resources(clear_cuda=False)
+
+    def test_reranker_does_not_inflate_weak_batch_via_min_max(self) -> None:
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / 'no_minmax_weak'))
+        model_dir = paths.cache_dir / 'models' / 'BAAI__bge-reranker-v2-m3'
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / 'config.json').write_text('{}', encoding='utf-8')
+        (model_dir / 'pytorch_model.bin').write_text('x', encoding='utf-8')
+        config = AppConfig(vault_path='.', data_root=str(paths.global_root), reranker_enabled=True, vector_device='cpu')
+
+        class _WeakProbModel:
+            device = 'cpu'
+            def predict(self, pairs, batch_size=4, show_progress_bar=False):
+                del pairs, batch_size, show_progress_bar
+                return [0.03, 0.01, 0.002]
+
+        class _NegativeLogitModel:
+            device = 'cpu'
+            score_space = 'logit'
+            def predict(self, pairs, batch_size=4, show_progress_bar=False):
+                del pairs, batch_size, show_progress_bar
+                return [-8.0, -5.0, -6.5]
+
+        hits = [
+            SearchHit(score=38.0, title='A', anchor='A', source_path='a.md', rendered_text='alpha', chunk_id='a'),
+            SearchHit(score=36.0, title='B', anchor='B', source_path='b.md', rendered_text='beta', chunk_id='b'),
+            SearchHit(score=35.5, title='C', anchor='C', source_path='c.md', rendered_text='gamma', chunk_id='c'),
+        ]
+        prob_reranker = CrossEncoderReranker(config, paths, loader=lambda _d, _dev: _WeakProbModel())
+        prob_hits, prob_outcome = prob_reranker.rerank('unrelated query', hits, 3)
+        self.assertTrue(prob_outcome.applied)
+        self.assertTrue(all(h.score < 20.0 for h in prob_hits), [h.score for h in prob_hits])
+
+        logit_reranker = CrossEncoderReranker(config, paths, loader=lambda _d, _dev: _NegativeLogitModel())
+        logit_hits, logit_outcome = logit_reranker.rerank('unrelated query', hits, 3)
+        self.assertTrue(logit_outcome.applied)
+        self.assertTrue(all(h.score < 20.0 for h in logit_hits), [h.score for h in logit_hits])
+
+    def test_reranker_preserves_ordering_and_high_scores_for_strong_candidates(self) -> None:
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / 'strong_abs_order'))
+        model_dir = paths.cache_dir / 'models' / 'BAAI__bge-reranker-v2-m3'
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / 'config.json').write_text('{}', encoding='utf-8')
+        (model_dir / 'pytorch_model.bin').write_text('x', encoding='utf-8')
+        config = AppConfig(vault_path='.', data_root=str(paths.global_root), reranker_enabled=True, vector_device='cpu')
+
+        class _StrongModel:
+            device = 'cpu'
+            def predict(self, pairs, batch_size=4, show_progress_bar=False):
+                del pairs, batch_size, show_progress_bar
+                return [0.25, 0.96]
+
+        hits = [
+            SearchHit(score=60.0, title='A', anchor='A', source_path='a.md', rendered_text='alpha', chunk_id='a'),
+            SearchHit(score=55.0, title='B', anchor='B', source_path='b.md', rendered_text='beta', chunk_id='b'),
+        ]
+        reranker = CrossEncoderReranker(config, paths, loader=lambda _d, _dev: _StrongModel())
+        reranked, outcome = reranker.rerank('strong query', hits, 2)
+        self.assertTrue(outcome.applied)
+        self.assertEqual([h.chunk_id for h in reranked], ['b', 'a'])
+        self.assertGreater(reranked[0].score, 80.0)
+        self.assertAlmostEqual(reranked[1].score, 60.0 * 0.35 + 25.0 * 0.65, places=3)
+
+    def test_reranker_score_conversion_is_invariant_to_peer_candidates(self) -> None:
+        # 1) Direct helper verification with GPT's exact reproduction inputs [0.2, 0.8] vs [0.2, 0.8, -0.1]
+        prob_two = _normalize_rerank_scores([0.2, 0.8], score_space='probability')
+        prob_three = _normalize_rerank_scores([0.2, 0.8, -0.1], score_space='probability')
+        self.assertAlmostEqual(prob_two[0], 20.0, places=6)
+        self.assertAlmostEqual(prob_three[0], 20.0, places=6)
+        self.assertAlmostEqual(prob_three[2], 0.0, places=6)
+
+        logit_two = _normalize_rerank_scores([0.2, 0.8], score_space='logit')
+        logit_three = _normalize_rerank_scores([0.2, 0.8, -0.1], score_space='logit')
+        self.assertAlmostEqual(logit_two[0], logit_three[0], places=6)
+        self.assertAlmostEqual(logit_two[1], logit_three[1], places=6)
+
+        # 2) End-to-end backend invariance for explicit Sigmoid (probability) vs Identity (logit)
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / 'peer_invariance'))
+        model_dir = paths.cache_dir / 'models' / 'BAAI__bge-reranker-v2-m3'
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / 'config.json').write_text('{}', encoding='utf-8')
+        (model_dir / 'pytorch_model.bin').write_text('x', encoding='utf-8')
+        config = AppConfig(vault_path='.', data_root=str(paths.global_root), reranker_enabled=True, vector_device='cpu')
+
+        class Sigmoid:
+            pass
+
+        class Identity:
+            pass
+
+        class _FixedMapModel:
+            device = 'cpu'
+
+            def __init__(self, activation_fn, score_by_text: dict[str, float]) -> None:
+                self.activation_fn = activation_fn
+                self._score_by_text = score_by_text
+
+            def predict(self, pairs, batch_size=4, show_progress_bar=False):
+                del batch_size, show_progress_bar
+                out = []
+                for _q, doc in pairs:
+                    for key, val in self._score_by_text.items():
+                        if key in doc:
+                            out.append(val)
+                            break
+                return out
+
+        hit_a = SearchHit(score=50.0, title='A', anchor='A', source_path='a.md', rendered_text='doc_alpha', chunk_id='a')
+        hit_b = SearchHit(score=50.0, title='B', anchor='B', source_path='b.md', rendered_text='doc_beta', chunk_id='b')
+        hit_c = SearchHit(score=50.0, title='C', anchor='C', source_path='c.md', rendered_text='doc_gamma', chunk_id='c')
+        scores_map = {'doc_alpha': 0.2, 'doc_beta': 0.8, 'doc_gamma': -0.1}
+
+        for act_cls in (Sigmoid, Identity):
+            model = _FixedMapModel(act_cls(), scores_map)
+            reranker = CrossEncoderReranker(config, paths, loader=lambda _d, _dev, m=model: m)
+            two_hits, _ = reranker.rerank('q', [hit_a, hit_b], 2)
+            three_hits, _ = reranker.rerank('q', [hit_a, hit_b, hit_c], 3)
+            score_a_two = next(h.score for h in two_hits if h.chunk_id == 'a')
+            score_a_three = next(h.score for h in three_hits if h.chunk_id == 'a')
+            self.assertAlmostEqual(score_a_two, score_a_three, places=6)
 
 if __name__ == '__main__':
     unittest.main()

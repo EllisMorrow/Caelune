@@ -1,20 +1,25 @@
 from pathlib import Path
+from contextlib import nullcontext
 import json
 import shutil
+import sys
 import threading
 import time
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from omniclip_rag import parser as parser_module
 from omniclip_rag import service as service_module
 from omniclip_rag.app_logging import shutdown_logging
+from omniclip_rag.build_control import ResourceMonitor, ResourceSample
 from omniclip_rag.config import AppConfig, ensure_data_paths
 from omniclip_rag.errors import BuildCancelledError, RuntimeDependencyError
 from omniclip_rag.models import RerankOutcome, SearchHit
 from omniclip_rag.retrieval_policy import build_query_profile
 from omniclip_rag.service import OmniClipService, _VaultEventHandler, _WatchBacklogEta
 from omniclip_rag.timing import load_build_history
+from omniclip_rag.vector_index import LanceDbVectorIndex
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_ROOT = ROOT / "笔记样本"
 TEST_DATA_ROOT = ROOT / ".tmp" / "test_service_data"
@@ -95,10 +100,13 @@ class _ProfilingVectorIndex(_StubVectorIndex):
                     'write_queue_depth': 0,
                     'write_queue_capacity': 4,
                     'staged_write_rows': 0,
+                    'model_load_elapsed_ms': 25.0,
                     'encode_elapsed_total_ms': 120.0,
                     'prepare_elapsed_total_ms': 80.0,
                     'write_elapsed_total_ms': 40.0,
+                    'pressure_wait_elapsed_ms': 15.0,
                     'write_flush_count': 3,
+                    'pressure_flush_count': 1,
                 }
             )
         return None
@@ -255,6 +263,8 @@ class ServiceTests(unittest.TestCase):
             ROOT / '.tmp' / 'bootstrap_model_only',
             ROOT / '.tmp' / 'reranker_disabled_vault_test',
             ROOT / '.tmp' / 'reranker_disabled_data_test',
+            ROOT / '.tmp' / 'service_retry_guard_vault_test',
+            ROOT / '.tmp' / 'service_retry_guard_data_test',
         ):
             shutdown_logging()
             if path.exists():
@@ -573,6 +583,44 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(result.hits)
             self.assertTrue(all(hit.score >= 35 for hit in result.hits))
             self.assertEqual(service.reranker.last_candidate_limit, min(2, max(39, build_query_profile("我的", 39).hydration_pool_size)))
+        finally:
+            service.close()
+
+    def test_query_only_reranks_candidates_passing_entry_threshold(self) -> None:
+        vault_copy = ROOT / ".tmp" / "entry_threshold_rerank_vault"
+        data_root = ROOT / ".tmp" / "entry_threshold_rerank_data"
+        vault_copy.mkdir(parents=True, exist_ok=True)
+        (vault_copy / "page_a.md").write_text("- 我的日程\n  id:: 11111111-1111-1111-1111-111111111111\n", encoding="utf-8")
+        (vault_copy / "page_b.md").write_text("- 无关条目\n  id:: 22222222-2222-2222-2222-222222222222\n", encoding="utf-8")
+        data_paths = ensure_data_paths(str(data_root))
+        config = AppConfig(vault_path=str(vault_copy), data_root=str(data_paths.global_root), reranker_enabled=True)
+        service = OmniClipService(config, data_paths)
+
+        seen_inputs: list[list[str]] = []
+
+        class _RecordingReranker:
+            def warmup(self, *, allow_download: bool = False):
+                return {'backend': 'recording'}
+
+            def rerank(self, query_text: str, hits: list[SearchHit], candidate_limit: int):
+                del query_text, candidate_limit
+                seen_inputs.append([h.chunk_id for h in hits])
+                return hits, RerankOutcome(enabled=True, applied=bool(hits), candidate_count=len(hits), reranked_count=len(hits))
+
+        service.vector_index = _InjectVectorIndex()
+        service.reranker = _RecordingReranker()
+        try:
+            service.rebuild_index()
+            # Vector score 0.30 produces fused score < 35.0; lexical hit for "日程" passes >= 35.0
+            row_b = service.store.connection.execute(
+                "SELECT chunk_id FROM chunks WHERE source_path = 'page_b.md' LIMIT 1"
+            ).fetchone()["chunk_id"]
+            service.vector_index.injected = [SimpleNamespace(chunk_id=row_b, score=0.30)]
+            result = service.query("日程", limit=10, score_threshold=35.0)
+            self.assertTrue(result.hits)
+            self.assertEqual(len(seen_inputs), 1)
+            self.assertNotIn(row_b, seen_inputs[0])
+            self.assertTrue(all(h.source_path == 'page_a.md' for h in result.hits))
         finally:
             service.close()
     def test_semantic_only_hits_keep_reasonable_score_floor(self) -> None:
@@ -1573,13 +1621,24 @@ class ServiceTests(unittest.TestCase):
         service = OmniClipService(config, data_paths)
         service.vector_index = _ProfilingVectorIndex()
         try:
-            service.rebuild_index()
+            stats = service.rebuild_index()
+            self.assertTrue(all(isinstance(value, int) for value in stats.values()))
             history = load_build_history(data_paths.state_dir / 'build_history.json')
             self.assertTrue(history)
             latest = history[-1]
+            self.assertAlmostEqual(float(latest['vector_load_seconds']), 0.025, places=3)
+            self.assertAlmostEqual(float(latest['vector_encode_seconds']), 0.12, places=3)
             self.assertAlmostEqual(float(latest['vector_prepare_seconds']), 0.08, places=3)
             self.assertAlmostEqual(float(latest['vector_write_seconds']), 0.04, places=3)
+            self.assertAlmostEqual(float(latest['vector_pressure_wait_seconds']), 0.015, places=3)
             self.assertEqual(int(latest['vector_write_flush_count']), 3)
+            self.assertEqual(int(latest['vector_pressure_flush_count']), 1)
+            self.assertGreaterEqual(float(latest['scan_seconds']), 0.0)
+            self.assertGreaterEqual(float(latest['indexing_seconds']), 0.0)
+            self.assertGreaterEqual(float(latest['rendering_seconds']), 0.0)
+            self.assertGreaterEqual(float(latest['total_seconds']), 0.0)
+            self.assertAlmostEqual(float(service.last_rebuild_timings['vector_encode_seconds']), 0.12, places=3)
+            self.assertAlmostEqual(float(service.last_rebuild_timings['vector_load_seconds']), 0.025, places=3)
         finally:
             service.close()
     def test_clear_exports_removes_export_files(self) -> None:
@@ -1606,6 +1665,204 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(stub.reset_called)
             self.assertEqual(service.store.stats(), {"files": 0, "chunks": 0, "refs": 0})
         finally:
+            service.close()
+
+    def test_rebuild_index_rejects_retry_while_old_vector_writer_active_and_preserves_state(self) -> None:
+        vault_copy = ROOT / '.tmp' / 'service_retry_guard_vault_test'
+        data_root = ROOT / '.tmp' / 'service_retry_guard_data_test'
+        vault_copy.mkdir(parents=True, exist_ok=True)
+        for file_idx in range(12):
+            lines = [f"- 条目 {file_idx}-{item_idx}" for item_idx in range(20)]
+            (vault_copy / f"page_{file_idx}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        release_writer = threading.Event()
+        add_started = threading.Event()
+        block_first_add = {"enabled": True}
+        concurrency_lock = threading.Lock()
+        concurrency_state = {"in_flight": 0, "max_concurrent": 0}
+        recorded_batches: list[list[str]] = []
+
+        class _FakeFieldType:
+            def __init__(self, list_size: int):
+                self.list_size = list_size
+
+        class _FakeField:
+            def __init__(self, list_size: int):
+                self.type = _FakeFieldType(list_size)
+
+        class _FakeSchema:
+            def __init__(self, list_size: int):
+                self._field = _FakeField(list_size)
+
+            def field(self, _name: str):
+                return self._field
+
+        class _BlockingTable:
+            def __init__(self, db, name: str, schema):
+                self._db = db
+                self.name = name
+                self.schema = schema
+                self.rows: list[dict[str, object]] = []
+
+            def add(self, rows):
+                batch_rows = [dict(row) for row in rows]
+                with concurrency_lock:
+                    concurrency_state["in_flight"] += 1
+                    concurrency_state["max_concurrent"] = max(
+                        concurrency_state["max_concurrent"],
+                        concurrency_state["in_flight"],
+                    )
+                recorded_batches.append([str(row["chunk_id"]) for row in batch_rows])
+                try:
+                    if block_first_add["enabled"]:
+                        add_started.set()
+                        release_writer.wait(timeout=5.0)
+                    self.rows.extend(batch_rows)
+                finally:
+                    with concurrency_lock:
+                        concurrency_state["in_flight"] -= 1
+
+            def delete(self, _condition: str):
+                return None
+
+        class _FakeDb:
+            def __init__(self):
+                self.tables: dict[str, _BlockingTable] = {}
+                self.drop_table_calls = 0
+
+            def create_table(self, name: str, schema=None, mode="overwrite"):
+                if mode == "overwrite" or name not in self.tables:
+                    self.tables[name] = _BlockingTable(self, name, schema)
+                return self.tables[name]
+
+            def drop_table(self, name: str):
+                self.drop_table_calls += 1
+                self.tables.pop(name, None)
+
+            def open_table(self, name: str):
+                return self.tables[name]
+
+            def list_tables(self):
+                return list(self.tables.keys())
+
+        fake_db = _FakeDb()
+        fake_lancedb = types.ModuleType("lancedb")
+        fake_lancedb.__file__ = str(ROOT / "runtime" / "lancedb" / "__init__.py")
+        fake_lancedb.connect = lambda _path: fake_db
+        fake_pyarrow = types.ModuleType("pyarrow")
+        fake_pyarrow.__file__ = str(ROOT / "runtime" / "pyarrow" / "__init__.py")
+        fake_pyarrow.string = lambda: "string"
+        fake_pyarrow.float32 = lambda: "float32"
+        fake_pyarrow.list_ = lambda _inner, dimension: ("list", dimension)
+        fake_pyarrow.field = lambda name, spec: (name, spec)
+        fake_pyarrow.schema = lambda fields: _FakeSchema(fields[-1][1][1])
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                max_memory_allocated=lambda _device=None: 0,
+                reset_peak_memory_stats=lambda _device=None: None,
+                synchronize=lambda _device=None: None,
+            )
+        )
+
+        class _FakeEmbedder:
+            def encode(self, texts, *, batch_size=16, show_progress_bar=False, normalize_embeddings=True):
+                return [[float(len(text)), 1.0, 0.0] for text in texts]
+
+        high_vram_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=35.0,
+            memory_percent=92.0,
+            gpu_percent=50.0,
+            gpu_memory_percent=95.0,
+            gpu_memory_used_mb=11673.0,
+            gpu_memory_total_mb=12288.0,
+        )
+        healthy_sample = ResourceSample(
+            timestamp=time.time(),
+            cpu_percent=15.0,
+            memory_percent=30.0,
+            gpu_percent=20.0,
+            gpu_memory_percent=25.0,
+            gpu_memory_used_mb=3072.0,
+            gpu_memory_total_mb=12288.0,
+        )
+
+        data_paths = ensure_data_paths(str(data_root))
+        config = AppConfig(
+            vault_path=str(vault_copy),
+            data_root=str(data_paths.global_root),
+            vector_backend="lancedb",
+            vector_device="cuda",
+            build_resource_profile="balanced",
+            vector_batch_size=16,
+        )
+        service = OmniClipService(config, data_paths)
+        service.vector_index = LanceDbVectorIndex(config, data_paths, embedder_factory=_FakeEmbedder)
+        try:
+            with patch.dict(sys.modules, {"lancedb": fake_lancedb, "pyarrow": fake_pyarrow, "torch": fake_torch}), \
+                 patch("omniclip_rag.service.runtime_dependency_issue", return_value=""), \
+                 patch("omniclip_rag.service.is_local_model_ready", return_value=True), \
+                 patch("omniclip_rag.service.resolve_vector_device", return_value="cuda"), \
+                 patch("omniclip_rag.vector_index._runtime_import_environment", side_effect=lambda **_: nullcontext()), \
+                 patch("omniclip_rag.vector_index.resolve_vector_device", return_value="cuda"), \
+                 patch("omniclip_rag.vector_index._release_vector_memory"), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_SLEEP_SECONDS", 0.05), \
+                 patch("omniclip_rag.vector_index._VECTOR_PRESSURE_STALL_TIMEOUT_SECONDS", 0.2), \
+                 patch("omniclip_rag.vector_index._VECTOR_WRITER_JOIN_TIMEOUT_SECONDS", 0.05), \
+                 patch("omniclip_rag.vector_index._VECTOR_WRITER_SETTLE_WAIT_SECONDS", 0.05):
+                with patch.object(ResourceMonitor, "sample", return_value=high_vram_sample):
+                    with self.assertRaises(RuntimeError) as first_exc:
+                        service.rebuild_index(resume=False)
+                self.assertIn("resource pressure", str(first_exc.exception).lower())
+                self.assertTrue(add_started.is_set())
+
+                sqlite_stats_before = service.store.stats()
+                self.assertGreaterEqual(sqlite_stats_before["chunks"], 200)
+                self.assertTrue(service._rebuild_state_file.exists())
+                rebuild_state_before = service._rebuild_state_file.read_text(encoding="utf-8")
+                self.assertEqual(json.loads(rebuild_state_before).get("phase"), "vectorizing")
+                drop_calls_before = fake_db.drop_table_calls
+                existing_vector_table = fake_db.tables.get("chunks")
+                vector_rows_before = len(existing_vector_table.rows) if existing_vector_table is not None else 0
+
+                # Immediate retries from service entrypoint must be rejected before clearing state or resetting SQLite/LanceDB.
+                with patch.object(service, "_clear_index_state", wraps=service._clear_index_state) as clear_spy, \
+                     patch.object(service.store, "reset_all", wraps=service.store.reset_all) as store_reset_spy, \
+                     patch.object(service.vector_index, "reset", wraps=service.vector_index.reset) as vector_reset_spy:
+                    with self.assertRaises(RuntimeError) as retry_fresh_exc:
+                        service.rebuild_index(resume=False)
+                    self.assertIn("still active", str(retry_fresh_exc.exception).lower())
+
+                    with self.assertRaises(RuntimeError) as retry_resume_exc:
+                        service.rebuild_index(resume=True)
+                    self.assertIn("still active", str(retry_resume_exc.exception).lower())
+
+                    clear_spy.assert_not_called()
+                    store_reset_spy.assert_not_called()
+                    vector_reset_spy.assert_not_called()
+
+                self.assertEqual(service.store.stats(), sqlite_stats_before)
+                self.assertEqual(service._rebuild_state_file.read_text(encoding="utf-8"), rebuild_state_before)
+                self.assertEqual(fake_db.drop_table_calls, drop_calls_before)
+                if existing_vector_table is not None:
+                    self.assertEqual(len(existing_vector_table.rows), vector_rows_before)
+
+                # Once old writer unblocks and exits, retrying rebuild completes cleanly.
+                block_first_add["enabled"] = False
+                release_writer.set()
+                with patch("omniclip_rag.vector_index._VECTOR_WRITER_SETTLE_WAIT_SECONDS", 2.0), \
+                     patch.object(ResourceMonitor, "sample", return_value=healthy_sample):
+                    stats = service.rebuild_index(resume=True)
+
+                self.assertEqual(stats["chunks"], sqlite_stats_before["chunks"])
+                self.assertFalse(service._rebuild_state_file.exists())
+                self.assertTrue(service._index_state_file.exists())
+                self.assertEqual(len(fake_db.tables["chunks"].rows), stats["chunks"])
+                self.assertEqual(concurrency_state["max_concurrent"], 1)
+                self.assertEqual(sum(len(batch) for batch in recorded_batches), len(fake_db.tables["chunks"].rows) + len(recorded_batches[0]))
+        finally:
+            block_first_add["enabled"] = False
+            release_writer.set()
             service.close()
 if __name__ == "__main__":
     unittest.main()

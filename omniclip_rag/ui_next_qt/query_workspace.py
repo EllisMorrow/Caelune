@@ -24,6 +24,10 @@ from ..vector_index import get_local_model_dir, is_local_model_ready
 from .query_table_model import QueryResultsTableModel
 from .searchable_text_panel import SearchableTextPanel
 from .theme import ThemeState, scaled
+from ..query_subprocess import (
+    get_resident_query_worker_manager,
+    shutdown_resident_query_worker,
+)
 from .workers import MultiVaultQueryWorker, QueryTaskResult, QueryWorker
 
 LOGGER = logging.getLogger(__name__)
@@ -542,6 +546,7 @@ class QueryWorkspace(QtWidgets.QWidget):
     def update_runtime(self, *, config, paths) -> None:
         self._config = config
         self._paths = paths
+        get_resident_query_worker_manager().invalidate_for_config(config)
         self.clear_runtime_feedback()
         self._refresh_page_blocklist_summary()
         self._refresh_query_limit_hint()
@@ -727,6 +732,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._external_blocked = blocked
         self._external_block_title = title
         self._external_block_detail = detail
+        if blocked:
+            shutdown_resident_query_worker(graceful=True)
         query_enabled = not self._busy and not self._external_blocked
         self.search_button.setEnabled(query_enabled)
         self.search_copy_button.setEnabled(query_enabled)
@@ -754,6 +761,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         cancel = getattr(worker, 'cancel', None)
         if callable(cancel):
             cancel()
+        shutdown_resident_query_worker(graceful=True)
 
     def copy_current_context(self) -> None:
         self._rebuild_context_view()

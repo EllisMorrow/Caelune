@@ -27,9 +27,18 @@ from .extensions.query import ExtensionQueryBroker, normalize_markdown_hit
 from .extensions.registry import ExtensionRegistry
 from .extensions.models import ExtensionIndexState
 from .models import QueryInsights, QueryResult, RerankOutcome, SearchHit, SpaceEstimate
-from .parser import BLOCK_REF_RE, BULLET_RE, EMBED_RE, PAGE_REF_RE, PROPERTY_RE
+from .parser import BLOCK_REF_RE, BULLET_RE, EMBED_RE, HEADING_RE, PAGE_REF_RE, PROPERTY_RE
 from .query_runtime import QueryRuntimeAdvisor, select_query_hits
-from .retrieval_policy import QueryProfile, build_query_profile, rank_candidates
+from .retrieval_policy import (
+    QueryProfile,
+    _build_preview_text as _policy_build_preview_text,
+    _query_coverage as _policy_query_coverage,
+    _score_fts_rank as _policy_score_fts_rank,
+    _score_query as _policy_score_query,
+    _tokenize_query as _policy_tokenize_query,
+    build_query_profile,
+    rank_candidates,
+)
 from .reranker import CrossEncoderReranker, create_reranker, is_local_reranker_ready, release_process_reranker_resources
 from .preflight import estimate_storage_for_vault
 from .runtime_recovery import record_runtime_incident
@@ -283,6 +292,7 @@ class OmniClipService:
         self._watch_state_file = self.paths.state_dir / 'watch_state.json'
         self._index_state_file = self.paths.state_dir / 'index_state.json'
         self._build_history_file = build_history_file(self.paths.state_dir)
+        self.last_rebuild_timings: dict[str, object] = {}
         self._query_runtime_file = self.paths.state_dir / 'query_runtime.json'
         self._query_runtime_advisor = QueryRuntimeAdvisor(self._query_runtime_file)
         self.reranker = create_reranker(config, paths)
@@ -434,6 +444,11 @@ class OmniClipService:
         result['cache_bytes'] = _directory_size(self.paths.cache_dir / 'models')
         return result
 
+    def _ensure_vector_writer_idle(self, *, cancel_event: threading.Event | None = None) -> None:
+        checker = getattr(self.vector_index, 'ensure_writer_idle', None)
+        if callable(checker):
+            checker(cancel_event=cancel_event)
+
     def rebuild_index(
         self,
         *,
@@ -447,7 +462,11 @@ class OmniClipService:
         vector_enabled = (self.config.vector_backend or 'disabled').strip().lower() not in {'', 'disabled', 'none', 'off'}
         if vector_enabled:
             self._ensure_vector_runtime_ready()
+        self._ensure_vector_writer_idle(cancel_event=cancel_event)
+        rebuild_started_at = time.time()
+        scan_started_at = rebuild_started_at
         manifest_signature, total_files = self._scan_manifest_signature_and_count()
+        scan_seconds = max(time.time() - scan_started_at, 0.0)
         state = self._read_rebuild_state() if resume else None
         if state is None or not self._can_resume_rebuild_state(state, manifest_signature, total_files):
             if resume and self._rebuild_state_file.exists():
@@ -494,8 +513,7 @@ class OmniClipService:
         duplicate_block_ids = int(state.get('duplicate_block_ids', 0) or 0)
         parsed_chunk_count = int(state.get('parsed_chunk_count', self.store.stats().get('chunks', 0)) or 0)
 
-        rebuild_started_at = time.time()
-        indexing_started_at = rebuild_started_at
+        indexing_started_at = time.time()
         rendering_started_at = 0.0
         vectorizing_started_at = 0.0
         last_state_write_at = 0.0
@@ -644,6 +662,7 @@ class OmniClipService:
 
         try:
             vault_root = self.config.vault_dir.resolve()
+            indexing_started_at = time.time()
             for index, path in enumerate(self.iter_vault_files() or [], start=1):
                 _wait_for_worker_controls(pause_event, cancel_event)
                 if index <= indexing_cursor:
@@ -810,9 +829,12 @@ class OmniClipService:
                 )
                 checkpoint_state(force=int(state.get('vector_written_count', 0) or 0) >= total_documents)
                 for key in (
+                    'model_load_elapsed_ms',
                     'encode_elapsed_total_ms',
                     'prepare_elapsed_total_ms',
                     'write_elapsed_total_ms',
+                    'pressure_wait_elapsed_ms',
+                    'pressure_flush_count',
                     'write_flush_count',
                     'encoded_count',
                     'written_count',
@@ -834,25 +856,78 @@ class OmniClipService:
                 reset_index=not bool(resume_vector_from),
             )
             vectorizing_seconds = max(time.time() - vectorizing_started_at, 0.0)
+            total_seconds = max(time.time() - rebuild_started_at, 0.0)
+            build_profile = str(getattr(self.config, 'build_resource_profile', 'balanced') or 'balanced')
+            vector_load_seconds = float(vector_metrics.get('model_load_elapsed_ms', 0.0) or 0.0) / 1000.0
+            vector_encode_seconds = float(vector_metrics.get('encode_elapsed_total_ms', 0.0) or 0.0) / 1000.0
+            vector_prepare_seconds = float(vector_metrics.get('prepare_elapsed_total_ms', 0.0) or 0.0) / 1000.0
+            vector_write_seconds = float(vector_metrics.get('write_elapsed_total_ms', 0.0) or 0.0) / 1000.0
+            vector_pressure_wait_seconds = float(vector_metrics.get('pressure_wait_elapsed_ms', 0.0) or 0.0) / 1000.0
+            vector_write_flush_count = int(vector_metrics.get('write_flush_count', 0) or 0)
+            vector_pressure_flush_count = int(vector_metrics.get('pressure_flush_count', 0) or 0)
 
             stats = {**self.store.stats(), 'duplicate_block_ids': duplicate_block_ids}
+            self.last_rebuild_timings = {
+                'build_profile': build_profile,
+                'resolved_device': resolved_device,
+                'files': int(stats.get('files', total_files)),
+                'chunks': int(stats.get('chunks', parsed_chunk_count)),
+                'refs': int(stats.get('refs', 0)),
+                'scan_seconds': round(scan_seconds, 6),
+                'indexing_seconds': round(indexing_seconds, 6),
+                'rendering_seconds': round(rendering_seconds, 6),
+                'vectorizing_seconds': round(vectorizing_seconds, 6),
+                'vector_load_seconds': round(vector_load_seconds, 6),
+                'vector_encode_seconds': round(vector_encode_seconds, 6),
+                'vector_prepare_seconds': round(vector_prepare_seconds, 6),
+                'vector_write_seconds': round(vector_write_seconds, 6),
+                'vector_pressure_wait_seconds': round(vector_pressure_wait_seconds, 6),
+                'vector_write_flush_count': vector_write_flush_count,
+                'vector_pressure_flush_count': vector_pressure_flush_count,
+                'total_seconds': round(total_seconds, 6),
+            }
             self._record_build_history(
                 files=stats.get('files', total_files),
                 chunks=stats.get('chunks', parsed_chunk_count),
                 refs=stats.get('refs', 0),
+                scan_seconds=scan_seconds,
                 indexing_seconds=indexing_seconds,
                 rendering_seconds=rendering_seconds,
                 vectorizing_seconds=vectorizing_seconds,
                 vector_tail_seconds_per_chunk=eta_tracker.recent_rate('vectorizing') or 0.0,
                 resolved_device=resolved_device,
-                total_seconds=max(time.time() - rebuild_started_at, 0.0),
-                vector_prepare_seconds=float(vector_metrics.get('prepare_elapsed_total_ms', 0.0) or 0.0) / 1000.0,
-                vector_write_seconds=float(vector_metrics.get('write_elapsed_total_ms', 0.0) or 0.0) / 1000.0,
-                vector_write_flush_count=int(vector_metrics.get('write_flush_count', 0) or 0),
+                total_seconds=total_seconds,
+                build_profile=build_profile,
+                vector_load_seconds=vector_load_seconds,
+                vector_encode_seconds=vector_encode_seconds,
+                vector_prepare_seconds=vector_prepare_seconds,
+                vector_write_seconds=vector_write_seconds,
+                vector_pressure_wait_seconds=vector_pressure_wait_seconds,
+                vector_write_flush_count=vector_write_flush_count,
+                vector_pressure_flush_count=vector_pressure_flush_count,
             )
             self._clear_rebuild_state()
             self._clear_watch_state()
             self._write_index_state(stats)
+            LOGGER.info(
+                'Full rebuild stage timings (profile=%s device=%s): scan=%.3fs indexing=%.3fs rendering=%.3fs '
+                'vectorizing=%.3fs (load=%.3fs encode=%.3fs prepare=%.3fs write=%.3fs pressure_wait=%.3fs '
+                'write_flushes=%s pressure_flushes=%s) total=%.3fs.',
+                build_profile,
+                resolved_device,
+                scan_seconds,
+                indexing_seconds,
+                rendering_seconds,
+                vectorizing_seconds,
+                vector_load_seconds,
+                vector_encode_seconds,
+                vector_prepare_seconds,
+                vector_write_seconds,
+                vector_pressure_wait_seconds,
+                vector_write_flush_count,
+                vector_pressure_flush_count,
+                total_seconds,
+            )
             LOGGER.info(
                 'Full rebuild finished: files=%s chunks=%s refs=%s duplicate_block_ids=%s.',
                 stats.get('files', 0),
@@ -1654,13 +1729,14 @@ class OmniClipService:
 
         effective_threshold = self.config.query_score_threshold if score_threshold is None else float(score_threshold or 0.0)
         threshold_floor = max(effective_threshold, 0.0)
-        rerank_limit = min(len(fused_hits), max(limit, profile.hydration_pool_size))
+        eligible_hits = [hit for hit in fused_hits if hit.score >= threshold_floor]
+        rerank_limit = min(len(eligible_hits), max(limit, profile.hydration_pool_size))
         rerank_started_at = time.perf_counter()
         if reranker_enabled:
             _emit_query_progress(on_progress, 'rerank', percent=68, candidates=rerank_limit, limit=limit)
-            reranked_hits, rerank_outcome = self.reranker.rerank(query_text, fused_hits, rerank_limit)
+            reranked_hits, rerank_outcome = self.reranker.rerank(query_text, eligible_hits, rerank_limit)
         else:
-            reranked_hits = fused_hits
+            reranked_hits = eligible_hits
             rerank_outcome = RerankOutcome(enabled=bool(getattr(self.config, 'reranker_enabled', False)), applied=False, skipped_reason='disabled' if normalized_query_mode != 'hybrid' else 'disabled')
         if bool(getattr(rerank_outcome, 'applied', False)) and str(getattr(rerank_outcome, 'actual_device', '') or '').startswith('cuda'):
             runtime_warnings.append('markdown_reranker_cuda_ready')
@@ -1689,7 +1765,7 @@ class OmniClipService:
                     fallback_reason = 'require_cuda_unmet'
         stage_ms['rerank'] = max(int((time.perf_counter() - rerank_started_at) * 1000), 0)
         filtered_hits = [hit for hit in reranked_hits if hit.score >= threshold_floor]
-        postfilter_drop_count = max(len(reranked_hits) - len(filtered_hits), 0)
+        postfilter_drop_count = max(len(fused_hits) - len(filtered_hits), 0)
 
         finalize_started_at = time.perf_counter()
         finalized_hits, insights = self._finalize_query_hits(query_text, filtered_hits, limit, profile, on_progress=on_progress)
@@ -2714,15 +2790,21 @@ class OmniClipService:
         files: int,
         chunks: int,
         refs: int,
+        scan_seconds: float = 0.0,
         indexing_seconds: float,
         rendering_seconds: float,
         vectorizing_seconds: float,
         vector_tail_seconds_per_chunk: float,
         resolved_device: str,
         total_seconds: float,
+        build_profile: str = 'balanced',
+        vector_load_seconds: float = 0.0,
+        vector_encode_seconds: float = 0.0,
         vector_prepare_seconds: float = 0.0,
         vector_write_seconds: float = 0.0,
+        vector_pressure_wait_seconds: float = 0.0,
         vector_write_flush_count: int = 0,
+        vector_pressure_flush_count: int = 0,
     ) -> None:
         append_build_history(
             self._build_history_file,
@@ -2732,18 +2814,23 @@ class OmniClipService:
                 'vector_backend': self.config.vector_backend,
                 'vector_model': self.config.vector_model,
                 'vector_runtime': self.config.vector_runtime,
+                'build_profile': str(build_profile or 'balanced'),
                 'resolved_device': resolved_device,
                 'files': int(files),
                 'chunks': int(chunks),
                 'refs': int(refs),
+                'scan_seconds': float(scan_seconds),
                 'indexing_seconds': float(indexing_seconds),
                 'rendering_seconds': float(rendering_seconds),
                 'vectorizing_seconds': float(vectorizing_seconds),
                 'vector_tail_seconds_per_chunk': float(vector_tail_seconds_per_chunk),
+                'vector_load_seconds': float(vector_load_seconds),
+                'vector_encode_seconds': float(vector_encode_seconds),
                 'vector_prepare_seconds': float(vector_prepare_seconds),
                 'vector_write_seconds': float(vector_write_seconds),
+                'vector_pressure_wait_seconds': float(vector_pressure_wait_seconds),
                 'vector_write_flush_count': int(vector_write_flush_count),
-                'vector_load_seconds': 0.0,
+                'vector_pressure_flush_count': int(vector_pressure_flush_count),
                 'total_seconds': float(total_seconds),
             },
         )
@@ -3151,65 +3238,11 @@ def _truncate(text: str, limit: int = MAX_EXPANDED_LENGTH) -> str:
 
 
 def _score_query(query_text: str, title: str, anchor: str, rendered_text: str) -> float:
-    normalized_query = query_text.strip().lower()
-    if not normalized_query:
-        return 0.0
-    score = 0.0
-    title_lower = title.lower()
-    anchor_lower = anchor.lower()
-    text_lower = rendered_text.lower()
-    terms = _tokenize_query(normalized_query)
-
-    if normalized_query in title_lower:
-        score += 64
-    if normalized_query in anchor_lower:
-        score += 52
-    if normalized_query in text_lower:
-        score += 28
-
-    matched_terms = 0
-    for term in terms:
-        if len(term) == 1 and term.isascii():
-            continue
-        term_matched = False
-        if term in title_lower:
-            score += 16
-            term_matched = True
-        if term in anchor_lower:
-            score += 12
-            term_matched = True
-        count = min(text_lower.count(term), 6)
-        if count:
-            score += count * 4.5
-            term_matched = True
-        if term_matched:
-            matched_terms += 1
-
-    if terms:
-        coverage = matched_terms / len(terms)
-        if coverage >= 1.0:
-            score += 10.0
-        elif coverage >= 0.66:
-            score += 4.0
-        else:
-            score -= 4.0
-
-    if _contains_cjk(normalized_query) and normalized_query in text_lower:
-        score += 10
-
-    return score
+    return _policy_score_query(query_text, title, anchor, rendered_text)
 
 
 def _score_fts_rank(fts_rank: object) -> float:
-    if fts_rank is None:
-        return 0.0
-    try:
-        rank = float(fts_rank)
-    except (TypeError, ValueError):
-        return 0.0
-    if rank <= 0:
-        return 24.0
-    return 24.0 / (1.0 + rank)
+    return _policy_score_fts_rank(fts_rank)
 
 
 def _contains_cjk(text: str) -> bool:
@@ -3217,17 +3250,11 @@ def _contains_cjk(text: str) -> bool:
 
 
 def _tokenize_query(query_text: str) -> list[str]:
-    terms = [term.lower() for term in QUERY_TERM_RE.findall(query_text.strip()) if term.strip()]
-    return terms or ([query_text.strip().lower()] if query_text.strip() else [])
+    return _policy_tokenize_query(query_text)
 
 
 def _query_coverage(query_text: str, title: str, anchor: str, rendered_text: str) -> float:
-    terms = _tokenize_query(query_text)
-    if not terms:
-        return 0.0
-    combined = f"{title}\n{anchor}\n{rendered_text}".lower()
-    matched = sum(1 for term in terms if term in combined)
-    return matched / len(terms)
+    return _policy_query_coverage(query_text, title, anchor, rendered_text)
 
 
 def _length_penalty(rendered_text: str, coverage: float) -> float:
@@ -3366,21 +3393,24 @@ def _preview_source_text(rendered_text: str) -> str:
 
 
 def _build_preview_text(query_text: str, rendered_text: str, limit: int = 220) -> str:
-    source = _preview_source_text(rendered_text)
-    if not source:
-        return ''
-    lowered = source.lower()
-    positions = [lowered.find(term) for term in _tokenize_query(query_text) if term and lowered.find(term) >= 0]
-    if not positions:
-        return _truncate(source, limit=limit)
-    start = max(min(positions) - 48, 0)
-    end = min(start + limit, len(source))
-    snippet = source[start:end].strip()
-    if start > 0:
-        snippet = '…' + snippet
-    if end < len(source):
-        snippet = snippet.rstrip() + '…'
-    return snippet
+    return _policy_build_preview_text(query_text, rendered_text, limit=limit)
+
+
+def _slice_md_section_source_lines(source_lines: list[str], raw_text: object) -> list[str]:
+    slice_text = str(raw_text or '').strip()
+    if not source_lines or not slice_text:
+        return source_lines
+    first_line = source_lines[0]
+    if HEADING_RE.match(first_line) and not slice_text.startswith(first_line.strip()):
+        heading_lines = [first_line]
+        body_lines = source_lines[1:]
+    else:
+        heading_lines = []
+        body_lines = source_lines
+    body_text = '\n'.join(body_lines).strip()
+    if body_text and len(slice_text) < len(body_text) and slice_text in body_text:
+        return heading_lines + slice_text.splitlines()
+    return source_lines
 
 
 def _build_display_text(vault_dir: Path, row, block_lookup, chunk_lookup, file_cache: dict[str, list[str]], config: AppConfig) -> str:
@@ -3389,7 +3419,8 @@ def _build_display_text(vault_dir: Path, row, block_lookup, chunk_lookup, file_c
         lines = _build_logseq_tree_lines(vault_dir, row, block_lookup, chunk_lookup, file_cache, config, visited, include_ancestors=True)
     elif row['kind'] == 'md_section':
         source_lines = _load_source_range(vault_dir, row['source_path'], row['line_start'], row['line_end'], file_cache)
-        lines = _render_source_lines(vault_dir, source_lines, block_lookup, chunk_lookup, file_cache, config, set())
+        effective_lines = _slice_md_section_source_lines(source_lines, row['raw_text'])
+        lines = _render_source_lines(vault_dir, effective_lines, block_lookup, chunk_lookup, file_cache, config, set())
     else:
         fallback = _apply_output_redaction(_normalize_markup(row['rendered_text'] or row['title']), config).strip()
         return fallback
@@ -3686,9 +3717,7 @@ def _collect_context_fragments(page_hits: list[SearchHit]) -> list[str]:
 
     merged_fragments: list[str] = []
     for key in ordered_keys:
-        merged = _merge_context_group(grouped[key])
-        if merged:
-            merged_fragments.append(merged)
+        merged_fragments.extend(_merge_context_group(grouped[key]))
 
     deduped_fragments: list[str] = []
     for fragment in merged_fragments:
@@ -3723,9 +3752,9 @@ def _context_sibling_group_key(hit: SearchHit, fragment: str) -> tuple[str, ...]
     return ('single', hit.source_path, hit.chunk_id)
 
 
-def _merge_context_group(items: list[tuple[SearchHit, str]]) -> str:
+def _merge_context_group(items: list[tuple[SearchHit, str]]) -> list[str]:
     if not items:
-        return ''
+        return []
     unique_fragments: list[str] = []
     for _hit, fragment in items:
         if any(fragment == existing or fragment in existing for existing in unique_fragments):
@@ -3740,16 +3769,16 @@ def _merge_context_group(items: list[tuple[SearchHit, str]]) -> str:
             unique_fragments.append(fragment)
 
     if len(unique_fragments) <= 1:
-        return unique_fragments[0] if unique_fragments else ''
+        return unique_fragments
 
     longest = max(unique_fragments, key=len)
     if all(fragment == longest or _fragment_is_covered(fragment, longest) for fragment in unique_fragments):
-        return longest
+        return [longest]
 
     merged = _merge_sibling_fragments(unique_fragments)
     if merged:
-        return merged
-    return longest
+        return [merged]
+    return unique_fragments
 
 
 def _merge_sibling_fragments(fragments: list[str]) -> str:
@@ -3889,7 +3918,7 @@ def _is_memory_pressure_error(exc: BaseException) -> bool:
     if isinstance(exc, MemoryError):
         return True
     message = str(exc or '').strip().lower()
-    return any(token in message for token in ('out of memory', 'cuda out of memory', 'allocator', 'bad alloc', 'not enough memory'))
+    return any(token in message for token in ('out of memory', 'cuda out of memory', 'allocator', 'bad alloc', 'not enough memory', 'resource pressure'))
 
 
 def _collect_thread_stack_snapshots(limit: int = 10) -> dict[str, str]:

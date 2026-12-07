@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -87,7 +88,20 @@ class OmniClipMcpApplication:
             )
 
     def run_stdio(self) -> None:
+        self._prewarm_stdio_runtime()
         self.server.run(transport='stdio')
+
+    def _prewarm_stdio_runtime(self) -> None:
+        # Why: on Windows, importing numpy/torch for the first time after FastMCP's
+        # stdio reader thread starts can deadlock inside _multiarray_umath init.
+        if os.name != 'nt':
+            return
+        try:
+            runtime_state = inspect_runtime_environment()
+            if runtime_state.get('runtime_exists'):
+                detect_acceleration(force_refresh=False)
+        except Exception as exc:
+            LOGGER.warning('MCP stdio runtime prewarm skipped: %s', exc)
 
     def status_payload(self) -> dict[str, Any]:
         service_status = self.service.status_snapshot()

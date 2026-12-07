@@ -14,6 +14,11 @@ HEADING_RE = re.compile(r"^(?P<marks>#{1,6})\s+(?P<title>.+?)\s*$")
 BLOCK_REF_RE = re.compile(r"\(\(([0-9a-fA-F-]{36})\)\)")
 EMBED_RE = re.compile(r"\{\{embed\s+\(\(([0-9a-fA-F-]{36})\)\)\}\}")
 PAGE_REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+SENTENCE_BOUNDARY_RE = re.compile(r"[。！？.!?;；]\s*")
+
+LONG_MARKDOWN_SECTION_MAX_CHARS = 1200
+LONG_MARKDOWN_CHUNK_TARGET_CHARS = 950
 
 
 @dataclass(slots=True)
@@ -228,44 +233,79 @@ def _parse_standard_markdown(vault_root: Path, absolute_path: Path, relative_pat
     lines = text.splitlines()
     sections: list[ChunkRecord] = []
     heading_stack: list[tuple[int, str]] = []
-    body_lines: list[str] = []
+    body_lines: list[tuple[int, str]] = []
     section_line_start = 1
     section_heading = title
+    section_index = 0
+    fence_state: tuple[str, int] | None = None
 
     def flush(line_end: int) -> None:
-        nonlocal body_lines, section_line_start, section_heading
-        body = "\n".join(body_lines).strip("\n")
-        anchor = " > ".join([item for _, item in heading_stack]) if heading_stack else title
+        nonlocal body_lines, section_line_start, section_heading, section_index
+        trimmed_lines = _trim_numbered_lines(body_lines)
+        body = "\n".join(line for _, line in trimmed_lines)
+        base_anchor = " > ".join([item for _, item in heading_stack]) if heading_stack else title
         if not body and not heading_stack and not sections:
-            anchor = title
-        if body or anchor:
-            position = len(sections)
-            refs: list[tuple[str, str]] = []
-            for target in EMBED_RE.findall(body):
-                refs.append(("embed", target))
-            for target in BLOCK_REF_RE.findall(body):
-                refs.append(("block_ref", target))
-            sections.append(
-                ChunkRecord(
-                    chunk_id=_chunk_id(relative_path, "md_section", position, section_heading, None),
-                    source_path=relative_path,
-                    kind="md_section",
-                    block_id=None,
-                    parent_chunk_id=None,
-                    title=title,
-                    anchor=anchor,
-                    raw_text=body,
-                    refs=refs,
-                    position=position,
-                    depth=max(len(heading_stack) - 1, 0),
-                    line_start=section_line_start,
-                    line_end=max(section_line_start, line_end),
+            base_anchor = title
+        if body or base_anchor:
+            logical_index = section_index
+            section_index += 1
+            depth = max(len(heading_stack) - 1, 0)
+            if len(body) <= LONG_MARKDOWN_SECTION_MAX_CHARS or not trimmed_lines:
+                position = len(sections)
+                sections.append(
+                    ChunkRecord(
+                        chunk_id=_chunk_id(relative_path, "md_section", logical_index, section_heading, None),
+                        source_path=relative_path,
+                        kind="md_section",
+                        block_id=None,
+                        parent_chunk_id=None,
+                        title=title,
+                        anchor=base_anchor,
+                        raw_text=body,
+                        refs=_extract_chunk_refs(body),
+                        position=position,
+                        depth=depth,
+                        line_start=section_line_start,
+                        line_end=max(section_line_start, line_end),
+                    )
                 )
-            )
+            else:
+                parts = _split_long_markdown_section(
+                    trimmed_lines,
+                    max_chars=LONG_MARKDOWN_SECTION_MAX_CHARS,
+                    target_chars=LONG_MARKDOWN_CHUNK_TARGET_CHARS,
+                )
+                total_parts = len(parts)
+                for idx, (part_text, part_start, part_end) in enumerate(parts, start=1):
+                    position = len(sections)
+                    anchor = base_anchor if total_parts == 1 else f"{base_anchor} ({idx}/{total_parts})"
+                    seed = section_heading if total_parts == 1 else f"{section_heading}#part-{idx}"
+                    effective_start = section_line_start if idx == 1 else part_start
+                    sections.append(
+                        ChunkRecord(
+                            chunk_id=_chunk_id(relative_path, "md_section", logical_index, seed, None),
+                            source_path=relative_path,
+                            kind="md_section",
+                            block_id=None,
+                            parent_chunk_id=None,
+                            title=title,
+                            anchor=anchor,
+                            raw_text=part_text,
+                            refs=_extract_chunk_refs(part_text),
+                            position=position,
+                            depth=depth,
+                            line_start=effective_start,
+                            line_end=max(effective_start, part_end),
+                        )
+                    )
         body_lines = []
 
     for line_number, raw_line in enumerate(lines, start=1):
-        heading_match = HEADING_RE.match(raw_line)
+        fence_state, fence_toggled = _update_fence_state(raw_line, fence_state)
+        if fence_toggled:
+            body_lines.append((line_number, raw_line))
+            continue
+        heading_match = None if fence_state is not None else HEADING_RE.match(raw_line)
         if heading_match:
             flush(line_number - 1)
             level = len(heading_match.group("marks"))
@@ -276,7 +316,7 @@ def _parse_standard_markdown(vault_root: Path, absolute_path: Path, relative_pat
             section_heading = heading
             section_line_start = line_number
             continue
-        body_lines.append(raw_line)
+        body_lines.append((line_number, raw_line))
 
     flush(max(1, len(lines)))
     if not sections:
@@ -302,6 +342,187 @@ def _parse_standard_markdown(vault_root: Path, absolute_path: Path, relative_pat
         kind="markdown",
         chunks=sections,
     )
+
+
+def _extract_chunk_refs(text: str) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
+    for target in EMBED_RE.findall(text):
+        refs.append(("embed", target))
+    for target in BLOCK_REF_RE.findall(text):
+        refs.append(("block_ref", target))
+    return refs
+
+
+def _trim_numbered_lines(numbered_lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    start = 0
+    end = len(numbered_lines)
+    while start < end and not numbered_lines[start][1].strip():
+        start += 1
+    while end > start and not numbered_lines[end - 1][1].strip():
+        end -= 1
+    return numbered_lines[start:end]
+
+
+def _update_fence_state(
+    raw_line: str,
+    fence_state: tuple[str, int] | None,
+) -> tuple[tuple[str, int] | None, bool]:
+    """Track CommonMark code fences by marker character and minimum length."""
+    if fence_state is None:
+        match = _FENCE_OPEN_RE.match(raw_line)
+        if not match:
+            return None, False
+        marker, info = match.group(1), match.group(2)
+        if marker[0] == "`" and "`" in info:
+            return None, False
+        return (marker[0], len(marker)), True
+
+    fence_char, fence_len = fence_state
+    stripped = raw_line
+    leading_spaces = len(stripped) - len(stripped.lstrip(" "))
+    if leading_spaces <= 3:
+        candidate = stripped.lstrip(" ").rstrip(" \t")
+        if len(candidate) >= fence_len and set(candidate) == {fence_char}:
+            return None, True
+    return fence_state, False
+
+
+def _group_markdown_blocks(numbered_lines: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+    blocks: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    fence_state: tuple[str, int] | None = None
+    for line_no, raw_line in numbered_lines:
+        fence_state, fence_toggled = _update_fence_state(raw_line, fence_state)
+        if fence_toggled:
+            current.append((line_no, raw_line))
+            continue
+        if fence_state is None and not raw_line.strip():
+            if current:
+                blocks.append(current)
+                current = []
+            continue
+        current.append((line_no, raw_line))
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _split_oversized_block(
+    block: list[tuple[int, str]],
+    *,
+    max_chars: int,
+    target_chars: int,
+) -> list[tuple[str, int, int]]:
+    block_text = "\n".join(line for _, line in block)
+    if len(block_text) <= max_chars:
+        return [(block_text, block[0][0], block[-1][0])]
+
+    if len(block) > 1:
+        pieces: list[tuple[str, int, int]] = []
+        current_lines: list[tuple[int, str]] = []
+        current_len = 0
+        for line_no, raw_line in block:
+            added_len = len(raw_line) + (1 if current_lines else 0)
+            if current_lines and current_len + added_len > target_chars:
+                pieces.append(("\n".join(line for _, line in current_lines), current_lines[0][0], current_lines[-1][0]))
+                current_lines = []
+                current_len = 0
+            if len(raw_line) > max_chars:
+                if current_lines:
+                    pieces.append(("\n".join(line for _, line in current_lines), current_lines[0][0], current_lines[-1][0]))
+                    current_lines = []
+                    current_len = 0
+                pieces.extend(_split_single_long_line(line_no, raw_line, target_chars=target_chars))
+                continue
+            current_lines.append((line_no, raw_line))
+            current_len += len(raw_line) + (1 if len(current_lines) > 1 else 0)
+        if current_lines:
+            pieces.append(("\n".join(line for _, line in current_lines), current_lines[0][0], current_lines[-1][0]))
+        return pieces
+
+    line_no, raw_line = block[0]
+    return _split_single_long_line(line_no, raw_line, target_chars=target_chars)
+
+
+def _split_single_long_line(line_no: int, raw_line: str, *, target_chars: int) -> list[tuple[str, int, int]]:
+    safe_target = max(target_chars, 1)
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for match in SENTENCE_BOUNDARY_RE.finditer(raw_line):
+        end = match.end()
+        if end > cursor:
+            spans.append((cursor, end))
+            cursor = end
+    if cursor < len(raw_line):
+        spans.append((cursor, len(raw_line)))
+    if not spans:
+        spans = [(0, len(raw_line))]
+
+    pieces: list[tuple[str, int, int]] = []
+    cur_start: int | None = None
+    cur_end = 0
+
+    def emit_span(start: int, end: int) -> None:
+        chunk = raw_line[start:end].strip()
+        if chunk:
+            pieces.append((chunk, line_no, line_no))
+
+    for seg_start, seg_end in spans:
+        if seg_end - seg_start > safe_target:
+            if cur_start is not None:
+                emit_span(cur_start, cur_end)
+                cur_start = None
+            for offset in range(seg_start, seg_end, safe_target):
+                emit_span(offset, min(offset + safe_target, seg_end))
+            continue
+        if cur_start is not None and seg_end - cur_start > safe_target:
+            emit_span(cur_start, cur_end)
+            cur_start = seg_start
+            cur_end = seg_end
+        else:
+            if cur_start is None:
+                cur_start = seg_start
+            cur_end = seg_end
+
+    if cur_start is not None:
+        emit_span(cur_start, cur_end)
+    return pieces
+
+
+def _split_long_markdown_section(
+    numbered_lines: list[tuple[int, str]],
+    *,
+    max_chars: int,
+    target_chars: int,
+) -> list[tuple[str, int, int]]:
+    atomic_pieces: list[tuple[str, int, int]] = []
+    for block in _group_markdown_blocks(numbered_lines):
+        atomic_pieces.extend(_split_oversized_block(block, max_chars=max_chars, target_chars=target_chars))
+    if not atomic_pieces:
+        return []
+
+    packed: list[tuple[str, int, int]] = []
+    current_texts: list[str] = []
+    current_start = atomic_pieces[0][1]
+    current_end = atomic_pieces[0][2]
+    current_len = 0
+    for text_piece, line_start, line_end in atomic_pieces:
+        projected = current_len + len(text_piece) + (2 if current_texts else 0)
+        if current_texts and projected > target_chars:
+            packed.append(("\n\n".join(current_texts), current_start, current_end))
+            current_texts = [text_piece]
+            current_start = line_start
+            current_end = line_end
+            current_len = len(text_piece)
+        else:
+            if not current_texts:
+                current_start = line_start
+            current_texts.append(text_piece)
+            current_end = line_end
+            current_len = projected
+    if current_texts:
+        packed.append(("\n\n".join(current_texts), current_start, current_end))
+    return packed
 
 
 def _chunk_id(source_path: str, kind: str, position: int, seed: str, block_id: str | None) -> str:
