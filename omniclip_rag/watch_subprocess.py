@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -48,6 +49,7 @@ def watch_reindex_worker_environment() -> dict[str, str]:
 
 
 def execute_watch_reindex_request(request: dict[str, object]) -> dict[str, object]:
+    total_started_at = time.perf_counter()
     config = config_from_payload(dict(request.get('config') or {}))
     peak = max(min(int(getattr(config, 'watch_resource_peak_percent', 15) or 15), 90), 5)
     effective_batch_size = _WATCH_VECTOR_BATCH_SIZES.get(peak, 3)
@@ -71,6 +73,7 @@ def execute_watch_reindex_request(request: dict[str, object]) -> dict[str, objec
         # Apply the newest editor batch first. Historical repair is durable and
         # bounded below, so it must not delay the change the user just made.
         stats = service.reindex_paths(changed, deleted) if changed or deleted else service.store.stats()
+        repair_started_at = time.perf_counter()
         repair_events: list[dict[str, object]] = []
         watch_state = service._read_watch_state() or {}
         repair_needed = any(
@@ -103,11 +106,24 @@ def execute_watch_reindex_request(request: dict[str, object]) -> dict[str, objec
                             'error': str(exc).strip() or exc.__class__.__name__,
                         }
                     ]
+        repair_seconds = time.perf_counter() - repair_started_at
+        raw_timings = dict(stats.get('timings') or {}) if isinstance(stats, dict) else {}
+        timings = {
+            'parse_seconds': round(float(raw_timings.get('parse_seconds', 0.0) or 0.0), 4),
+            'sqlite_seconds': round(float(raw_timings.get('sqlite_seconds', 0.0) or 0.0), 4),
+            'render_seconds': round(float(raw_timings.get('render_seconds', 0.0) or 0.0), 4),
+            'vector_seconds': round(float(raw_timings.get('vector_seconds', 0.0) or 0.0), 4),
+            'repair_seconds': round(repair_seconds, 4),
+            'total_seconds': round(time.perf_counter() - total_started_at, 4),
+        }
         return {
             'stats': stats,
             'events': repair_events,
             'changed': changed,
             'deleted': deleted,
+            'skipped_unchanged_count': int(stats.get('skipped_unchanged_count', 0) or 0) if isinstance(stats, dict) else 0,
+            'reencoded_chunks': int(stats.get('reencoded_chunks', 0) or 0) if isinstance(stats, dict) else 0,
+            'timings': timings,
             'effective_vector_batch_size': config.vector_batch_size,
         }
     finally:

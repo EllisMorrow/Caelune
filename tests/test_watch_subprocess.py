@@ -160,6 +160,42 @@ class WatchReindexSubprocessTests(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_worker_payload_reports_skipped_unchanged_and_staged_timings(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix='omniclip-watch-timings-test-'))
+        try:
+            vault = root / 'vault'
+            vault.mkdir()
+            target = vault / 'page.md'
+            target.write_text('- stable line\n', encoding='utf-8')
+            paths = ensure_data_paths(str(root / 'data'), str(vault))
+            config = AppConfig(
+                vault_path=str(vault),
+                data_root=str(paths.global_root),
+                vector_backend='disabled',
+                reranker_enabled=False,
+            )
+            service = OmniClipService(config, paths)
+            try:
+                service.rebuild_index()
+            finally:
+                service.close()
+
+            payload = execute_watch_reindex_request(
+                {
+                    'config': config_to_payload(config),
+                    'changed': ['page.md'],
+                    'deleted': [],
+                }
+            )
+            self.assertEqual(payload['skipped_unchanged_count'], 1)
+            self.assertEqual(payload['reencoded_chunks'], 0)
+            timings = payload['timings']
+            for key in ('parse_seconds', 'sqlite_seconds', 'render_seconds', 'vector_seconds', 'repair_seconds', 'total_seconds'):
+                self.assertIn(key, timings)
+                self.assertGreaterEqual(float(timings[key]), 0.0)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -4,10 +4,11 @@
 
 `Caelune MCP Server` is the read-only, headless MCP interface for Caelune's local retrieval core.
 
-V1 deliberately keeps the surface small and durable:
+V1 deliberately keeps the surface small, read-only, and durable:
 
 - transport: `stdio`
-- tools only: `omniclip.status`, `omniclip.search`
+- MCP tools: `omniclip.status`, `omniclip.search`, `omniclip.read`
+- read-only CLI mode: `Caelune-MCP.exe cli status|query|read`
 - no GUI startup
 - no write/build/delete/config operations
 - no prompts/resources yet
@@ -40,26 +41,59 @@ Use this rule of thumb:
 
 The ZIP packages stay useful for users who prefer manual file-based setup. The `.mcpb` package is the standard publishable asset for the MCP Registry line.
 
+## First-Time Setup & Connecting an Existing Index
+
+`Caelune-MCP.exe` (whether from the `.mcpb` bundle or MCP ZIP) is **strictly read-only** — it never selects vaults, downloads models, or builds indexes on its own.
+
+### Case A: First time using Caelune (no index yet)
+
+1. Download the Windows Desktop App (`Caelune-vX.Y.Z-WIN-EXE.zip`) from GitHub Releases:
+   `https://github.com/EllisMorrow/Caelune/releases`
+2. Open `Caelune.exe`, choose your local Markdown/Logseq notes folder (and optionally configure Runtime, PDF, or Tika extensions), and build your first index.
+3. Return to MCP or CLI and check `omniclip.status` (or `Caelune-MCP.exe cli status`).
+
+### Case B: You already built an index in Caelune before
+
+You do **not** need to rebuild your index if MCP/CLI reports missing vaults or indexes — check `data_root` in `omniclip.status` / `Caelune-MCP.exe cli status` first:
+
+- If your existing index lives in a custom data folder, pass `--data-root <existing_data_dir>` to `Caelune-MCP.exe` or set `CAELUNE_DATA_ROOT=<existing_data_dir>` (or `OMNICLIP_DATA_ROOT=<existing_data_dir>`) in your MCP client config / shell environment.
+
+### Read-Only CLI Usage (`Caelune-MCP.exe cli`)
+
+```powershell
+.\Caelune-MCP.exe cli --help
+.\Caelune-MCP.exe cli status --json
+.\Caelune-MCP.exe cli query "project roadmap" --vaults all --json
+.\Caelune-MCP.exe cli read <ref_from_query> --before 1 --after 1 --json
+```
+
+If an index is ready for keyword matching (`lexical_only`) while semantic Runtime or local models are not installed yet, search continues to work immediately in keyword mode; open `Caelune.exe` whenever you want to enable semantic hybrid search.
+
 ## Tools
 
 ### `omniclip.status`
 
-Use this first when a client wants to understand whether search is ready and whether the default mode is degraded.
+Use this first when a client wants to understand which vaults are configured, which `data_root` is active, whether search is ready, whether the default mode is degraded, and what exact next step is needed.
 
 The structured result includes at least:
 
 - `version`
 - `query_ready`
+- `setup_state` (`no_vault_configured | index_building | index_missing | ready_lexical_only | ready`)
 - `default_mode`
 - `semantic_runtime_ready`
 - `degraded_default`
 - `device`
 - `available_families`
+- `active_vault_id`
+- `vaults`
 - `data_root`
 - `runtime_root`
 - `runtime_preferred_root`
 - `snapshot_id`
 - `warnings`
+- `guidance`
+- `next_steps`
 - `last_selfcheck_ok`
 
 ### `omniclip.search`
@@ -74,19 +108,33 @@ Inputs:
 
 - `query` (required)
 - `allowed_families` (optional)
+- `vaults` (optional list of vault IDs/names/paths or `["all"]`; defaults to active vault when omitted)
 - `top_k` (default `5`, max `8`)
 - `max_snippet_chars` (default `800`, max `1200`)
 
 Outputs always include both:
 
-- `structuredContent`
+- `structuredContent` (hits include an opaque scoped `ref` for `omniclip.read`)
 - `content`
 
 The server also makes degradation explicit:
 
-- `effective_mode = hybrid | lexical_only`
+- `effective_mode = hybrid | lexical_only | mixed`
 - `degraded = true | false`
 - `warnings = [...]`
+- `unavailable_sources = [...]` when requested extension families (`pdf`, `tika`) are disabled, unindexed, or temporarily locked
+- `guidance` / `next_steps` when applicable
+
+### `omniclip.read`
+
+Expand a matched passage and adjacent chunks from the same note/document using an opaque `ref` returned by `omniclip.search` (or `Caelune-MCP.exe cli query`). Raw filesystem paths are rejected.
+
+Inputs:
+
+- `ref` (required, e.g. `v1:<vault_id>:<source_family>:<chunk_id>`)
+- `before_chunks` (default `1`, `0-5`)
+- `after_chunks` (default `1`, `0-5`)
+- `max_chars` (default `4000`, `200-12000`)
 
 ## Headless Self-Check
 

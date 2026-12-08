@@ -3,20 +3,36 @@ from __future__ import annotations
 import argparse
 import sys
 import warnings
-from pathlib import Path
 
 warnings.filterwarnings("ignore", message="Unable to find acceptable character detection dependency.*")
 
+from .app_entry.mcp import _cli_query_mode, execute_readonly_cli
 from .config import AppConfig, build_data_paths, load_config, materialize_data_directories, normalize_vault_path, save_config
 from .data_root_bootstrap import resolve_and_validate_active_data_root
 from .formatting import format_bytes, format_space_report
+from .headless.bootstrap import HeadlessContext, RuntimeBundle
+from .mcp.core import OmniClipMcpApplication
 from .service import OmniClipService, WATCHDOG_AVAILABLE
+from .ui_i18n import normalize_language
+from .config import normalize_ui_scale_percent, normalize_ui_theme
 
 
-def main() -> int:
+def _build_mcp_app_for_cli(config: AppConfig, data_paths, service: OmniClipService) -> OmniClipMcpApplication:
+    bundle = RuntimeBundle(
+        config=config,
+        paths=data_paths,
+        language_code=normalize_language(getattr(config, 'ui_language', 'zh-CN')),
+        theme_code=normalize_ui_theme(getattr(config, 'ui_theme', 'system')),
+        scale_percent=normalize_ui_scale_percent(getattr(config, 'ui_scale_percent', 100), 100),
+    )
+    context = HeadlessContext(bundle=bundle, service=service)
+    return OmniClipMcpApplication(context)
+
+
+def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     parser = _build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     global_paths = _resolved_paths(getattr(args, "data_dir", None))
 
     if args.command == "init":
@@ -42,7 +58,8 @@ def main() -> int:
                 data_root=str(data_paths.global_root),
             )
             _apply_runtime_overrides(config, args)
-            save_config(config, data_paths)
+            if not (args.command == "read" or getattr(args, "json", False)):
+                save_config(config, data_paths)
         else:
             parser.error("请先运行 init，或为当前命令显式传入 --vault。")
 
@@ -52,7 +69,8 @@ def main() -> int:
         config.vault_paths.insert(0, config.vault_path)
     changed = _apply_runtime_overrides(config, args)
     data_paths = _resolved_paths(getattr(args, "data_dir", None), config.vault_path)
-    if changed or getattr(args, "vault", None):
+    readonly_invocation = args.command == "read" or bool(getattr(args, "json", False))
+    if not readonly_invocation and (changed or getattr(args, "vault", None)):
         save_config(config, data_paths)
 
     service = OmniClipService(config, data_paths)
@@ -88,16 +106,34 @@ def main() -> int:
             print(f"建索引完成：{stats['files']} 个文件，{stats['chunks']} 个片段，{stats['refs']} 条引用")
             return 0
         if args.command == "query":
-            hits, context_pack = service.query(args.query_text, limit=args.limit, copy_result=args.copy)
+            if getattr(args, "json", False) or getattr(args, "vaults", None):
+                app = _build_mcp_app_for_cli(config, data_paths, service)
+                return execute_readonly_cli(app, args)
+            query_kwargs: dict[str, object] = {
+                "limit": args.limit,
+                "copy_result": args.copy,
+                "query_mode": _cli_query_mode(getattr(args, "mode", "hybrid")),
+            }
+            if getattr(args, "threshold", None) is not None:
+                query_kwargs["score_threshold"] = float(args.threshold)
+            if getattr(args, "families", None):
+                query_kwargs["allowed_families"] = list(args.families)
+            hits, context_pack = service.query(args.query_text, **query_kwargs)
             print(context_pack)
             print(f"命中 {len(hits)} 条结果")
             return 0
+        if args.command == "read":
+            app = _build_mcp_app_for_cli(config, data_paths, service)
+            return execute_readonly_cli(app, args)
         if args.command == "watch":
             mode = "polling" if args.polling or not WATCHDOG_AVAILABLE else "watchdog"
             print(f"监听模式：{mode}")
             service.watch(interval=args.interval, force_polling=args.polling)
             return 0
         if args.command == "status":
+            if getattr(args, "json", False):
+                app = _build_mcp_app_for_cli(config, data_paths, service)
+                return execute_readonly_cli(app, args)
             stats = service.store.stats()
             print(f"Vault: {config.vault_dir}")
             print(f"Global data: {data_paths.global_root}")
@@ -167,8 +203,23 @@ def _build_parser() -> argparse.ArgumentParser:
     query_parser.add_argument("--limit", type=int, help="返回数量")
     query_parser.add_argument("--copy", action="store_true", help="复制上下文到剪贴板")
     query_parser.add_argument("--vault", help="覆盖配置中的笔记库根目录")
+    query_parser.add_argument("--vaults", nargs="+", default=None, help="显式指定多库检索目标")
+    query_parser.add_argument("--mode", default="hybrid", help="检索模式：hybrid 或 lexical")
+    query_parser.add_argument("--threshold", type=float, default=None, help="最低得分阈值")
+    query_parser.add_argument("--family", action="append", dest="families", default=None, help="限定来源类型")
+    query_parser.add_argument("--max-snippet-chars", type=int, default=None, help="JSON 输出每条摘要上限")
+    query_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     query_parser.add_argument("--data-dir", help="自定义数据目录")
     _add_vector_args(query_parser)
+
+    read_parser = subparsers.add_parser("read", help="按检索结果 ref 展开上下文片段")
+    read_parser.add_argument("ref", help="检索结果中的 scoped ref")
+    read_parser.add_argument("--before", type=int, default=None, help="前推邻近块数 (0-5)")
+    read_parser.add_argument("--after", type=int, default=None, help="后延邻近块数 (0-5)")
+    read_parser.add_argument("--max-chars", type=int, default=None, help="输出最大字符数")
+    read_parser.add_argument("--vault", help="覆盖配置中的笔记库根目录")
+    read_parser.add_argument("--data-dir", help="自定义数据目录")
+    read_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
     watch_parser = subparsers.add_parser("watch", help="监听并热更新")
     watch_parser.add_argument("--interval", type=float, default=2.0, help="轮询/批处理秒数")
@@ -180,6 +231,7 @@ def _build_parser() -> argparse.ArgumentParser:
     status_parser = subparsers.add_parser("status", help="查看索引状态")
     status_parser.add_argument("--vault", help="覆盖配置中的笔记库根目录")
     status_parser.add_argument("--data-dir", help="自定义数据目录")
+    status_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     _add_vector_args(status_parser)
 
     open_parser = subparsers.add_parser("open-data-dir", help="打开数据目录")

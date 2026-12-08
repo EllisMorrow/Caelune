@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import itertools
@@ -8,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -948,6 +950,45 @@ class OmniClipService:
             watchdog_stop.set()
             if watchdog_thread.is_alive():
                 watchdog_thread.join(timeout=0.3)
+    @staticmethod
+    def _can_reuse_existing_index(
+        relative_path: str,
+        parsed: object,
+        existing: dict[str, object] | None,
+        *,
+        dirty_paths: set[str],
+        dirty_vector_paths: set[str],
+        dirty_vector_chunk_ids: set[str],
+    ) -> bool:
+        if relative_path in dirty_paths or relative_path in dirty_vector_paths:
+            return False
+        if not existing:
+            return False
+        parsed_hash = str(getattr(parsed, 'content_hash', '') or '')
+        stored_hash = str(existing.get('content_hash') or '')
+        if not parsed_hash or stored_hash != parsed_hash:
+            return False
+        stored_chunks = existing.get('chunks')
+        parsed_chunks = getattr(parsed, 'chunks', None)
+        if not isinstance(stored_chunks, list) or not isinstance(parsed_chunks, list):
+            return False
+        if len(stored_chunks) != len(parsed_chunks):
+            return False
+        for stored_row, parsed_chunk in zip(stored_chunks, parsed_chunks):
+            chunk_id, line_start, line_end, raw_text, rendered_text = stored_row
+            if chunk_id in dirty_vector_chunk_ids:
+                return False
+            if not str(rendered_text or '').strip():
+                return False
+            if (chunk_id, int(line_start), int(line_end), raw_text) != (
+                parsed_chunk.chunk_id,
+                int(parsed_chunk.line_start),
+                int(parsed_chunk.line_end),
+                parsed_chunk.raw_text,
+            ):
+                return False
+        return True
+
     def reindex_paths(
         self,
         changed_relative_paths: list[str],
@@ -957,21 +998,45 @@ class OmniClipService:
     ) -> dict[str, object]:
         from .parser import parse_markdown_file
 
+        total_started_at = time.perf_counter()
         _wait_for_worker_controls(None, cancel_event)
         self._ensure_vector_runtime_ready()
         changed_paths = sorted({item for item in changed_relative_paths if item})
         deleted_paths = sorted({item for item in deleted_relative_paths if item})
+        watch_state = self._read_watch_state() or {}
+        dirty_paths = {str(item) for item in (watch_state.get('dirty_paths') or []) if item}
+        dirty_vector_paths = {str(item) for item in (watch_state.get('dirty_vector_paths') or []) if item}
+        dirty_vector_chunk_ids = {str(item) for item in (watch_state.get('dirty_vector_chunk_ids') or []) if item}
+        stored_states = self.store.fetch_file_index_state(changed_paths)
+
+        parse_started_at = time.perf_counter()
         parsed_by_path = {}
         skipped_changed_paths: list[str] = []
+        skipped_unchanged_paths: list[str] = []
+        metadata_touches: list[tuple[str, float, int]] = []
         for relative_path in changed_paths:
             _wait_for_worker_controls(None, cancel_event)
             absolute_path = self.config.vault_dir / relative_path
             if not absolute_path.exists():
                 continue
             try:
-                parsed_by_path[relative_path] = parse_markdown_file(self.config.vault_dir, absolute_path)
+                parsed = parse_markdown_file(self.config.vault_dir, absolute_path)
             except (OSError, UnicodeError):
                 skipped_changed_paths.append(relative_path)
+                continue
+            if self._can_reuse_existing_index(
+                relative_path,
+                parsed,
+                stored_states.get(relative_path),
+                dirty_paths=dirty_paths,
+                dirty_vector_paths=dirty_vector_paths,
+                dirty_vector_chunk_ids=dirty_vector_chunk_ids,
+            ):
+                skipped_unchanged_paths.append(relative_path)
+                metadata_touches.append((relative_path, float(parsed.mtime), int(parsed.size)))
+                continue
+            parsed_by_path[relative_path] = parsed
+        parse_seconds = time.perf_counter() - parse_started_at
 
         replaced_paths = sorted(parsed_by_path)
         mutated_paths = sorted(set(deleted_paths) | set(replaced_paths))
@@ -982,6 +1047,9 @@ class OmniClipService:
         # Do not begin mutating the index after a stop request. Once mutations
         # start, the watch-state journal below keeps unfinished work repairable.
         _wait_for_worker_controls(None, cancel_event)
+        sqlite_started_at = time.perf_counter()
+        if metadata_touches:
+            self.store.touch_file_metadata(metadata_touches)
         if deleted_paths:
             self.store.delete_files(deleted_paths)
 
@@ -991,22 +1059,51 @@ class OmniClipService:
             parsed = parsed_by_path[relative_path]
             duplicate_block_ids += len(self.store.replace_file(parsed))
             new_block_ids.update(chunk.block_id for chunk in parsed.chunks if chunk.block_id)
+        sqlite_seconds = time.perf_counter() - sqlite_started_at
 
         affected_paths = set(replaced_paths) | dependent_paths
         if new_block_ids:
             affected_paths |= self.store.get_transitive_dependent_paths(new_block_ids)
-        affected_list = sorted(affected_paths)
+        affected_list = sorted(path for path in affected_paths if path not in set(deleted_paths))
+        render_started_at = time.perf_counter()
         if affected_list:
             self._update_watch_state(add_paths=affected_list)
             self._refresh_rendered(affected_list, cancel_event=cancel_event)
             self._update_watch_state(remove_paths=affected_list)
+        render_seconds = time.perf_counter() - render_started_at
 
-        vector_error = self._sync_vector_documents(
+        vector_started_at = time.perf_counter()
+        vector_error, reencoded_chunks = self._sync_vector_documents_with_metrics(
             affected_paths=affected_list,
             deleted_chunk_ids=previous_chunk_ids,
             cancel_event=cancel_event,
         )
-        stats: dict[str, object] = {**self.store.stats(), 'duplicate_block_ids': duplicate_block_ids}
+        vector_seconds = time.perf_counter() - vector_started_at
+        total_seconds = time.perf_counter() - total_started_at
+        timings = {
+            'parse_seconds': round(parse_seconds, 4),
+            'sqlite_seconds': round(sqlite_seconds, 4),
+            'render_seconds': round(render_seconds, 4),
+            'vector_seconds': round(vector_seconds, 4),
+            'total_seconds': round(total_seconds, 4),
+        }
+        LOGGER.info(
+            'Watch reindex finished: changed=%s deleted=%s skipped_unchanged=%s affected=%s reencoded_chunks=%s timings=%s',
+            len(changed_paths),
+            len(deleted_paths),
+            len(skipped_unchanged_paths),
+            len(affected_list),
+            reencoded_chunks,
+            json.dumps(timings, ensure_ascii=False, sort_keys=True),
+        )
+        stats: dict[str, object] = {
+            **self.store.stats(),
+            'duplicate_block_ids': duplicate_block_ids,
+            'skipped_unchanged': list(skipped_unchanged_paths),
+            'skipped_unchanged_count': len(skipped_unchanged_paths),
+            'reencoded_chunks': reencoded_chunks,
+            'timings': timings,
+        }
         if skipped_changed_paths:
             stats['skipped_changed_paths'] = skipped_changed_paths
         if vector_error:
@@ -1038,23 +1135,38 @@ class OmniClipService:
         deleted_chunk_ids: list[str],
         cancel_event: threading.Event | None = None,
     ) -> str | None:
+        vector_error, _reencoded_chunks = self._sync_vector_documents_with_metrics(
+            affected_paths=affected_paths,
+            deleted_chunk_ids=deleted_chunk_ids,
+            cancel_event=cancel_event,
+        )
+        return vector_error
+
+    def _sync_vector_documents_with_metrics(
+        self,
+        *,
+        affected_paths: list[str],
+        deleted_chunk_ids: list[str],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str | None, int]:
         vector_paths = sorted({item for item in affected_paths if item})
         vector_chunk_ids = sorted({item for item in deleted_chunk_ids if item})
         if not vector_paths and not vector_chunk_ids:
-            return None
+            return None, 0
+        reencoded_chunks = 0
         self._update_watch_state(add_vector_paths=vector_paths, add_vector_chunk_ids=vector_chunk_ids)
         try:
             _wait_for_worker_controls(None, cancel_event)
             if vector_chunk_ids:
                 self.vector_index.delete(vector_chunk_ids)
             if vector_paths:
-                self._upsert_vector_documents_for_paths(vector_paths, cancel_event=cancel_event)
+                reencoded_chunks = self._upsert_vector_documents_for_paths(vector_paths, cancel_event=cancel_event)
         except BuildCancelledError:
             raise
         except Exception as exc:
-            return str(exc)
+            return str(exc), reencoded_chunks
         self._update_watch_state(remove_vector_paths=vector_paths, remove_vector_chunk_ids=vector_chunk_ids)
-        return None
+        return None, reencoded_chunks
 
     def _repair_watch_state(
         self,
@@ -1129,19 +1241,22 @@ class OmniClipService:
         source_paths: list[str],
         *,
         cancel_event: threading.Event | None = None,
-    ) -> None:
+    ) -> int:
         if not source_paths:
-            return
+            return 0
         batch_size = max(int(self.config.vector_batch_size or 16) * 8, VECTOR_UPSERT_BATCH_SIZE)
         buffer: list[dict[str, str]] = []
+        encoded_count = 0
         for document in self.store.iter_vector_documents(source_paths):
             _wait_for_worker_controls(None, cancel_event)
             buffer.append(document)
+            encoded_count += 1
             if len(buffer) >= batch_size:
                 self.vector_index.upsert(buffer, cancel_event=cancel_event)
                 buffer = []
         if buffer:
             self.vector_index.upsert(buffer, cancel_event=cancel_event)
+        return encoded_count
 
     def _normalize_query_families(self, allowed_families) -> set[str]:
         supported = {'markdown', 'pdf', 'tika'}
@@ -1708,6 +1823,23 @@ class OmniClipService:
             profile=profile,
             allowed_families=requested_families,
         )
+        raw_extension_issues = dict(getattr(self.extension_query_broker, 'last_family_issues', None) or {})
+        reported_extension_issues: dict[str, dict[str, str]] = {}
+        for fam, issue_info in raw_extension_issues.items():
+            if not isinstance(issue_info, dict):
+                continue
+            reason = str(issue_info.get('reason') or '').strip()
+            if not reason:
+                continue
+            if reason == 'disabled' and allowed_families is None:
+                continue
+            reported_extension_issues[fam] = {
+                'family': fam,
+                'reason': reason,
+                'detail': str(issue_info.get('detail') or ''),
+            }
+            warning_code = f'{fam}_extension_disabled' if reason == 'disabled' else f'{fam}_{reason}'
+            runtime_warnings.append(warning_code)
         family_hits.update(extension_hits)
         fused_hits = self.extension_query_broker.fuse_family_hits(family_hits, limit=max(limit, profile.hydration_pool_size))
         extension_counts = {
@@ -1829,6 +1961,8 @@ class OmniClipService:
             stage_ms=stage_ms,
             vector_execution=vector_execution,
         )
+        if reported_extension_issues:
+            insights.query_stage['extension_issues'] = reported_extension_issues
         insights.runtime_requirements = self._build_query_runtime_requirements(
             vector_execution=vector_execution,
             reranker_outcome=rerank_outcome,
@@ -2044,6 +2178,221 @@ class OmniClipService:
             'runtime_preferred_root': str(runtime_state.get('preferred_runtime_dir') or ''),
             'vector_table_ready': vector_status.get('table_ready'),
             'vector_runtime_ready': vector_status.get('runtime_ready'),
+        }
+
+    @staticmethod
+    def _extract_extension_page_no(anchor: str, properties_json: str) -> int:
+        match = re.search(r'(\d+)', str(anchor or ''))
+        if match:
+            try:
+                return int(match.group(1))
+            except ValueError:
+                pass
+        if properties_json:
+            try:
+                props = json.loads(properties_json)
+                if isinstance(props, dict) and props.get('page_no'):
+                    return int(props['page_no'])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        return 0
+
+    def _read_extension_chunk_context(
+        self,
+        *,
+        source_family: str,
+        chunk_id: str,
+        before_chunks: int,
+        after_chunks: int,
+        max_chars: int,
+    ) -> dict[str, object] | None:
+        ext_sqlite = self.paths.root / 'extensions' / source_family / 'state' / f'{source_family}.sqlite3'
+        if not ext_sqlite.exists():
+            return None
+        try:
+            uri = f'{ext_sqlite.resolve().as_uri()}?mode=ro'
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute('PRAGMA query_only=ON;')
+                conn.execute('PRAGMA busy_timeout=5000;')
+                target = conn.execute(
+                    """
+                    SELECT chunks.*, files.page_properties_json
+                    FROM chunks
+                    JOIN files ON files.source_path = chunks.source_path
+                    WHERE chunks.chunk_id = ?
+                    LIMIT 1
+                    """,
+                    (chunk_id,),
+                ).fetchone()
+                if target is None:
+                    return None
+                all_rows = conn.execute(
+                    """
+                    SELECT chunks.*, files.page_properties_json
+                    FROM chunks
+                    JOIN files ON files.source_path = chunks.source_path
+                    WHERE chunks.source_path = ?
+                    ORDER BY chunks.position ASC, chunks.chunk_id ASC
+                    """,
+                    (str(target['source_path'] or ''),),
+                ).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+
+        target_index = -1
+        for index, row in enumerate(all_rows):
+            if row['chunk_id'] == chunk_id:
+                target_index = index
+                break
+        if target_index >= 0:
+            start_index = max(0, target_index - max(int(before_chunks), 0))
+            end_index = min(len(all_rows), target_index + max(int(after_chunks), 0) + 1)
+            rows = all_rows[start_index:end_index]
+            actual_before = target_index - start_index
+            actual_after = (end_index - 1) - target_index
+        else:
+            rows = [target]
+            actual_before = 0
+            actual_after = 0
+
+        segments: list[str] = []
+        for row in rows:
+            raw_piece = str(row['rendered_text'] or row['raw_text'] or '').strip('\n')
+            redacted_piece = _apply_output_redaction(raw_piece, self.config).strip('\n')
+            if redacted_piece:
+                segments.append(redacted_piece)
+        combined = '\n\n'.join(segments).strip('\n')
+        total_chars = len(combined)
+        truncated = total_chars > max_chars
+        final_text = (combined[: max(max_chars - 1, 1)].rstrip() + '…') if truncated else combined
+        payload: dict[str, object] = {
+            'chunk_id': str(target['chunk_id']),
+            'source_family': source_family,
+            'source_path': str(target['source_path'] or ''),
+            'title': str(target['title'] or ''),
+            'anchor': str(target['anchor'] or ''),
+            'line_start': int(target['line_start']),
+            'line_end': int(target['line_end']),
+            'window_line_start': min(int(row['line_start']) for row in rows),
+            'window_line_end': max(int(row['line_end']) for row in rows),
+            'position': int(target['position']),
+            'before_count': actual_before,
+            'after_count': actual_after,
+            'chunk_count': len(rows),
+            'text': final_text,
+            'total_chars': total_chars,
+            'truncated': truncated,
+        }
+        if source_family == 'pdf':
+            page_no = self._extract_extension_page_no(
+                str(target['anchor'] or ''),
+                str(target['properties_json'] or ''),
+            )
+            if page_no > 0:
+                payload['page_no'] = page_no
+        return payload
+
+    def read_chunk_context(
+        self,
+        chunk_id: str,
+        *,
+        before_chunks: int = 1,
+        after_chunks: int = 1,
+        max_chars: int = 4000,
+        source_family: str = 'markdown',
+    ) -> dict[str, object] | None:
+        """Read a chunk plus adjacent siblings from the matching family index."""
+        normalized_chunk_id = str(chunk_id or '').strip()
+        if not normalized_chunk_id:
+            return None
+        safe_before = min(max(int(before_chunks or 0), 0), 5)
+        safe_after = min(max(int(after_chunks or 0), 0), 5)
+        safe_max_chars = min(max(int(max_chars or 4000), 200), 12000)
+        normalized_family = str(source_family or 'markdown').strip().lower() or 'markdown'
+        if normalized_family in {'pdf', 'tika'}:
+            return self._read_extension_chunk_context(
+                source_family=normalized_family,
+                chunk_id=normalized_chunk_id,
+                before_chunks=safe_before,
+                after_chunks=safe_after,
+                max_chars=safe_max_chars,
+            )
+        if normalized_family != 'markdown':
+            return None
+        target = self.store.fetch_chunk_row(normalized_chunk_id)
+        if target is None:
+            return None
+        rows, actual_before, actual_after = self.store.fetch_adjacent_chunks(
+            str(target['source_path'] or ''),
+            normalized_chunk_id,
+            before_chunks=safe_before,
+            after_chunks=safe_after,
+        )
+        if not rows:
+            rows = [target]
+            actual_before = 0
+            actual_after = 0
+
+        block_lookup = _LazyBlockLookup(self.store)
+        chunk_lookup = _LazyChunkLookup(self.store, {row['chunk_id']: row for row in rows})
+        file_cache: dict[str, list[str]] = {}
+        segments: list[str] = []
+        vault_dir = self.config.vault_dir if self.config.vault_path else None
+        for index, row in enumerate(rows):
+            rendered_piece = ''
+            if vault_dir is not None and vault_dir.exists():
+                if row['kind'] == 'logseq_block':
+                    visited = {row['block_id']} if row['block_id'] else set()
+                    lines = _build_logseq_tree_lines(
+                        vault_dir,
+                        row,
+                        block_lookup,
+                        chunk_lookup,
+                        file_cache,
+                        self.config,
+                        visited,
+                        include_ancestors=(index == 0),
+                    )
+                    rendered_piece = '\n'.join(_trim_blank_lines(lines)).strip('\n')
+                elif row['kind'] == 'md_section':
+                    rendered_piece = _build_display_text(
+                        vault_dir,
+                        row,
+                        block_lookup,
+                        chunk_lookup,
+                        file_cache,
+                        self.config,
+                    )
+            if not rendered_piece.strip():
+                fallback_raw = str(row['rendered_text'] or row['raw_text'] or '')
+                rendered_piece = _normalize_markup(fallback_raw).strip('\n')
+            redacted_piece = _apply_output_redaction(rendered_piece, self.config).strip('\n')
+            if redacted_piece:
+                segments.append(redacted_piece)
+
+        separator = '\n' if str(target['kind'] or '') == 'logseq_block' else '\n\n'
+        combined = separator.join(segments).strip('\n')
+        total_chars = len(combined)
+        truncated = total_chars > safe_max_chars
+        final_text = (combined[: max(safe_max_chars - 1, 1)].rstrip() + '…') if truncated else combined
+        return {
+            'chunk_id': str(target['chunk_id']),
+            'source_family': 'markdown',
+            'source_path': str(target['source_path'] or ''),
+            'title': str(target['title'] or ''),
+            'anchor': str(target['anchor'] or ''),
+            'line_start': int(target['line_start']),
+            'line_end': int(target['line_end']),
+            'window_line_start': min(int(row['line_start']) for row in rows),
+            'window_line_end': max(int(row['line_end']) for row in rows),
+            'position': int(target['position']),
+            'before_count': actual_before,
+            'after_count': actual_after,
+            'chunk_count': len(rows),
+            'text': final_text,
+            'total_chars': total_chars,
+            'truncated': truncated,
         }
 
     def pending_rebuild(self) -> dict[str, object] | None:
@@ -3143,7 +3492,10 @@ class _VaultEventHandler(FileSystemEventHandler):
         return changed, deleted
 
     def _record_event(self, relative_path: str, event_type: str) -> None:
-        if event_type in {'deleted', 'moved'}:
+        normalized_event = str(event_type or '').strip().lower()
+        if normalized_event in {'opened', 'closed_no_write', 'closed'}:
+            return
+        if normalized_event in {'deleted', 'moved'}:
             self._deleted[relative_path] = time.time()
             self._changed.pop(relative_path, None)
             return
@@ -3660,15 +4012,16 @@ def _trim_blank_lines(lines: list[str]) -> list[str]:
 
 
 def _apply_output_redaction(text: str, config: AppConfig) -> str:
-    redacted = text
+    sentinel = '_OMNICLIP_REDACTED_SENTINEL_'
+    redacted = str(text or '').replace(SENSITIVE_PLACEHOLDER, sentinel)
     if getattr(config, 'rag_filter_core_enabled', True):
         for pattern in LABELED_SECRET_PATTERNS:
-            redacted = pattern.sub(lambda match: f"{match.group('label')}{match.group('sep')}{SENSITIVE_PLACEHOLDER}", redacted)
+            redacted = pattern.sub(lambda match: f"{match.group('label')}{match.group('sep')}{sentinel}", redacted)
         for pattern in RAW_SECRET_PATTERNS:
-            redacted = pattern.sub(SENSITIVE_PLACEHOLDER, redacted)
+            redacted = pattern.sub(sentinel, redacted)
     if getattr(config, 'rag_filter_extended_enabled', False):
         for pattern in EXTENDED_REDACTION_PATTERNS:
-            redacted = pattern.sub(SENSITIVE_PLACEHOLDER, redacted)
+            redacted = pattern.sub(sentinel, redacted)
     custom_rules = getattr(config, 'rag_filter_custom_rules', '') or ''
     for raw_rule in re.split(r'[\n,]+', custom_rules):
         rule = raw_rule.strip()
@@ -3676,12 +4029,12 @@ def _apply_output_redaction(text: str, config: AppConfig) -> str:
             continue
         if len(rule) >= 2 and rule.startswith('/') and rule.endswith('/'):
             try:
-                redacted = re.sub(rule[1:-1], SENSITIVE_PLACEHOLDER, redacted)
+                redacted = re.sub(rule[1:-1], sentinel, redacted)
             except re.error:
                 continue
             continue
-        redacted = redacted.replace(rule, SENSITIVE_PLACEHOLDER)
-    return redacted
+        redacted = redacted.replace(rule, sentinel)
+    return redacted.replace(sentinel, SENSITIVE_PLACEHOLDER)
 
 
 def _fragment_is_covered(fragment: str, other: str) -> bool:

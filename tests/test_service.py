@@ -1,6 +1,7 @@
 from pathlib import Path
 from contextlib import nullcontext
 import json
+import os
 import shutil
 import sys
 import threading
@@ -1864,5 +1865,171 @@ class ServiceTests(unittest.TestCase):
             block_first_add["enabled"] = False
             release_writer.set()
             service.close()
+
+    def test_watch_event_handler_ignores_read_only_events(self) -> None:
+        from omniclip_rag.service import _VaultEventHandler
+
+        vault_copy = ROOT / '.tmp' / 'service_event_filter_vault_test'
+        if vault_copy.exists():
+            shutil.rmtree(vault_copy, ignore_errors=True)
+        vault_copy.mkdir(parents=True, exist_ok=True)
+        try:
+            note = vault_copy / 'sample.md'
+            note.write_text('- alpha\n', encoding='utf-8')
+            handler = _VaultEventHandler(vault_copy, set())
+            for event_type in ('opened', 'closed_no_write', 'closed'):
+                handler.on_any_event(types.SimpleNamespace(is_directory=False, src_path=str(note), event_type=event_type))
+            self.assertEqual(handler._changed, {})
+            self.assertEqual(handler._deleted, {})
+
+            handler.on_any_event(types.SimpleNamespace(is_directory=False, src_path=str(note), event_type='modified'))
+            self.assertIn('sample.md', handler._changed)
+            handler.on_any_event(types.SimpleNamespace(is_directory=False, src_path=str(note), event_type='deleted'))
+            self.assertIn('sample.md', handler._deleted)
+            self.assertNotIn('sample.md', handler._changed)
+        finally:
+            shutil.rmtree(vault_copy, ignore_errors=True)
+
+    def test_reindex_paths_skips_unchanged_and_updates_manifest_without_vector_encode(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-watch-skip-'))
+        vault_copy = root / 'vault'
+        data_root = root / 'data'
+        vault_copy.mkdir(parents=True, exist_ok=True)
+
+        class _SpyVectorIndex(_StubVectorIndex):
+            def __init__(self) -> None:
+                super().__init__()
+                self.upsert_calls: list[list[str]] = []
+                self.delete_calls: list[list[str]] = []
+
+            def upsert(self, documents, *, cancel_event=None, **kwargs) -> None:
+                self.upsert_calls.append([str(item.get('chunk_id') or '') for item in documents])
+
+            def delete(self, chunk_ids: list[str]) -> None:
+                self.delete_calls.append(list(chunk_ids))
+
+        note = vault_copy / 'alpha.md'
+        note.write_text('- 策略 复盘\n', encoding='utf-8')
+        data_paths = ensure_data_paths(str(data_root))
+        config = AppConfig(
+            vault_path=str(vault_copy),
+            data_root=str(data_paths.global_root),
+            vector_backend='disabled',
+            reranker_enabled=False,
+        )
+        service = OmniClipService(config, data_paths)
+        spy_vector = _SpyVectorIndex()
+        service.vector_index = spy_vector
+        try:
+            service.rebuild_index()
+            spy_vector.upsert_calls.clear()
+            spy_vector.delete_calls.clear()
+
+            old_mtime = note.stat().st_mtime
+            new_mtime = old_mtime + 12.0
+            os.utime(note, (new_mtime, new_mtime))
+
+            stats = service.reindex_paths(['alpha.md'], [])
+            self.assertEqual(stats['skipped_unchanged'], ['alpha.md'])
+            self.assertEqual(stats['skipped_unchanged_count'], 1)
+            self.assertEqual(stats['reencoded_chunks'], 0)
+            self.assertEqual(spy_vector.upsert_calls, [])
+            self.assertEqual(spy_vector.delete_calls, [])
+            manifest_mtime, _manifest_size = service.store.fetch_file_manifest()['alpha.md']
+            self.assertAlmostEqual(manifest_mtime, new_mtime, delta=0.5)
+            self.assertIn('timings', stats)
+            for key in ('parse_seconds', 'sqlite_seconds', 'render_seconds', 'vector_seconds', 'total_seconds'):
+                self.assertIn(key, stats['timings'])
+
+            # Real edit + delete + rename still index normally.
+            note.write_text('- 策略 更新内容\n', encoding='utf-8')
+            renamed = vault_copy / 'renamed.md'
+            renamed.write_text('- 重命名 新条目\n', encoding='utf-8')
+            stats_edit = service.reindex_paths(['alpha.md', 'renamed.md'], ['missing.md'])
+            self.assertEqual(stats_edit['skipped_unchanged_count'], 0)
+            self.assertGreater(stats_edit['reencoded_chunks'], 0)
+            self.assertTrue(service.store.search_candidates('更新内容', 5))
+            self.assertTrue(service.store.search_candidates('重命名', 5))
+
+            spy_vector.upsert_calls.clear()
+            note.unlink()
+            stats_del = service.reindex_paths([], ['alpha.md'])
+            self.assertEqual(stats_del['skipped_unchanged_count'], 0)
+            self.assertTrue(spy_vector.delete_calls)
+            self.assertNotIn('alpha.md', service.store.fetch_file_manifest())
+        finally:
+            service.close()
+            shutdown_logging()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_reindex_paths_does_not_skip_pending_repair_or_stale_chunk_layout_and_updates_cross_file_refs(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-watch-repair-ref-'))
+        vault_copy = root / 'vault'
+        data_root = root / 'data'
+        vault_copy.mkdir(parents=True, exist_ok=True)
+
+        class _SpyVectorIndex(_StubVectorIndex):
+            def __init__(self) -> None:
+                super().__init__()
+                self.upserted_paths: list[str] = []
+
+            def upsert(self, documents, *, cancel_event=None, **kwargs) -> None:
+                for doc in documents:
+                    self.upserted_paths.append(str(doc.get('source_path') or ''))
+
+        ref_note = vault_copy / 'referrer.md'
+        target_note = vault_copy / 'target.md'
+        block_uuid = '11111111-1111-1111-1111-111111111123'
+        ref_note.write_text(f'- 引用旧目标 (({block_uuid}))\n', encoding='utf-8')
+        target_note.write_text(f'- 原始目标文本\n  id:: {block_uuid}\n', encoding='utf-8')
+
+        data_paths = ensure_data_paths(str(data_root))
+        config = AppConfig(
+            vault_path=str(vault_copy),
+            data_root=str(data_paths.global_root),
+            vector_backend='disabled',
+            reranker_enabled=False,
+        )
+        service = OmniClipService(config, data_paths)
+        spy_vector = _SpyVectorIndex()
+        service.vector_index = spy_vector
+        try:
+            service.rebuild_index()
+
+            # 1) Unchanged content with pending dirty_vector_paths must NOT skip.
+            service._update_watch_state(add_vector_paths=['target.md'])
+            stats_dirty = service.reindex_paths(['target.md'], [])
+            self.assertEqual(stats_dirty['skipped_unchanged_count'], 0)
+            self.assertGreater(stats_dirty['reencoded_chunks'], 0)
+
+            # 2) Unchanged content with unrendered/stale chunk must NOT skip.
+            service.store.connection.execute("UPDATE chunks SET rendered_text = '' WHERE source_path = 'target.md'")
+            service.store.connection.commit()
+            stats_stale = service.reindex_paths(['target.md'], [])
+            self.assertEqual(stats_stale['skipped_unchanged_count'], 0)
+            self.assertGreater(stats_stale['reencoded_chunks'], 0)
+
+            # 3) Cross-file block ref updated in same batch: referrer.md content is unchanged,
+            #    yet target.md changed blk-123, so referrer.md MUST still re-render and re-encode.
+            spy_vector.upserted_paths.clear()
+            bumped = ref_note.stat().st_mtime + 10.0
+            os.utime(ref_note, (bumped, bumped))
+            target_note.write_text(f'- 最新目标文本已修改\n  id:: {block_uuid}\n', encoding='utf-8')
+            stats_ref = service.reindex_paths(['referrer.md', 'target.md'], [])
+            self.assertEqual(stats_ref['skipped_unchanged'], ['referrer.md'])
+            self.assertIn('referrer.md', spy_vector.upserted_paths)
+            self.assertIn('target.md', spy_vector.upserted_paths)
+            ref_rows = service.store.connection.execute(
+                "SELECT rendered_text FROM chunks WHERE source_path = 'referrer.md'"
+            ).fetchall()
+            self.assertTrue(any('最新目标文本已修改' in row['rendered_text'] for row in ref_rows))
+        finally:
+            service.close()
+            shutdown_logging()
+            shutil.rmtree(root, ignore_errors=True)
 if __name__ == "__main__":
     unittest.main()

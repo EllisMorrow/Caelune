@@ -1,12 +1,17 @@
 import shutil
+import sqlite3
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import omniclip_rag  # noqa: F401
 
+from omniclip_rag.app_logging import shutdown_logging
 from omniclip_rag.config import AppConfig, ensure_data_paths
+from omniclip_rag.extensions.models import ExtensionIndexState
 from omniclip_rag.extensions.query import ExtensionQueryBroker
+from omniclip_rag.extensions.registry import ExtensionRegistry
 from omniclip_rag.models import SearchHit
 from omniclip_rag.service import OmniClipService
 
@@ -102,3 +107,49 @@ class ExtensionQueryBrokerTests(unittest.TestCase):
         self.assertEqual(seen_allowed[-1], ('pdf',))
         self.assertTrue(result.hits)
         self.assertTrue(all(hit.source_family == 'pdf' for hit in result.hits))
+
+    def test_service_query_isolates_extension_init_lock_and_returns_markdown_hits(self) -> None:
+        vault = TEST_ROOT / 'vault_init_lock'
+        vault.mkdir(parents=True, exist_ok=True)
+        (vault / 'note.md').write_text('# Main\n\nMarkdown fallback hit survives extension lock.\n', encoding='utf-8')
+        paths = ensure_data_paths(str(TEST_ROOT / 'data_init_lock'), str(vault))
+        config = AppConfig(vault_path=str(vault), data_root=str(paths.global_root), vector_backend='disabled', reranker_enabled=False)
+
+        registry = ExtensionRegistry()
+        ext_state = registry.load(paths)
+        ext_state.pdf_config.enabled = True
+        ext_state.tika_config.enabled = True
+        ext_state.snapshot.pdf.index_state = ExtensionIndexState.READY
+        ext_state.snapshot.pdf.query_ready = True
+        ext_state.snapshot.tika.index_state = ExtensionIndexState.READY
+        ext_state.snapshot.tika.query_ready = True
+        registry.save(paths, ext_state)
+
+        service = OmniClipService(config, paths)
+        try:
+            service.rebuild_index()
+            with patch(
+                'omniclip_rag.extensions.service.TikaExtensionService',
+                side_effect=sqlite3.OperationalError('database is locked'),
+            ), patch(
+                'omniclip_rag.extensions.service.PdfExtensionService',
+                side_effect=sqlite3.OperationalError('database is locked'),
+            ):
+                result = service.query(
+                    'Markdown fallback hit',
+                    limit=5,
+                    score_threshold=0,
+                    allowed_families={'markdown', 'pdf', 'tika'},
+                )
+        finally:
+            service.close()
+            shutdown_logging()
+
+        self.assertTrue(result.hits)
+        self.assertTrue(all(hit.source_family == 'markdown' for hit in result.hits))
+        self.assertTrue(any('Markdown fallback hit' in hit.rendered_text for hit in result.hits))
+        self.assertIn('tika_database_locked', result.insights.runtime_warnings)
+        self.assertIn('pdf_database_locked', result.insights.runtime_warnings)
+        issues = result.insights.query_stage.get('extension_issues') or {}
+        self.assertEqual(issues['tika']['reason'], 'database_locked')
+        self.assertEqual(issues['pdf']['reason'], 'database_locked')

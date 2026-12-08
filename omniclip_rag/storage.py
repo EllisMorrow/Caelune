@@ -520,6 +520,37 @@ class MetadataStore:
             ,(chunk_id,),
         ).fetchone()
 
+    def fetch_adjacent_chunks(
+        self,
+        source_path: str,
+        chunk_id: str,
+        *,
+        before_chunks: int = 1,
+        after_chunks: int = 1,
+    ) -> tuple[list[sqlite3.Row], int, int]:
+        if not source_path or not chunk_id:
+            return [], 0, 0
+        rows = self.connection.execute(
+            """
+            SELECT chunks.*, files.page_properties_json
+            FROM chunks
+            JOIN files ON files.source_path = chunks.source_path
+            WHERE chunks.source_path = ?
+            ORDER BY chunks.position ASC, chunks.chunk_id ASC
+            """,
+            (source_path,),
+        ).fetchall()
+        target_index = -1
+        for index, row in enumerate(rows):
+            if row["chunk_id"] == chunk_id:
+                target_index = index
+                break
+        if target_index < 0:
+            return [], 0, 0
+        start_index = max(0, target_index - max(int(before_chunks), 0))
+        end_index = min(len(rows), target_index + max(int(after_chunks), 0) + 1)
+        return rows[start_index:end_index], target_index - start_index, (end_index - 1) - target_index
+
     def fetch_chunk_lookup(self, chunk_ids: Iterable[str] | None = None) -> dict[str, sqlite3.Row]:
         query = """
             SELECT chunks.*, files.page_properties_json
@@ -701,6 +732,75 @@ class MetadataStore:
             if row["source_path"]
         }
 
+    def fetch_file_index_state(self, source_paths: Iterable[str]) -> dict[str, dict[str, object]]:
+        """Fetch stored file hashes and ordered chunk signatures for unchanged-file checks."""
+        targets = [str(item).strip() for item in source_paths if str(item).strip()]
+        if not targets:
+            return {}
+        result: dict[str, dict[str, object]] = {}
+        for batch in self._batched_values(targets):
+            placeholders = ",".join("?" for _ in batch)
+            file_rows = self.connection.execute(
+                f"""
+                SELECT source_path, content_hash, mtime, size
+                FROM files
+                WHERE source_path IN ({placeholders})
+                """,
+                batch,
+            ).fetchall()
+            for row in file_rows:
+                result[row["source_path"]] = {
+                    "content_hash": str(row["content_hash"] or ""),
+                    "mtime": float(row["mtime"]),
+                    "size": int(row["size"]),
+                    "chunks": [],
+                }
+            chunk_rows = self.connection.execute(
+                f"""
+                SELECT source_path, chunk_id, line_start, line_end, raw_text, rendered_text
+                FROM chunks
+                WHERE source_path IN ({placeholders})
+                ORDER BY source_path ASC, position ASC, chunk_id ASC
+                """,
+                batch,
+            ).fetchall()
+            for row in chunk_rows:
+                entry = result.get(row["source_path"])
+                if entry is None:
+                    continue
+                chunks = entry["chunks"]
+                if isinstance(chunks, list):
+                    chunks.append(
+                        (
+                            str(row["chunk_id"] or ""),
+                            int(row["line_start"]),
+                            int(row["line_end"]),
+                            str(row["raw_text"] or ""),
+                            str(row["rendered_text"] or ""),
+                        )
+                    )
+        return result
+
+    def touch_file_metadata(self, updates: Iterable[tuple[str, float, int]]) -> int:
+        """Update file mtime/size in SQLite without disturbing existing chunks or vectors."""
+        rows = [
+            (float(mtime), int(size), str(source_path))
+            for source_path, mtime, size in updates
+            if str(source_path).strip()
+        ]
+        if not rows:
+            return 0
+        with self.connection:
+            cursor = self.connection.executemany(
+                """
+                UPDATE files
+                SET mtime = ?, size = ?, indexed_at = CURRENT_TIMESTAMP
+                WHERE source_path = ?
+                """,
+                rows,
+            )
+        return int(cursor.rowcount or 0)
+
     # Why: 真实 Logseq 库里偶尔会出现被复制或冲突合并过的重复 id:: UUID。
     # 如果直接硬插入，整轮建库会因为唯一键崩掉。这里保住首个块的 block_id，
     # 把后续重复块降级为普通 chunk，确保索引继续可用，同时让引用解析仍有唯一目标。
@@ -708,7 +808,10 @@ class MetadataStore:
         candidate_ids = [chunk.block_id for chunk in parsed_file.chunks if chunk.block_id]
         if not candidate_ids:
             return []
-        existing_ids = self._find_existing_block_ids(candidate_ids)
+        existing_ids = self._find_existing_block_ids(
+            candidate_ids,
+            exclude_source_path=parsed_file.relative_path,
+        )
         seen_ids: set[str] = set()
         duplicates: list[str] = []
         for chunk in parsed_file.chunks:
@@ -725,17 +828,23 @@ class MetadataStore:
             seen_ids.add(block_id)
         return duplicates
 
-    def _find_existing_block_ids(self, block_ids: list[str]) -> set[str]:
+    def _find_existing_block_ids(self, block_ids: list[str], *, exclude_source_path: str | None = None) -> set[str]:
         unique_ids = sorted({item for item in block_ids if item})
         if not unique_ids:
             return set()
         existing_ids: set[str] = set()
         for batch in self._batched_values(unique_ids):
             placeholders = ','.join('?' for _ in batch)
-            rows = self.connection.execute(
-                f'SELECT block_id FROM chunks WHERE block_id IN ({placeholders})',
-                batch,
-            ).fetchall()
+            if exclude_source_path:
+                rows = self.connection.execute(
+                    f'SELECT block_id FROM chunks WHERE source_path != ? AND block_id IN ({placeholders})',
+                    [exclude_source_path, *batch],
+                ).fetchall()
+            else:
+                rows = self.connection.execute(
+                    f'SELECT block_id FROM chunks WHERE block_id IN ({placeholders})',
+                    batch,
+                ).fetchall()
             existing_ids.update(row['block_id'] for row in rows if row['block_id'])
         return existing_ids
 

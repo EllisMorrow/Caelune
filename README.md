@@ -157,6 +157,7 @@ flowchart LR
 4. Let the client call:
    - `omniclip.status` to inspect readiness and active retrieval mode
    - `omniclip.search` to retrieve source-labelled results
+   - `omniclip.read` to expand full passage context from a search `ref` (also available via `Caelune-MCP.exe cli status|query|read`)
 
 Some clients do not accept local `stdio` servers directly and may require a local proxy. See the [MCP Integration Wiki](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) and [MCP_SETUP.md](MCP_SETUP.md).
 

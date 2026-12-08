@@ -157,6 +157,7 @@ flowchart LR
 4. 客户端可以调用：
    - `omniclip.status`：查看环境是否就绪以及当前检索模式
    - `omniclip.search`：取得带来源标签的检索结果
+   - `omniclip.read`：按检索返回的 `ref` 精读上下文（也可通过 `Caelune-MCP.exe cli status|query|read` 只读调用）
 
 部分客户端不能直接连接本地 `stdio` Server，需要本地代理。请看 [MCP 接入 Wiki](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) 和 [MCP_SETUP.md](MCP_SETUP.md)。
 

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## V0.5.9 - 2026-12-08
+
+### Added
+
+- Added multi-vault discovery in `omniclip.status` (`vaults` list and `active_vault_id`) and explicit `vaults` selection in `omniclip.search` while preserving single-vault default behavior when `vaults` is omitted.
+- Added the read-only `omniclip.read` MCP tool for expanding matched passages and adjacent chunks via scoped search refs (`v1:<vault_id>:<source_family>:<chunk_id>`) across Markdown, PDF, and Tika sources, using strict read-only SQLite connections (`mode=ro`, `PRAGMA query_only=ON`) for extension stores so concurrent background indexing cannot trigger write locks or FTS backfills.
+- Added `--json` output to CLI `status` and `query` (along with `--vaults`, `--mode`, `--threshold`, `--family`, and `--max-snippet-chars`), added the `read <ref>` CLI subcommand, and added read-only `Caelune-MCP cli status|query|read` dispatch without importing Qt.
+- Added per-stage timing breakdown (`parse_seconds`, `sqlite_seconds`, `render_seconds`, `vector_seconds`, `repair_seconds`, `total_seconds`), skipped file counts, and re-encoded chunk counts to incremental watch updates.
+- Added first-time onboarding and daily-use diagnostics (`setup_state`, `guidance`, `next_steps`), explicit `unavailable_sources` reporting when requested PDF or Tika indexes are disabled, unindexed, or temporarily locked, and `rebuild_state.json` unfinished-build status guidance across MCP and CLI.
+
+### Performance
+
+- Filtered read-only filesystem events (`opened`, `closed_no_write`, `closed`) and skipped redundant SQLite/render/vector recomputation in `reindex_paths` when a note's body hash, chunk layout signatures, and rendered text are unchanged and no repair journal entries exist, while refreshing file `mtime`/`size` in SQLite and still propagating cross-file `((block-id))` dependency updates.
+
+### Fixed
+
+- Fixed `MetadataStore._demote_duplicate_block_ids` falsely demoting a file's own `id:: <uuid>` blocks during incremental file updates by excluding the updated `source_path` from cross-file duplicate checks.
+- Fixed MCP hit snippet formatting to preserve newlines and outline indentation instead of flattening whitespace, and made output secret redaction idempotent across multi-stage rendering.
+- Isolated PDF and Tika extension service initialization inside `ExtensionQueryBroker` error handling so a locked or unavailable extension database no longer fails Markdown search.
+- Fixed startup `Data root` diagnostics in `Caelune-MCP` to report the exact failing path confirmed by the data-root resolver (covering `--data-root`, `CAELUNE_DATA_ROOT`, `OMNICLIP_DATA_ROOT`, and desktop-saved `bootstrap.json` custom data roots) or explicitly state when undetermined—writing `stdio` startup errors to `stderr` only and structured `cli --json` errors to `stdout`—and separated disabled `vector_backend` / explicit `--mode lexical` keyword searches from semantic Runtime failures alongside accurate multi-vault `mixed` `effective_mode` reporting.
+
+### Compatibility
+
+- Existing knowledge bases, indexes, Runtime components, configuration files, and MCP clients remain compatible; `omniclip.read` also accepts legacy 3-segment Markdown refs (`v1:<vault_id>:<chunk_id>`).
+- Updated package, Windows, MCP, MCPB, and Registry metadata to `0.5.9`.
+
 ## V0.5.8 - 2026-12-07
 
 ### Added

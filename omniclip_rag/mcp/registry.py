@@ -77,11 +77,15 @@ def build_mcpb_manifest(version: str = __version__) -> dict[str, Any]:
         'tools': [
             {
                 'name': 'omniclip.status',
-                'description': 'Return Caelune query readiness, runtime status, and the current live snapshot.',
+                'description': 'Return Caelune query readiness, runtime status, configured vaults, and setup guidance.',
             },
             {
                 'name': 'omniclip.search',
                 'description': 'Search private Markdown, PDF, and Tika-backed knowledge bases through Caelune.',
+            },
+            {
+                'name': 'omniclip.read',
+                'description': 'Expand a matched passage and adjacent chunks using an opaque ref returned by omniclip.search.',
             },
         ],
     }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,48 +31,89 @@ class ExtensionQueryBroker:
     def __init__(self, *, config, paths) -> None:
         self.config = config
         self.paths = paths
+        self.last_family_issues: dict[str, dict[str, str]] = {}
 
     def close(self) -> None:
         """Phase 5 keeps the broker stateless; retained for future symmetry."""
         return None
 
-    def collect_pdf_hits(self, query_text: str, *, limit: int, profile) -> list[SearchHit]:
-        registry_state = ExtensionRegistry().load(self.paths)
-        if not registry_state.pdf_config.enabled:
-            return []
-        if registry_state.snapshot.pdf.index_state != ExtensionIndexState.READY:
-            return []
+    @staticmethod
+    def _is_sqlite_lock_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        if isinstance(exc, sqlite3.OperationalError):
+            return ('locked' in msg) or ('busy' in msg)
+        return 'database is locked' in msg or 'database table is locked' in msg
 
-        from .service import PdfExtensionService
-
-        service = PdfExtensionService(self.config, self.paths)
+    def _collect_single_extension_hits(
+        self,
+        *,
+        family: str,
+        enabled: bool,
+        index_state: ExtensionIndexState,
+        service_cls,
+        query_text: str,
+        limit: int,
+        profile,
+    ) -> list[SearchHit]:
+        if not enabled:
+            self.last_family_issues[family] = {'family': family, 'reason': 'disabled', 'detail': ''}
+            return []
+        if index_state != ExtensionIndexState.READY:
+            self.last_family_issues[family] = {
+                'family': family,
+                'reason': 'index_not_ready',
+                'detail': str(index_state.value),
+            }
+            return []
+        service = None
         try:
-            return service.query_hits(query_text, limit=limit, profile=profile)
+            service = service_cls(self.config, self.paths)
+            hits = service.query_hits(query_text, limit=limit, profile=profile)
+            self.last_family_issues.pop(family, None)
+            return hits
         except Exception as exc:
-            LOGGER.warning('PDF extension query failed and was isolated from the Markdown mainline: %s: %s', type(exc).__name__, exc)
+            reason = 'database_locked' if self._is_sqlite_lock_error(exc) else 'query_failed'
+            self.last_family_issues[family] = {
+                'family': family,
+                'reason': reason,
+                'detail': str(exc).strip() or type(exc).__name__,
+            }
+            LOGGER.warning('%s extension query failed (%s) and was isolated from the Markdown mainline: %s: %s', family.upper(), reason, type(exc).__name__, exc)
             return []
         finally:
-            service.close()
+            if service is not None:
+                service.close()
+
+    def collect_pdf_hits(self, query_text: str, *, limit: int, profile) -> list[SearchHit]:
+        registry_state = ExtensionRegistry().load(self.paths)
+        from .service import PdfExtensionService
+
+        return self._collect_single_extension_hits(
+            family='pdf',
+            enabled=bool(registry_state.pdf_config.enabled),
+            index_state=registry_state.snapshot.pdf.index_state,
+            service_cls=PdfExtensionService,
+            query_text=query_text,
+            limit=limit,
+            profile=profile,
+        )
 
     def collect_tika_hits(self, query_text: str, *, limit: int, profile) -> list[SearchHit]:
         registry_state = ExtensionRegistry().load(self.paths)
-        if not registry_state.tika_config.enabled:
-            return []
-        if registry_state.snapshot.tika.index_state != ExtensionIndexState.READY:
-            return []
-
         from .service import TikaExtensionService
 
-        service = TikaExtensionService(self.config, self.paths)
-        try:
-            return service.query_hits(query_text, limit=limit, profile=profile)
-        except Exception as exc:
-            LOGGER.warning('Tika extension query failed and was isolated from the Markdown mainline: %s: %s', type(exc).__name__, exc)
-            return []
-        finally:
-            service.close()
+        return self._collect_single_extension_hits(
+            family='tika',
+            enabled=bool(registry_state.tika_config.enabled),
+            index_state=registry_state.snapshot.tika.index_state,
+            service_cls=TikaExtensionService,
+            query_text=query_text,
+            limit=limit,
+            profile=profile,
+        )
 
     def collect_extension_hits(self, query_text: str, *, limit: int, profile, allowed_families: set[str] | None = None) -> dict[str, list[SearchHit]]:
+        self.last_family_issues = {}
         enabled = {item.strip().lower() for item in (allowed_families or {'pdf', 'tika'}) if str(item).strip()}
         family_hits: dict[str, list[SearchHit]] = {}
         if 'pdf' in enabled:
