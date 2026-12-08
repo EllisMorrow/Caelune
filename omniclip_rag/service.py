@@ -297,6 +297,7 @@ class OmniClipService:
         self.last_rebuild_timings: dict[str, object] = {}
         self._query_runtime_file = self.paths.state_dir / 'query_runtime.json'
         self._query_runtime_advisor = QueryRuntimeAdvisor(self._query_runtime_file)
+        self._last_repair_runtime_check_seconds = 0.0
         self.reranker = create_reranker(config, paths)
         self.extension_query_broker = ExtensionQueryBroker(config=config, paths=paths)
 
@@ -1000,7 +1001,6 @@ class OmniClipService:
 
         total_started_at = time.perf_counter()
         _wait_for_worker_controls(None, cancel_event)
-        self._ensure_vector_runtime_ready()
         changed_paths = sorted({item for item in changed_relative_paths if item})
         deleted_paths = sorted({item for item in deleted_relative_paths if item})
         watch_state = self._read_watch_state() or {}
@@ -1072,18 +1072,17 @@ class OmniClipService:
             self._update_watch_state(remove_paths=affected_list)
         render_seconds = time.perf_counter() - render_started_at
 
-        vector_started_at = time.perf_counter()
-        vector_error, reencoded_chunks = self._sync_vector_documents_with_metrics(
+        vector_error, reencoded_chunks, runtime_check_seconds, vector_seconds = self._sync_vector_documents_with_metrics(
             affected_paths=affected_list,
             deleted_chunk_ids=previous_chunk_ids,
             cancel_event=cancel_event,
         )
-        vector_seconds = time.perf_counter() - vector_started_at
         total_seconds = time.perf_counter() - total_started_at
         timings = {
             'parse_seconds': round(parse_seconds, 4),
             'sqlite_seconds': round(sqlite_seconds, 4),
             'render_seconds': round(render_seconds, 4),
+            'runtime_check_seconds': round(runtime_check_seconds, 4),
             'vector_seconds': round(vector_seconds, 4),
             'total_seconds': round(total_seconds, 4),
         }
@@ -1135,7 +1134,7 @@ class OmniClipService:
         deleted_chunk_ids: list[str],
         cancel_event: threading.Event | None = None,
     ) -> str | None:
-        vector_error, _reencoded_chunks = self._sync_vector_documents_with_metrics(
+        vector_error, _reencoded_chunks, _runtime_check_seconds, _vector_seconds = self._sync_vector_documents_with_metrics(
             affected_paths=affected_paths,
             deleted_chunk_ids=deleted_chunk_ids,
             cancel_event=cancel_event,
@@ -1148,25 +1147,36 @@ class OmniClipService:
         affected_paths: list[str],
         deleted_chunk_ids: list[str],
         cancel_event: threading.Event | None = None,
-    ) -> tuple[str | None, int]:
+    ) -> tuple[str | None, int, float, float]:
         vector_paths = sorted({item for item in affected_paths if item})
         vector_chunk_ids = sorted({item for item in deleted_chunk_ids if item})
         if not vector_paths and not vector_chunk_ids:
-            return None, 0
+            return None, 0, 0.0, 0.0
         reencoded_chunks = 0
+        runtime_check_seconds = 0.0
+        vector_seconds = 0.0
         self._update_watch_state(add_vector_paths=vector_paths, add_vector_chunk_ids=vector_chunk_ids)
         try:
             _wait_for_worker_controls(None, cancel_event)
-            if vector_chunk_ids:
-                self.vector_index.delete(vector_chunk_ids)
-            if vector_paths:
-                reencoded_chunks = self._upsert_vector_documents_for_paths(vector_paths, cancel_event=cancel_event)
+            runtime_check_started_at = time.perf_counter()
+            try:
+                self._ensure_vector_runtime_ready()
+            finally:
+                runtime_check_seconds = time.perf_counter() - runtime_check_started_at
+            vector_started_at = time.perf_counter()
+            try:
+                if vector_chunk_ids:
+                    self.vector_index.delete(vector_chunk_ids)
+                if vector_paths:
+                    reencoded_chunks = self._upsert_vector_documents_for_paths(vector_paths, cancel_event=cancel_event)
+            finally:
+                vector_seconds = time.perf_counter() - vector_started_at
         except BuildCancelledError:
             raise
         except Exception as exc:
-            return str(exc), reencoded_chunks
+            return str(exc), reencoded_chunks, runtime_check_seconds, vector_seconds
         self._update_watch_state(remove_vector_paths=vector_paths, remove_vector_chunk_ids=vector_chunk_ids)
-        return None, reencoded_chunks
+        return None, reencoded_chunks, runtime_check_seconds, vector_seconds
 
     def _repair_watch_state(
         self,
@@ -1177,6 +1187,7 @@ class OmniClipService:
         vector_path_limit: int | None = None,
         vector_chunk_limit: int | None = None,
     ) -> list[dict[str, object]]:
+        self._last_repair_runtime_check_seconds = 0.0
         state = self._read_watch_state()
         if state is None:
             return []
@@ -1200,6 +1211,11 @@ class OmniClipService:
             self._update_watch_state(remove_paths=repaired_paths + stale_paths)
         if repaired_vector_chunk_ids or repaired_vector_paths:
             _wait_for_worker_controls(None, cancel_event)
+            runtime_check_started_at = time.perf_counter()
+            try:
+                self._ensure_vector_runtime_ready()
+            finally:
+                self._last_repair_runtime_check_seconds = time.perf_counter() - runtime_check_started_at
             if repaired_vector_chunk_ids:
                 self.vector_index.delete(repaired_vector_chunk_ids)
             if repaired_vector_paths:
@@ -2480,6 +2496,19 @@ class OmniClipService:
             reindex_runner=reindex_runner,
         )
 
+    def _disable_windows_last_access_notify(self) -> None:
+        """Stop Windows ReadDirectoryChangesW from reporting file reads as modifications."""
+        if sys.platform != 'win32':
+            return
+        try:
+            import watchdog.observers.winapi as winapi
+        except Exception:
+            return
+        last_access_flag = int(getattr(winapi, 'FILE_NOTIFY_CHANGE_LAST_ACCESS', 0x20) or 0x20)
+        current_flags = getattr(winapi, 'WATCHDOG_FILE_NOTIFY_FLAGS', None)
+        if isinstance(current_flags, int) and (current_flags & last_access_flag):
+            winapi.WATCHDOG_FILE_NOTIFY_FLAGS = current_flags & ~last_access_flag
+
     def _watch_with_watchdog(
         self,
         interval: float,
@@ -2489,6 +2518,7 @@ class OmniClipService:
         reindex_runner: Callable[[list[str], list[str], threading.Event], dict[str, object]] | None = None,
     ) -> None:
         handler = _VaultEventHandler(self.config.vault_dir, set(self.config.ignore_dirs))
+        self._disable_windows_last_access_notify()
         observer = Observer()
         observer.schedule(handler, str(self.config.vault_dir), recursive=True)
         observer.start()

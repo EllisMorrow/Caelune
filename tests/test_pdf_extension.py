@@ -1,3 +1,4 @@
+import os
 import shutil
 import threading
 import time
@@ -30,11 +31,13 @@ class _FakeProgressVectorIndex:
         self.rebuild_doc_counts: list[int] = []
         self.upsert_doc_counts: list[int] = []
         self.deleted_batches: list[list[str]] = []
+        self.stored_chunk_ids: set[str] = set()
 
     def rebuild(self, documents, *, total=None, on_progress=None, pause_event=None, cancel_event=None, progress_offset=0, reset_index=True):
         del total, pause_event, progress_offset, reset_index
         docs = list(documents)
         self.rebuild_doc_counts.append(len(docs))
+        self.stored_chunk_ids = {str(doc.get('chunk_id') or '') for doc in docs if str(doc.get('chunk_id') or '')}
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError('cancelled')
         if on_progress is not None and docs:
@@ -44,6 +47,7 @@ class _FakeProgressVectorIndex:
         del pause_event
         docs = list(documents)
         self.upsert_doc_counts.append(len(docs))
+        self.stored_chunk_ids.update(str(doc.get('chunk_id') or '') for doc in docs if str(doc.get('chunk_id') or ''))
         if not docs:
             return
         halfway = max(len(docs) // 2, 1)
@@ -55,7 +59,12 @@ class _FakeProgressVectorIndex:
             on_progress({'current': len(docs), 'total': len(docs), 'written_count': len(docs), 'eta_seconds': 0})
 
     def delete(self, chunk_ids):
-        self.deleted_batches.append(list(chunk_ids))
+        batch = list(chunk_ids)
+        self.deleted_batches.append(batch)
+        self.stored_chunk_ids.difference_update(batch)
+
+    def existing_chunk_ids(self, chunk_ids):
+        return {str(cid) for cid in chunk_ids if str(cid) in self.stored_chunk_ids}
 
     def search(self, query_text, limit):
         del query_text, limit
@@ -519,6 +528,151 @@ def build_text_pdf(lines: list[str]) -> bytes:
         xref.append(f'{offset:010d} 00000 n \n'.encode('ascii'))
     trailer = f'trailer << /Root 1 0 R /Size {len(offsets)} >>\nstartxref\n{xref_start}\n%%EOF\n'.encode('ascii')
     return b''.join(parts + xref + [trailer])
+
+
+class PdfIncrementalDedupTests(unittest.TestCase):
+    def test_pdf_scan_once_skips_unchanged_and_guards_old_incomplete_and_settings_changes(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-pdf-dedup-'))
+        try:
+            vault = root / 'vault'
+            vault.mkdir()
+            pdf_root = root / 'pdfs'
+            pdf_root.mkdir()
+            pdf_path = pdf_root / 'guide.pdf'
+            write_text_pdf(pdf_path, ['Pdf dedup initial v1'])
+
+            paths = ensure_data_paths(str(root / 'data'), str(vault))
+            # 1) Keyword-only index (vector_backend='disabled')
+            kw_cfg = AppConfig(vault_path=str(vault), data_root=str(paths.global_root), vector_backend='disabled', reranker_enabled=False)
+            state = ExtensionRegistryState()
+            state.pdf_config.enabled = True
+            state.pdf_config.source_directories = [
+                ExtensionSourceDirectory(path=str(pdf_root), selected=True, state=ExtensionDirectoryState.ENABLED)
+            ]
+            ExtensionRegistry().save(paths, state)
+
+            svc_kw = PdfExtensionService(kw_cfg, paths, probe_vector_runtime=False)
+            try:
+                svc_kw.full_rebuild()
+                new_mtime = pdf_path.stat().st_mtime + 15.0
+                os.utime(pdf_path, (new_mtime, new_mtime))
+                with patch('omniclip_rag.extensions.service._parse_pdf_file') as parse_mock:
+                    rep_skip = svc_kw.scan_once()
+                parse_mock.assert_not_called()
+                self.assertEqual(rep_skip.unchanged_skipped_files, 1)
+                self.assertEqual(rep_skip.parsed_files, 0)
+                self.assertEqual(rep_skip.reencoded_chunks, 0)
+                self.assertAlmostEqual(svc_kw.store.fetch_file_manifest()[str(pdf_path.resolve())][0], new_mtime, delta=0.5)
+
+                # Real edit parses and updates text
+                write_text_pdf(pdf_path, ['Pdf dedup modified v2'])
+                rep_edit = svc_kw.scan_once()
+                self.assertEqual(rep_edit.unchanged_skipped_files, 0)
+                self.assertEqual(rep_edit.parsed_files, 1)
+                self.assertTrue(svc_kw.store.search_candidates('modified v2', 5))
+            finally:
+                svc_kw.close()
+
+            # 2) Vector-enabled index with safety guards
+            vec_root = root / 'pdfs_vec'
+            vec_root.mkdir()
+            vec_pdf = vec_root / 'vec.pdf'
+            write_text_pdf(vec_pdf, ['Vector pdf initial v1'])
+            vec_paths = ensure_data_paths(str(root / 'data_vec'), str(vault))
+            vec_cfg = AppConfig(vault_path=str(vault), data_root=str(vec_paths.global_root), vector_backend='lancedb', reranker_enabled=False)
+            vec_state = ExtensionRegistryState()
+            vec_state.pdf_config.enabled = True
+            vec_state.pdf_config.source_directories = [
+                ExtensionSourceDirectory(path=str(vec_root), selected=True, state=ExtensionDirectoryState.ENABLED)
+            ]
+            ExtensionRegistry().save(vec_paths, vec_state)
+
+            fake_vec = _FakeProgressVectorIndex()
+            fake_vec.status = lambda: {'backend': 'lancedb', 'table_ready': True, 'runtime_ready': True}
+            svc_vec = PdfExtensionService(vec_cfg, vec_paths, probe_vector_runtime=False)
+            svc_vec._vector_enabled = True
+            svc_vec.vector_index = fake_vec
+            try:
+                svc_vec.full_rebuild()
+                fake_vec.upsert_doc_counts.clear()
+                fake_vec.deleted_batches.clear()
+
+                bumped = vec_pdf.stat().st_mtime + 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service._parse_pdf_file') as parse_mock:
+                    rep_vec_skip = svc_vec.scan_once()
+                parse_mock.assert_not_called()
+                self.assertEqual(rep_vec_skip.unchanged_skipped_files, 1)
+                self.assertEqual(rep_vec_skip.reencoded_chunks, 0)
+                self.assertEqual(fake_vec.upsert_doc_counts, [])
+                self.assertEqual(fake_vec.deleted_batches, [])
+
+                # Real edit re-parses and re-upserts vectors
+                write_text_pdf(vec_pdf, ['Vector pdf changed v2'])
+                rep_vec_edit = svc_vec.scan_once()
+                self.assertEqual(rep_vec_edit.parsed_files, 1)
+                self.assertGreater(rep_vec_edit.reencoded_chunks, 0)
+                self.assertTrue(fake_vec.upsert_doc_counts)
+
+                # Guard A: Old index lacking index_signature.json MUST re-parse
+                sig_file = svc_vec.extension_paths.state_dir / 'index_signature.json'
+                sig_file.unlink()
+                bumped += 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                rep_old = svc_vec.scan_once()
+                self.assertEqual(rep_old.unchanged_skipped_files, 0)
+                self.assertEqual(rep_old.parsed_files, 1)
+                self.assertTrue(sig_file.exists())
+
+                # Guard B: Incomplete chunk (empty rendered_text) MUST re-parse
+                svc_vec.store.connection.execute('UPDATE chunks SET rendered_text = ""')
+                svc_vec.store.connection.commit()
+                bumped += 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                rep_incomplete = svc_vec.scan_once()
+                self.assertEqual(rep_incomplete.unchanged_skipped_files, 0)
+                self.assertEqual(rep_incomplete.parsed_files, 1)
+
+                # Guard C: Missing vectors (table_ready == False) MUST re-parse
+                fake_vec.upsert_doc_counts.clear()
+                fake_vec.status = lambda: {'backend': 'lancedb', 'table_ready': False, 'runtime_ready': True}
+                bumped += 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                rep_missing_vec = svc_vec.scan_once()
+                self.assertEqual(rep_missing_vec.unchanged_skipped_files, 0)
+                self.assertEqual(rep_missing_vec.parsed_files, 1)
+                self.assertTrue(fake_vec.upsert_doc_counts)
+                fake_vec.status = lambda: {'backend': 'lancedb', 'table_ready': True, 'runtime_ready': True}
+                bumped += 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                svc_vec.scan_once()
+
+                # Guard D: Parser settings changed MUST re-parse
+                bumped += 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service._pdf_parse_settings_signature', return_value='{"changed":true}'):
+                    rep_settings = svc_vec.scan_once()
+                self.assertEqual(rep_settings.unchanged_skipped_files, 0)
+                self.assertEqual(rep_settings.parsed_files, 1)
+
+                # Guard E: Table is ready, but target file's vector chunk is missing -> MUST NOT skip and MUST restore
+                target_chunk_id = svc_vec.store.get_chunk_ids_for_paths([str(vec_pdf.resolve())])[0]
+                fake_vec.stored_chunk_ids.discard(target_chunk_id)
+                fake_vec.stored_chunk_ids.add('other-pdf-chunk-present')
+                fake_vec.upsert_doc_counts.clear()
+                bumped += 10.0
+                os.utime(vec_pdf, (bumped, bumped))
+                rep_per_file_missing = svc_vec.scan_once()
+                self.assertEqual(rep_per_file_missing.unchanged_skipped_files, 0)
+                self.assertEqual(rep_per_file_missing.parsed_files, 1)
+                self.assertGreater(rep_per_file_missing.reencoded_chunks, 0)
+                self.assertIn(target_chunk_id, fake_vec.stored_chunk_ids)
+            finally:
+                svc_vec.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -68,6 +68,8 @@ class VectorIndex(Protocol):
 
     def delete(self, chunk_ids: list[str]) -> None: ...
 
+    def existing_chunk_ids(self, chunk_ids: Iterable[str]) -> set[str]: ...
+
     def search(self, query_text: str, limit: int) -> list["_VectorCandidate"]: ...
 
     def warmup(self) -> dict[str, object]: ...
@@ -299,6 +301,10 @@ class NullVectorIndex:
     def delete(self, chunk_ids: list[str]) -> None:
         return None
 
+    def existing_chunk_ids(self, chunk_ids: Iterable[str]) -> set[str]:
+        del chunk_ids
+        return set()
+
     def search(self, query_text: str, limit: int) -> list[_VectorCandidate]:
         return []
 
@@ -364,6 +370,10 @@ class MissingRuntimeVectorIndex:
 
     def delete(self, chunk_ids: list[str]) -> None:
         self._raise_runtime()
+
+    def existing_chunk_ids(self, chunk_ids: Iterable[str]) -> set[str]:
+        del chunk_ids
+        return set()
 
     def search(self, query_text: str, limit: int) -> list[_VectorCandidate]:
         return []
@@ -1278,6 +1288,26 @@ class LanceDbVectorIndex:
                 continue
             quoted = ", ".join(f"'{self._escape(value)}'" for value in batch)
             table.delete(f"chunk_id IN ({quoted})")
+
+    def existing_chunk_ids(self, chunk_ids: Iterable[str]) -> set[str]:
+        targets = sorted({str(item).strip() for item in chunk_ids if str(item).strip()})
+        if not targets or not self._table_exists():
+            return set()
+        found: set[str] = set()
+        try:
+            table = self._table()
+            batch_size = max(int(self.config.vector_batch_size or 16) * 16, 256)
+            for start in range(0, len(targets), batch_size):
+                batch = targets[start : start + batch_size]
+                quoted = ", ".join(f"'{self._escape(value)}'" for value in batch)
+                rows = table.search().where(f"chunk_id IN ({quoted})").select(["chunk_id"]).limit(len(batch)).to_list()
+                for row in rows:
+                    cid = str(row.get("chunk_id") or "").strip()
+                    if cid:
+                        found.add(cid)
+        except Exception:
+            return set()
+        return found
 
     def search(self, query_text: str, limit: int) -> list[_VectorCandidate]:
         if not query_text.strip() or not self._table_exists():

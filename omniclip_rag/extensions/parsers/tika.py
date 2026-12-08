@@ -75,11 +75,27 @@ def build_tika_suffix_matcher(enabled_formats: Iterable[str]) -> dict[str, list[
     return buckets
 
 
-def parse_tika_file(source_root: Path, absolute_path: Path, parsed_content: TikaParsedContent, *, format_id: str) -> ParsedFile:
+def _sha1_file(path: Path) -> str:
+    digest = hashlib.sha1()
+    with path.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_tika_file(
+    source_root: Path,
+    absolute_path: Path,
+    parsed_content: TikaParsedContent,
+    *,
+    format_id: str,
+    source_file_sha1: str | None = None,
+) -> ParsedFile:
     """Convert normalized Tika output into ParsedFile + ChunkRecord rows."""
 
     resolved_path = absolute_path.resolve()
     stat = resolved_path.stat()
+    resolved_source_sha1 = _sha1_file(resolved_path) if source_file_sha1 is None else str(source_file_sha1 or '')
     relative_path = str(resolved_path)
     title = resolved_path.name
     normalized = normalize_tika_content(
@@ -103,6 +119,7 @@ def parse_tika_file(source_root: Path, absolute_path: Path, parsed_content: Tika
         kind='tika',
         page_properties={
             'format_id': format_id,
+            'source_file_sha1': resolved_source_sha1,
             'tika_strategy': parsed_content.strategy,
             'tika_content_type': parsed_content.content_type,
         },

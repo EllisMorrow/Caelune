@@ -190,9 +190,75 @@ class WatchReindexSubprocessTests(unittest.TestCase):
             self.assertEqual(payload['skipped_unchanged_count'], 1)
             self.assertEqual(payload['reencoded_chunks'], 0)
             timings = payload['timings']
-            for key in ('parse_seconds', 'sqlite_seconds', 'render_seconds', 'vector_seconds', 'repair_seconds', 'total_seconds'):
+            for key in ('parse_seconds', 'sqlite_seconds', 'render_seconds', 'runtime_check_seconds', 'vector_seconds', 'repair_seconds', 'total_seconds'):
                 self.assertIn(key, timings)
                 self.assertGreaterEqual(float(timings[key]), 0.0)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_worker_skips_runtime_check_on_pure_skip_and_keeps_repair_journal_on_runtime_error(self) -> None:
+        import os
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-watch-runtime-check-test-'))
+        try:
+            vault = root / 'vault'
+            vault.mkdir()
+            target = vault / 'page.md'
+            target.write_text('- stable line\n', encoding='utf-8')
+            paths = ensure_data_paths(str(root / 'data'), str(vault))
+            build_config = AppConfig(
+                vault_path=str(vault),
+                data_root=str(paths.global_root),
+                vector_backend='disabled',
+                reranker_enabled=False,
+            )
+            config = AppConfig(
+                vault_path=str(vault),
+                data_root=str(paths.global_root),
+                vector_backend='lancedb',
+                reranker_enabled=False,
+            )
+            service = OmniClipService(build_config, paths)
+            try:
+                service.rebuild_index()
+            finally:
+                service.close()
+
+            bumped = target.stat().st_mtime + 10.0
+            os.utime(target, (bumped, bumped))
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value='should-not-run') as rt_skip:
+                skip_payload = execute_watch_reindex_request(
+                    {
+                        'config': config_to_payload(config),
+                        'changed': ['page.md'],
+                        'deleted': [],
+                    }
+                )
+            rt_skip.assert_not_called()
+            self.assertEqual(skip_payload['skipped_unchanged_count'], 1)
+            self.assertEqual(skip_payload['timings']['runtime_check_seconds'], 0.0)
+
+            service = OmniClipService(config, paths)
+            try:
+                service._update_watch_state(add_vector_chunk_ids=['stale-chunk-1'])
+            finally:
+                service.close()
+
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value='runtime broken') as rt_repair:
+                repair_fail_payload = execute_watch_reindex_request(
+                    {
+                        'config': config_to_payload(config),
+                        'changed': [],
+                        'deleted': [],
+                    }
+                )
+            rt_repair.assert_called_once()
+            self.assertEqual(repair_fail_payload['events'][0]['kind'], 'repair_retry')
+            service = OmniClipService(config, paths)
+            try:
+                self.assertIn('stale-chunk-1', (service._read_watch_state() or {}).get('dirty_vector_chunk_ids', []))
+            finally:
+                service.close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

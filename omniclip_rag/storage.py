@@ -742,17 +742,25 @@ class MetadataStore:
             placeholders = ",".join("?" for _ in batch)
             file_rows = self.connection.execute(
                 f"""
-                SELECT source_path, content_hash, mtime, size
+                SELECT source_path, page_properties_json, content_hash, mtime, size
                 FROM files
                 WHERE source_path IN ({placeholders})
                 """,
                 batch,
             ).fetchall()
             for row in file_rows:
+                raw_props = str(row["page_properties_json"] or "").strip()
+                try:
+                    parsed_props = json.loads(raw_props) if raw_props else {}
+                except Exception:
+                    parsed_props = {}
+                if not isinstance(parsed_props, dict):
+                    parsed_props = {}
                 result[row["source_path"]] = {
                     "content_hash": str(row["content_hash"] or ""),
                     "mtime": float(row["mtime"]),
                     "size": int(row["size"]),
+                    "page_properties": parsed_props,
                     "chunks": [],
                 }
             chunk_rows = self.connection.execute(

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## V0.5.10 - 2026-12-08
+
+### Added
+
+- Added `runtime_check_seconds` timing to incremental Markdown watch reindex reports and subprocess telemetry, and added `unchanged_skipped_files`, `parsed_files`, and `reencoded_chunks` counters to `PdfBuildReport` and `TikaBuildReport`.
+- Recorded `source_file_sha1` inside Tika's `files.page_properties_json` and added per-pipeline `index_signature.json` compatibility markers alongside `LanceDbVectorIndex.existing_chunk_ids` per-file vector presence verification.
+
+### Performance
+
+- Deferred `_ensure_vector_runtime_ready()` in `OmniClipService.reindex_paths()` until after change detection and cross-file dependency resolution so pure-skip watch batches with unchanged content do not load or probe the Torch/LanceDB runtime.
+- Added conditional pre-parse SHA-1 deduplication to `PdfExtensionService.scan_once` and `TikaExtensionService.scan_once`, skipping parser invocation, SQLite chunk rewrites, and vector re-encoding when file bytes are unchanged, parser/vector settings match, and stored text/vector chunks are verified complete (checking SQLite completeness for keyword-only libraries and per-chunk vector existence for vector-enabled libraries).
+
+### Fixed
+
+- Disabled `FILE_NOTIFY_CHANGE_LAST_ACCESS` (`0x20`) on Windows `watchdog` `ReadDirectoryChangesW` watchers so read-only file scans during offline reconciliation no longer re-queue read files as `modified` events while keeping normal writes, same-length/preserved-mtime overwrites, deletions, and renames intact.
+- Hardened Tika incremental hashing against mid-extraction file replacement by checking SHA-1 before and after `parse_file_with_tika` and refusing to attach a newer file fingerprint to previously extracted content.
+
+### Compatibility
+
+- Existing Markdown, PDF, and Tika indexes, Runtime components, configuration files, MCP tool IDs, and CLI flags remain compatible; older PDF and Tika indexes lacking compatibility markers or `source_file_sha1` automatically backfill on their first incremental scan without requiring a full rebuild.
+- Updated package, Windows, MCP, MCPB, and Registry metadata to `0.5.10`.
+
 ## V0.5.9 - 2026-12-08
 
 ### Added

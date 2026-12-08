@@ -112,6 +112,11 @@ def execute_watch_reindex_request(request: dict[str, object]) -> dict[str, objec
             'parse_seconds': round(float(raw_timings.get('parse_seconds', 0.0) or 0.0), 4),
             'sqlite_seconds': round(float(raw_timings.get('sqlite_seconds', 0.0) or 0.0), 4),
             'render_seconds': round(float(raw_timings.get('render_seconds', 0.0) or 0.0), 4),
+            'runtime_check_seconds': round(
+                float(raw_timings.get('runtime_check_seconds', 0.0) or 0.0)
+                + float(getattr(service, '_last_repair_runtime_check_seconds', 0.0) or 0.0),
+                4,
+            ),
             'vector_seconds': round(float(raw_timings.get('vector_seconds', 0.0) or 0.0), 4),
             'repair_seconds': round(repair_seconds, 4),
             'total_seconds': round(time.perf_counter() - total_started_at, 4),

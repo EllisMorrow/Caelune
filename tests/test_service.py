@@ -1940,7 +1940,7 @@ class ServiceTests(unittest.TestCase):
             manifest_mtime, _manifest_size = service.store.fetch_file_manifest()['alpha.md']
             self.assertAlmostEqual(manifest_mtime, new_mtime, delta=0.5)
             self.assertIn('timings', stats)
-            for key in ('parse_seconds', 'sqlite_seconds', 'render_seconds', 'vector_seconds', 'total_seconds'):
+            for key in ('parse_seconds', 'sqlite_seconds', 'render_seconds', 'runtime_check_seconds', 'vector_seconds', 'total_seconds'):
                 self.assertIn(key, stats['timings'])
 
             # Real edit + delete + rename still index normally.
@@ -2031,5 +2031,144 @@ class ServiceTests(unittest.TestCase):
             service.close()
             shutdown_logging()
             shutil.rmtree(root, ignore_errors=True)
+
+    def test_reindex_paths_defers_runtime_check_on_pure_skip_and_recovers_failed_vector_sync(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-watch-runtime-defer-'))
+        vault_copy = root / 'vault'
+        data_root = root / 'data'
+        vault_copy.mkdir(parents=True, exist_ok=True)
+
+        class _SpyVectorIndex(_StubVectorIndex):
+            def __init__(self) -> None:
+                super().__init__()
+                self.upsert_calls: list[list[str]] = []
+                self.delete_calls: list[list[str]] = []
+
+            def upsert(self, documents, *, cancel_event=None, **kwargs) -> None:
+                self.upsert_calls.append([str(item.get('source_path') or '') for item in documents])
+
+            def delete(self, chunk_ids: list[str]) -> None:
+                self.delete_calls.append(list(chunk_ids))
+
+        note = vault_copy / 'alpha.md'
+        note.write_text('- 初始条目\n', encoding='utf-8')
+        data_paths = ensure_data_paths(str(data_root))
+        config = AppConfig(
+            vault_path=str(vault_copy),
+            data_root=str(data_paths.global_root),
+            vector_backend='lancedb',
+            reranker_enabled=False,
+        )
+        service = OmniClipService(config, data_paths)
+        spy_vector = _SpyVectorIndex()
+        service.vector_index = spy_vector
+        try:
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value=None):
+                service.rebuild_index()
+            spy_vector.upsert_calls.clear()
+            spy_vector.delete_calls.clear()
+
+            # 1) Pure-skip batch (mtime changed, content unchanged) must NOT run runtime check.
+            bumped = note.stat().st_mtime + 15.0
+            os.utime(note, (bumped, bumped))
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value='should-not-be-called') as rt_skip:
+                skip_stats = service.reindex_paths(['alpha.md'], [])
+            rt_skip.assert_not_called()
+            self.assertEqual(skip_stats['skipped_unchanged'], ['alpha.md'])
+            self.assertEqual(skip_stats['timings']['runtime_check_seconds'], 0.0)
+
+            # 2) Real edit MUST run runtime check; if runtime fails, Markdown/FTS still updates and journal stays dirty.
+            note.write_text('- 运行时失败但正文先入库\n', encoding='utf-8')
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value='runtime unavailable') as rt_fail:
+                fail_stats = service.reindex_paths(['alpha.md'], [])
+            rt_fail.assert_called_once()
+            self.assertEqual(fail_stats['vector_dirty'], 1)
+            self.assertEqual(fail_stats['vector_error'], 'runtime unavailable')
+            self.assertGreaterEqual(float(fail_stats['timings']['runtime_check_seconds']), 0.0)
+            self.assertTrue(service.store.search_candidates('正文先入库', 5))
+            self.assertIn('alpha.md', (service._read_watch_state() or {}).get('dirty_vector_paths', []))
+
+            # 3) Recovery via _repair_watch_state once runtime becomes healthy checks runtime, upserts, and clears journal.
+            snapshot = {'alpha.md': (note.stat().st_mtime, note.stat().st_size)}
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value=None) as rt_recover:
+                events = service._repair_watch_state(snapshot)
+            rt_recover.assert_called_once()
+            self.assertTrue(events)
+            self.assertIn(['alpha.md'], spy_vector.upsert_calls)
+            self.assertEqual((service._read_watch_state() or {}).get('dirty_vector_paths', []), [])
+
+            # 4) Deletion MUST also run runtime check and delete previous vector chunks.
+            spy_vector.delete_calls.clear()
+            note.unlink()
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value=None) as rt_del:
+                del_stats = service.reindex_paths([], ['alpha.md'])
+            rt_del.assert_called_once()
+            self.assertTrue(spy_vector.delete_calls)
+            self.assertGreaterEqual(float(del_stats['timings']['runtime_check_seconds']), 0.0)
+        finally:
+            service.close()
+            shutdown_logging()
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_watch_with_watchdog_ignores_read_only_last_access_but_captures_real_edits_deletes_and_renames(self) -> None:
+        import tempfile
+        from watchdog.observers import Observer
+        from omniclip_rag.parser import parse_markdown_file
+        from omniclip_rag.service import _VaultEventHandler
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-watchdog-lastaccess-'))
+        try:
+            vault = root / 'vault'
+            vault.mkdir()
+            old_ts = time.time() - 7200
+            for idx in range(16):
+                p = vault / f'note_{idx:02d}.md'
+                p.write_text(f'- note {idx:02d} text\n', encoding='utf-8')
+                os.utime(p, (old_ts, old_ts))
+
+            data_paths = ensure_data_paths(str(root / 'data'), str(vault))
+            config = AppConfig(vault_path=str(vault), data_root=str(data_paths.global_root), vector_backend='disabled', reranker_enabled=False)
+            service = OmniClipService(config, data_paths)
+            try:
+                service._disable_windows_last_access_notify()
+                handler = _VaultEventHandler(vault, set())
+                observer = Observer()
+                observer.schedule(handler, str(vault), recursive=True)
+                observer.start()
+                try:
+                    time.sleep(0.3)
+                    handler.pop_due_changes(0.0)
+                    for idx in range(16):
+                        parse_markdown_file(vault, vault / f'note_{idx:02d}.md')
+                    time.sleep(0.5)
+                    read_changed, read_deleted = handler.pop_due_changes(0.0)
+                    self.assertEqual(read_changed, [])
+                    self.assertEqual(read_deleted, [])
+
+                    # Real edit, same-length overwrite preserving mtime, delete, and rename must all be captured.
+                    (vault / 'note_00.md').write_text('- note 00 edited\n', encoding='utf-8')
+                    same_len = vault / 'note_01.md'
+                    prev_stat = same_len.stat()
+                    same_len.write_text('- note XX text\n', encoding='utf-8')
+                    os.utime(same_len, (prev_stat.st_atime, prev_stat.st_mtime))
+                    (vault / 'note_02.md').unlink()
+                    (vault / 'note_03.md').rename(vault / 'note_03_renamed.md')
+
+                    time.sleep(0.5)
+                    real_changed, real_deleted = handler.pop_due_changes(0.0)
+                    self.assertEqual(set(real_changed), {'note_00.md', 'note_01.md', 'note_03_renamed.md'})
+                    self.assertEqual(set(real_deleted), {'note_02.md', 'note_03.md'})
+                finally:
+                    observer.stop()
+                    observer.join(timeout=2.0)
+            finally:
+                service.close()
+                shutdown_logging()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

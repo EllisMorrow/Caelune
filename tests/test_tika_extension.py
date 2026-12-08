@@ -1,3 +1,4 @@
+import os
 import shutil
 import time
 import threading
@@ -58,11 +59,13 @@ class _FakeProgressVectorIndex:
         self.rebuild_doc_counts: list[int] = []
         self.upsert_doc_counts: list[int] = []
         self.deleted_batches: list[list[str]] = []
+        self.stored_chunk_ids: set[str] = set()
 
     def rebuild(self, documents, *, total=None, on_progress=None, pause_event=None, cancel_event=None, progress_offset=0, reset_index=True):
         del total, pause_event, progress_offset, reset_index
         docs = list(documents)
         self.rebuild_doc_counts.append(len(docs))
+        self.stored_chunk_ids = {str(doc.get('chunk_id') or '') for doc in docs if str(doc.get('chunk_id') or '')}
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError('cancelled')
         if on_progress is not None and docs:
@@ -72,6 +75,7 @@ class _FakeProgressVectorIndex:
         del pause_event
         docs = list(documents)
         self.upsert_doc_counts.append(len(docs))
+        self.stored_chunk_ids.update(str(doc.get('chunk_id') or '') for doc in docs if str(doc.get('chunk_id') or ''))
         if not docs:
             return
         halfway = max(len(docs) // 2, 1)
@@ -83,7 +87,12 @@ class _FakeProgressVectorIndex:
             on_progress({'current': len(docs), 'total': len(docs), 'written_count': len(docs), 'eta_seconds': 0})
 
     def delete(self, chunk_ids):
-        self.deleted_batches.append(list(chunk_ids))
+        batch = list(chunk_ids)
+        self.deleted_batches.append(batch)
+        self.stored_chunk_ids.difference_update(batch)
+
+    def existing_chunk_ids(self, chunk_ids):
+        return {str(cid) for cid in chunk_ids if str(cid) in self.stored_chunk_ids}
 
     def search(self, query_text, limit):
         del query_text, limit
@@ -831,6 +840,297 @@ def build_oversized_tika_parsed_file(source_root: Path, absolute_path: Path, *, 
         mtime=float(stat.st_mtime),
         size=int(stat.st_size),
     )
+
+
+class TikaIncrementalDedupTests(unittest.TestCase):
+    def _write_tika_state(self, root: Path, *, vector_backend: str = 'disabled') -> tuple[Path, Path, AppConfig, object]:
+        vault = root / 'vault'
+        vault.mkdir(parents=True, exist_ok=True)
+        src_root = root / 'tika_src'
+        src_root.mkdir(parents=True, exist_ok=True)
+        paths = ensure_data_paths(str(root / f'data_{vector_backend}'), str(vault))
+        cfg = AppConfig(vault_path=str(vault), data_root=str(paths.global_root), vector_backend=vector_backend, reranker_enabled=False)
+        state = ExtensionRegistryState()
+        state.tika_config.enabled = True
+        state.tika_config.source_directories = [
+            ExtensionSourceDirectory(path=str(src_root), selected=True, state=ExtensionDirectoryState.ENABLED)
+        ]
+        for item in state.tika_config.selected_formats:
+            item.enabled = item.format_id == 'html'
+        ExtensionRegistry().save(paths, state)
+        return vault, src_root, cfg, paths
+
+    def _dynamic_tika_parse(self, file_path: Path, *, port: int = 9998, timeout: float = 60.0) -> TikaParsedContent:
+        del port, timeout
+        body = Path(file_path).read_text(encoding='utf-8')
+        return TikaParsedContent(content=body, content_type='text/html', strategy='text_plain', metadata=None)
+
+    def test_tika_scan_once_skips_unchanged_and_backfills_old_indexes_with_safety_guards(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-tika-dedup-'))
+        try:
+            # 1) Keyword-only index (vector_backend='disabled')
+            _vault, src_kw, cfg_kw, paths_kw = self._write_tika_state(root / 'kw', vector_backend='disabled')
+            html_kw = src_kw / 'guide.html'
+            html_kw.write_text('Tika keyword initial v1', encoding='utf-8')
+            svc_kw = TikaExtensionService(cfg_kw, paths_kw, runtime_manager=_FakeTikaRuntimeManager(), probe_vector_runtime=False)
+            try:
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    svc_kw.full_rebuild()
+                new_mtime = html_kw.stat().st_mtime + 15.0
+                os.utime(html_kw, (new_mtime, new_mtime))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika') as parse_mock:
+                    rep_skip = svc_kw.scan_once()
+                parse_mock.assert_not_called()
+                self.assertEqual(rep_skip.unchanged_skipped_files, 1)
+                self.assertEqual(rep_skip.parsed_files, 0)
+                self.assertEqual(rep_skip.reencoded_chunks, 0)
+                self.assertAlmostEqual(svc_kw.store.fetch_file_manifest()[str(html_kw.resolve())][0], new_mtime, delta=0.5)
+
+                html_kw.write_text('Tika keyword updated v2', encoding='utf-8')
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    rep_edit = svc_kw.scan_once()
+                self.assertEqual(rep_edit.unchanged_skipped_files, 0)
+                self.assertEqual(rep_edit.parsed_files, 1)
+                self.assertTrue(svc_kw.store.search_candidates('updated v2', 5))
+            finally:
+                svc_kw.close()
+
+            # 2) Vector-enabled index, legacy missing source_file_sha1 backfill, incomplete chunks, missing vectors, settings change
+            _vault2, src_vec, cfg_vec, paths_vec = self._write_tika_state(root / 'vec', vector_backend='lancedb')
+            html_vec = src_vec / 'vec.html'
+            html_vec.write_text('Tika vector initial v1', encoding='utf-8')
+            fake_vec = _FakeProgressVectorIndex()
+            fake_vec.status = lambda: {'backend': 'lancedb', 'table_ready': True, 'runtime_ready': True}
+            svc_vec = TikaExtensionService(cfg_vec, paths_vec, runtime_manager=_FakeTikaRuntimeManager(), probe_vector_runtime=False)
+            svc_vec._vector_enabled = True
+            svc_vec.vector_index = fake_vec
+            try:
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    svc_vec.full_rebuild()
+                fake_vec.upsert_doc_counts.clear()
+                fake_vec.deleted_batches.clear()
+
+                bumped = html_vec.stat().st_mtime + 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika') as parse_mock:
+                    rep_vec_skip = svc_vec.scan_once()
+                parse_mock.assert_not_called()
+                self.assertEqual(rep_vec_skip.unchanged_skipped_files, 1)
+                self.assertEqual(rep_vec_skip.reencoded_chunks, 0)
+                self.assertEqual(fake_vec.upsert_doc_counts, [])
+                self.assertEqual(fake_vec.deleted_batches, [])
+
+                # Real edit re-parses and upserts vectors
+                html_vec.write_text('Tika vector edited v2', encoding='utf-8')
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    rep_vec_edit = svc_vec.scan_once()
+                self.assertEqual(rep_vec_edit.parsed_files, 1)
+                self.assertGreater(rep_vec_edit.reencoded_chunks, 0)
+                self.assertTrue(fake_vec.upsert_doc_counts)
+
+                # Legacy index lacking source_file_sha1 in page_properties_json:
+                # first scan parses + backfills source_file_sha1, subsequent mtime-only scan skips without full rebuild.
+                resolved_vec = str(html_vec.resolve())
+                old_props = dict(svc_vec.store.fetch_file_index_state([resolved_vec])[resolved_vec]['page_properties'])
+                old_props.pop('source_file_sha1', None)
+                svc_vec.store.connection.execute(
+                    'UPDATE files SET page_properties_json = ? WHERE source_path = ?',
+                    (json.dumps(old_props, ensure_ascii=False), resolved_vec),
+                )
+                svc_vec.store.connection.commit()
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse) as parse_backfill:
+                    rep_backfill = svc_vec.scan_once()
+                parse_backfill.assert_called_once()
+                self.assertEqual(rep_backfill.unchanged_skipped_files, 0)
+                self.assertEqual(rep_backfill.parsed_files, 1)
+                self.assertTrue(svc_vec.store.fetch_file_index_state([resolved_vec])[resolved_vec]['page_properties'].get('source_file_sha1'))
+
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika') as parse_after_backfill:
+                    rep_after_backfill = svc_vec.scan_once()
+                parse_after_backfill.assert_not_called()
+                self.assertEqual(rep_after_backfill.unchanged_skipped_files, 1)
+
+                # Incomplete chunk guard
+                svc_vec.store.connection.execute('UPDATE chunks SET rendered_text = ""')
+                svc_vec.store.connection.commit()
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    rep_inc = svc_vec.scan_once()
+                self.assertEqual(rep_inc.unchanged_skipped_files, 0)
+                self.assertEqual(rep_inc.parsed_files, 1)
+
+                # Missing vectors guard
+                fake_vec.upsert_doc_counts.clear()
+                fake_vec.status = lambda: {'backend': 'lancedb', 'table_ready': False, 'runtime_ready': True}
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    rep_mvec = svc_vec.scan_once()
+                self.assertEqual(rep_mvec.unchanged_skipped_files, 0)
+                self.assertEqual(rep_mvec.parsed_files, 1)
+                self.assertTrue(fake_vec.upsert_doc_counts)
+                fake_vec.status = lambda: {'backend': 'lancedb', 'table_ready': True, 'runtime_ready': True}
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    svc_vec.scan_once()
+
+                # Parser settings change guard
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service._tika_parse_settings_signature', return_value='{"changed":true}'), \
+                     patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    rep_cfg = svc_vec.scan_once()
+                self.assertEqual(rep_cfg.unchanged_skipped_files, 0)
+                self.assertEqual(rep_cfg.parsed_files, 1)
+
+                # Per-file missing vector while table_ready == True guard
+                target_chunk_id = svc_vec.store.get_chunk_ids_for_paths([str(html_vec.resolve())])[0]
+                fake_vec.stored_chunk_ids.discard(target_chunk_id)
+                fake_vec.stored_chunk_ids.add('other-tika-chunk-present')
+                fake_vec.upsert_doc_counts.clear()
+                bumped += 10.0
+                os.utime(html_vec, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    rep_per_file = svc_vec.scan_once()
+                self.assertEqual(rep_per_file.unchanged_skipped_files, 0)
+                self.assertEqual(rep_per_file.parsed_files, 1)
+                self.assertGreater(rep_per_file.reencoded_chunks, 0)
+                self.assertIn(target_chunk_id, fake_vec.stored_chunk_ids)
+            finally:
+                svc_vec.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_tika_scan_once_does_not_record_new_fingerprint_when_file_replaced_mid_parse(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-tika-toctou-'))
+        try:
+            _vault, src_root, cfg, paths = self._write_tika_state(root, vector_backend='disabled')
+            target = src_root / 'sync_race.html'
+            target.write_text('Tika initial v0', encoding='utf-8')
+            svc = TikaExtensionService(cfg, paths, runtime_manager=_FakeTikaRuntimeManager(), probe_vector_runtime=False)
+            try:
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    svc.full_rebuild()
+
+                target.write_text('Tika stale v1 content', encoding='utf-8')
+                replaced_called = {'done': False}
+
+                def race_during_tika_parse(file_path: Path, *, port: int = 9998, timeout: float = 60.0) -> TikaParsedContent:
+                    del port, timeout
+                    old_text = Path(file_path).read_text(encoding='utf-8')
+                    if not replaced_called['done']:
+                        replaced_called['done'] = True
+                        # Simulate sync tool replacing file on disk mid-extraction (even preserving byte length/mtime or bumping mtime)
+                        Path(file_path).write_text('Tika NEW   v2 content', encoding='utf-8')
+                    return TikaParsedContent(content=old_text, content_type='text/html', strategy='text_plain', metadata=None)
+
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=race_during_tika_parse):
+                    rep_race = svc.scan_once()
+                self.assertEqual(rep_race.parsed_files, 1)
+                resolved = str(target.resolve())
+                stored_after_race = svc.store.fetch_file_index_state([resolved])[resolved]
+                self.assertEqual(stored_after_race['page_properties'].get('source_file_sha1'), '')
+                self.assertTrue(svc.store.search_candidates('stale v1', 5))
+
+                # Next scan_once MUST NOT skip; it must re-parse and index v2 with valid fingerprint
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse) as reparse_mock:
+                    rep_recover = svc.scan_once()
+                reparse_mock.assert_called_once()
+                self.assertEqual(rep_recover.unchanged_skipped_files, 0)
+                self.assertEqual(rep_recover.parsed_files, 1)
+                self.assertTrue(svc.store.search_candidates('NEW v2 content', 5))
+                self.assertTrue(svc.store.fetch_file_index_state([resolved])[resolved]['page_properties'].get('source_file_sha1'))
+
+                # Subsequent mtime-only scan now skips cleanly
+                bumped = target.stat().st_mtime + 10.0
+                os.utime(target, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika') as skip_mock:
+                    rep_skip = svc.scan_once()
+                skip_mock.assert_not_called()
+                self.assertEqual(rep_skip.unchanged_skipped_files, 1)
+            finally:
+                svc.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_tika_scan_once_retries_mid_parse_replacement_even_with_identical_size_and_mtime(self) -> None:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix='omniclip-tika-same-stat-race-'))
+        try:
+            _vault, src_root, cfg, paths = self._write_tika_state(root, vector_backend='disabled')
+            target = src_root / 'sync_exact_stat.html'
+            target.write_text('Tika initial v0', encoding='utf-8')
+            svc = TikaExtensionService(cfg, paths, runtime_manager=_FakeTikaRuntimeManager(), probe_vector_runtime=False)
+            try:
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse):
+                    svc.full_rebuild()
+
+                old_body = 'Tika stale v1 content'
+                new_body = 'Tika fresh v2 content'
+                self.assertEqual(len(old_body.encode('utf-8')), len(new_body.encode('utf-8')))
+                target.write_text(old_body, encoding='utf-8')
+                replaced_called = {'done': False}
+
+                def race_with_identical_size_and_mtime(file_path: Path, *, port: int = 9998, timeout: float = 60.0) -> TikaParsedContent:
+                    del port, timeout
+                    path_obj = Path(file_path)
+                    pre_stat = path_obj.stat()
+                    extracted = path_obj.read_text(encoding='utf-8')
+                    if not replaced_called['done']:
+                        replaced_called['done'] = True
+                        path_obj.write_text(new_body, encoding='utf-8')
+                        os.utime(path_obj, (pre_stat.st_atime, pre_stat.st_mtime))
+                    return TikaParsedContent(content=extracted, content_type='text/html', strategy='text_plain', metadata=None)
+
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=race_with_identical_size_and_mtime):
+                    rep_race = svc.scan_once()
+                self.assertEqual(rep_race.parsed_files, 1)
+
+                resolved = str(target.resolve())
+                stored_after_race = svc.store.fetch_file_index_state([resolved])[resolved]
+                self.assertEqual(stored_after_race['page_properties'].get('source_file_sha1'), '')
+                self.assertEqual(stored_after_race['chunks'][0][3], old_body)
+
+                # Confirm manifest mtime & size match the replaced file identically, yet retry_paths forces re-parse.
+                after_stat = target.stat()
+                manifest_mtime, manifest_size = svc.store.fetch_file_manifest()[resolved]
+                self.assertEqual(manifest_size, int(after_stat.st_size))
+                self.assertAlmostEqual(manifest_mtime, float(after_stat.st_mtime), delta=1e-6)
+                sig_payload = json.loads((svc.extension_paths.state_dir / 'index_signature.json').read_text(encoding='utf-8'))
+                self.assertEqual(sig_payload.get('retry_paths'), [resolved])
+
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._dynamic_tika_parse) as retry_mock:
+                    rep_retry = svc.scan_once()
+                retry_mock.assert_called_once()
+                self.assertEqual(rep_retry.unchanged_skipped_files, 0)
+                self.assertEqual(rep_retry.parsed_files, 1)
+                stored_after_retry = svc.store.fetch_file_index_state([resolved])[resolved]
+                self.assertEqual(stored_after_retry['chunks'][0][3], new_body)
+                self.assertTrue(stored_after_retry['page_properties'].get('source_file_sha1'))
+                sig_after_retry = json.loads((svc.extension_paths.state_dir / 'index_signature.json').read_text(encoding='utf-8'))
+                self.assertNotIn('retry_paths', sig_after_retry)
+
+                bumped = target.stat().st_mtime + 10.0
+                os.utime(target, (bumped, bumped))
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika') as skip_mock:
+                    rep_skip = svc.scan_once()
+                skip_mock.assert_not_called()
+                self.assertEqual(rep_skip.unchanged_skipped_files, 1)
+            finally:
+                svc.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == '__main__':
