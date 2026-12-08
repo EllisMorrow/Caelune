@@ -7,7 +7,7 @@ from typing import Any
 
 _BLOCK_TAGS = {'div', 'p', 'li', 'pre', 'blockquote', 'section', 'article'}
 _HEADING_TAGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
-_SKIP_TAGS = {'script', 'style'}
+_SKIP_TAGS = {'script', 'style', 'noscript', 'nav', 'header', 'footer', 'aside', 'svg', 'button', 'form'}
 _WHITESPACE_RE = re.compile(r'\s+')
 _PARAGRAPH_SPLIT_RE = re.compile(r'(?:\r?\n\s*){2,}')
 
@@ -58,29 +58,32 @@ def normalize_tika_xhtml(xml_content: str) -> list[dict[str, Any]]:
         body = root
     results: list[dict[str, Any]] = []
     heading_stack: list[str] = []
-    for element in body.iter():
+    stack: list[ET.Element] = [body]
+    while stack:
+        element = stack.pop()
         tag = _local_name(element.tag)
         if tag in _SKIP_TAGS:
+            # Skip entire navigation/header/footer/script/style subtrees, not just the outer tag.
             continue
         if tag in _HEADING_TAGS:
             heading_text = _normalize_text(' '.join(element.itertext()))
             if heading_text:
                 heading_stack = [heading_text]
             continue
-        if tag not in _BLOCK_TAGS:
+        if tag in _BLOCK_TAGS and not _has_direct_block_children(element):
+            text = _normalize_text(' '.join(element.itertext()))
+            if text:
+                results.append(
+                    {
+                        'text': text,
+                        'anchor': heading_stack[-1] if heading_stack else '',
+                        'tag': tag,
+                    }
+                )
             continue
-        if _has_direct_block_children(element):
-            continue
-        text = _normalize_text(' '.join(element.itertext()))
-        if not text:
-            continue
-        results.append(
-            {
-                'text': text,
-                'anchor': heading_stack[-1] if heading_stack else '',
-                'tag': tag,
-            }
-        )
+        children = list(element)
+        if children:
+            stack.extend(reversed(children))
     return results
 
 

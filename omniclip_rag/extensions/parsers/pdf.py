@@ -4,6 +4,7 @@ import argparse
 import atexit
 import ctypes
 import ctypes.wintypes
+import gc
 import hashlib
 import hmac
 import json
@@ -14,22 +15,52 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pypdf import PdfReader
 
 from ...models import ChunkRecord, ParsedFile
 from ..normalizers.pdf import normalize_pdf_pages
+from ..runtimes.tika_runtime import read_available_memory_mb
 
 LOGGER = logging.getLogger(__name__)
-MAX_PDF_FILE_BYTES = 200 * 1024 * 1024
-MAX_PDF_PAGES = 5000
+MAX_PDF_FILE_BYTES = 0
+MAX_PDF_PAGES = 0
 MAX_PDF_EXTRACTED_CHARS = 5_000_000
 DEFAULT_PDF_INSPECT_TIMEOUT_SECONDS = 15.0
 DEFAULT_PDF_PARSE_TIMEOUT_SECONDS = 30.0
 DEFAULT_PDF_WORKER_MEMORY_MB = 512
+MIN_PDF_WORKER_MEMORY_MB = 384
+MAX_PDF_WORKER_MEMORY_MB = 4096
+PDF_SYSTEM_MEMORY_RESERVE_MB = 1024
+_PDF_WORKER_MAX_REQUESTS = 32
 _PDF_WORKER_AUTH_ENV = 'OMNICLIP_PDF_WORKER_TOKEN'
+
+_read_available_memory_mb = read_available_memory_mb
+
+
+def _compute_adaptive_pdf_worker_memory_mb(
+    requested_mb: int | None = None,
+    *,
+    available_mb: int | None = None,
+) -> int:
+    """Choose a safe per-worker memory budget adapted to current system headroom."""
+
+    if requested_mb is not None and int(requested_mb) > 0:
+        return max(int(requested_mb), 64)
+    avail = available_mb if available_mb is not None else read_available_memory_mb()
+    if avail is None:
+        return 1024
+    safe_avail = int(avail)
+    budget = min(
+        int(safe_avail * 0.45),
+        max(safe_avail - PDF_SYSTEM_MEMORY_RESERVE_MB, MIN_PDF_WORKER_MEMORY_MB),
+    )
+    clamped = max(MIN_PDF_WORKER_MEMORY_MB, min(MAX_PDF_WORKER_MEMORY_MB, budget))
+    rounded = ((clamped + 64) // 128) * 128
+    return max(MIN_PDF_WORKER_MEMORY_MB, min(MAX_PDF_WORKER_MEMORY_MB, rounded))
 
 
 def _validate_pdf_file_size(pdf_path: Path, max_file_bytes: int) -> int:
@@ -71,6 +102,7 @@ def _extract_pdf_pages_inprocess(
     max_file_bytes: int = MAX_PDF_FILE_BYTES,
     max_pages: int = MAX_PDF_PAGES,
     max_chars: int = MAX_PDF_EXTRACTED_CHARS,
+    on_page_progress: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, object]]:
     _validate_pdf_file_size(absolute_path, max_file_bytes)
     reader = PdfReader(str(absolute_path))
@@ -79,15 +111,32 @@ def _extract_pdf_pages_inprocess(
         raise ValueError(f'PDF page count exceeds limit ({page_count} > {max_pages})')
     pages: list[dict[str, object]] = []
     extracted_chars = 0
+    last_emit_at = time.monotonic()
+    last_emitted_page = 0
+    if on_page_progress is not None and page_count > 0:
+        on_page_progress(0, page_count)
     for index, page in enumerate(reader.pages, start=1):
         text = page.extract_text() or ''
         if max_chars > 0 and extracted_chars + len(text) > max_chars:
             remaining = max(max_chars - extracted_chars, 0)
             if remaining > 0:
                 pages.append({'page_no': index, 'text': text[:remaining]})
+            if on_page_progress is not None:
+                on_page_progress(index, page_count)
             break
         extracted_chars += len(text)
         pages.append({'page_no': index, 'text': text})
+        if on_page_progress is not None:
+            now = time.monotonic()
+            if (
+                index == 1
+                or index == page_count
+                or (index - last_emitted_page) >= 20
+                or (now - last_emit_at) >= 1.5
+            ):
+                on_page_progress(index, page_count)
+                last_emit_at = now
+                last_emitted_page = index
     return pages
 
 
@@ -216,7 +265,7 @@ def _pdf_worker_env(auth_token: str) -> dict[str, str]:
 
 
 class _PdfWorkerClient:
-    """Reusable authenticated loopback worker for PDF parsing with hard timeout and memory caps."""
+    """Reusable authenticated loopback worker for PDF parsing with stall timeout and adaptive memory caps."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -225,52 +274,99 @@ class _PdfWorkerClient:
         self._conn: socket.socket | None = None
         self._conn_file = None
         self._memory_mb: int = 0
+        self._request_count: int = 0
 
     def request(
         self,
         payload: dict[str, object],
         *,
         timeout: float,
-        max_memory_mb: int,
+        max_memory_mb: int | None = None,
+        on_progress: Callable[[dict[str, object]], None] | None = None,
     ) -> object:
         effective_timeout = max(float(timeout or DEFAULT_PDF_PARSE_TIMEOUT_SECONDS), 0.1)
-        effective_memory_mb = max(int(max_memory_mb or DEFAULT_PDF_WORKER_MEMORY_MB), 64)
+        explicit = max_memory_mb is not None and int(max_memory_mb) > 0
+        target_memory_mb = _compute_adaptive_pdf_worker_memory_mb(max_memory_mb)
         with self._lock:
-            self._ensure_worker_locked(max_memory_mb=effective_memory_mb)
-            conn = self._conn
-            conn_file = self._conn_file
-            assert conn is not None and conn_file is not None
-            try:
-                conn.settimeout(effective_timeout)
+            for attempt in range(2):
+                self._ensure_worker_locked(max_memory_mb=target_memory_mb, explicit=explicit)
+                conn = self._conn
+                conn_file = self._conn_file
+                assert conn is not None and conn_file is not None
                 wire = (json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8')
-                conn.sendall(wire)
-                raw_line = conn_file.readline()
-            except (socket.timeout, TimeoutError) as exc:
-                self._terminate_locked()
-                raise TimeoutError(f'PDF parsing timed out after {effective_timeout:.1f}s') from exc
-            except OSError as exc:
-                self._terminate_locked()
-                raise RuntimeError(f'PDF parser worker connection failed: {exc}') from exc
+                try:
+                    conn.settimeout(effective_timeout)
+                    conn.sendall(wire)
+                    response: dict[str, Any] | None = None
+                    while True:
+                        conn.settimeout(effective_timeout)
+                        raw_line = conn_file.readline()
+                        if not raw_line:
+                            break
+                        try:
+                            parsed_line = json.loads(raw_line.decode('utf-8', errors='replace'))
+                        except json.JSONDecodeError as exc:
+                            self._terminate_locked()
+                            raise RuntimeError(f'PDF parser worker returned invalid JSON: {exc}') from exc
+                        if not isinstance(parsed_line, dict):
+                            self._terminate_locked()
+                            raise RuntimeError('PDF parser worker returned unexpected payload.')
+                        if parsed_line.get('event') == 'progress':
+                            if on_progress is not None:
+                                try:
+                                    on_progress(dict(parsed_line))
+                                except Exception:
+                                    pass
+                            continue
+                        response = parsed_line
+                        break
+                except (socket.timeout, TimeoutError) as exc:
+                    self._terminate_locked()
+                    raise TimeoutError(
+                        f'PDF parsing stalled without progress for {effective_timeout:.1f}s'
+                    ) from exc
+                except OSError as exc:
+                    self._terminate_locked()
+                    raise RuntimeError(f'PDF parser worker connection failed: {exc}') from exc
 
-            if not raw_line:
-                self._terminate_locked()
-                raise RuntimeError(
-                    'PDF parser worker exited unexpectedly (possible memory limit or malformed PDF).'
-                )
+                prev_memory_mb = self._memory_mb or target_memory_mb
+                if response is None:
+                    self._terminate_locked()
+                    if attempt == 0 and not explicit:
+                        target_memory_mb = self._next_retry_memory_mb(prev_memory_mb)
+                        continue
+                    raise RuntimeError(
+                        'PDF parser worker exited unexpectedly (possible memory limit or malformed PDF).'
+                    )
 
-            try:
-                response = json.loads(raw_line.decode('utf-8', errors='replace'))
-            except json.JSONDecodeError as exc:
-                self._terminate_locked()
-                raise RuntimeError(f'PDF parser worker returned invalid JSON: {exc}') from exc
+                self._request_count += 1
+                if not bool(response.get('ok')):
+                    error_class = str(response.get('error_class') or 'RuntimeError')
+                    error_message = str(response.get('error_message') or 'PDF parsing failed.')
+                    if error_class == 'MemoryError':
+                        self._terminate_locked()
+                        if attempt == 0 and not explicit:
+                            target_memory_mb = self._next_retry_memory_mb(prev_memory_mb)
+                            continue
+                    if error_class == 'ValueError':
+                        raise ValueError(error_message)
+                    raise RuntimeError(f'{error_class}: {error_message}')
+                return response.get('result')
+        raise RuntimeError('PDF parser worker retry exhausted.')
 
-            if not bool(response.get('ok')):
-                error_class = str(response.get('error_class') or 'RuntimeError')
-                error_message = str(response.get('error_message') or 'PDF parsing failed.')
-                if error_class == 'ValueError':
-                    raise ValueError(error_message)
-                raise RuntimeError(f'{error_class}: {error_message}')
-            return response.get('result')
+    @staticmethod
+    def _next_retry_memory_mb(previous_memory_mb: int) -> int:
+        avail = read_available_memory_mb()
+        fresh_adaptive = _compute_adaptive_pdf_worker_memory_mb(available_mb=avail)
+        if avail is None:
+            return fresh_adaptive
+        else:
+            safe_cap = max(
+                MIN_PDF_WORKER_MEMORY_MB,
+                min(MAX_PDF_WORKER_MEMORY_MB, max(int(avail) - 512, MIN_PDF_WORKER_MEMORY_MB)),
+            )
+        expanded = max(fresh_adaptive, int(previous_memory_mb) * 2)
+        return max(MIN_PDF_WORKER_MEMORY_MB, min(safe_cap, expanded))
 
     def shutdown(self) -> None:
         with self._lock:
@@ -285,14 +381,20 @@ class _PdfWorkerClient:
                     pass
             self._terminate_locked()
 
-    def _ensure_worker_locked(self, *, max_memory_mb: int) -> None:
+    def _ensure_worker_locked(self, *, max_memory_mb: int, explicit: bool = False) -> None:
         if (
             self._process is not None
             and self._process.poll() is None
             and self._conn is not None
-            and self._memory_mb == max_memory_mb
+            and self._request_count < _PDF_WORKER_MAX_REQUESTS
         ):
-            return
+            if explicit:
+                if self._memory_mb == max_memory_mb:
+                    return
+            else:
+                # Shrink promptly if system RAM dropped; expand only when delta is meaningful (>=256 MB).
+                if self._memory_mb <= max_memory_mb and abs(max_memory_mb - self._memory_mb) < 256:
+                    return
         self._terminate_locked()
 
         # Why: PyInstaller windowed GUI EXEs (`console=False` on Windows) can have
@@ -392,6 +494,7 @@ class _PdfWorkerClient:
                 pass
         self._job_handle = None
         self._memory_mb = 0
+        self._request_count = 0
 
 
 _PDF_WORKER_CLIENT = _PdfWorkerClient()
@@ -447,15 +550,33 @@ def run_pdf_parse_worker(*, worker_port: int = 0) -> int:
                         )
                     elif op == 'extract':
                         max_chars = int(req.get('max_chars', MAX_PDF_EXTRACTED_CHARS))
+
+                        def _emit_page_progress(page_no: int, total_pages: int) -> None:
+                            sock.sendall(
+                                (
+                                    json.dumps(
+                                        {
+                                            'event': 'progress',
+                                            'page_no': int(page_no),
+                                            'total_pages': int(total_pages),
+                                        }
+                                    )
+                                    + '\n'
+                                ).encode('utf-8')
+                            )
+
                         result = _extract_pdf_pages_inprocess(
                             pdf_path,
                             max_file_bytes=max_file_bytes,
                             max_pages=max_pages,
                             max_chars=max_chars,
+                            on_page_progress=_emit_page_progress,
                         )
                     else:
                         raise ValueError(f'Unsupported PDF worker op: {op}')
                     sock.sendall((json.dumps({'ok': True, 'result': result}, ensure_ascii=False) + '\n').encode('utf-8'))
+                    result = None
+                    gc.collect()
                 except Exception as exc:
                     sock.sendall(
                         (
@@ -470,6 +591,7 @@ def run_pdf_parse_worker(*, worker_port: int = 0) -> int:
                             + '\n'
                         ).encode('utf-8')
                     )
+                    gc.collect()
         finally:
             try:
                 reader.close()
@@ -491,7 +613,7 @@ def inspect_pdf_file(
     max_file_bytes: int = MAX_PDF_FILE_BYTES,
     max_pages: int = MAX_PDF_PAGES,
     timeout: float = DEFAULT_PDF_INSPECT_TIMEOUT_SECONDS,
-    max_memory_mb: int = DEFAULT_PDF_WORKER_MEMORY_MB,
+    max_memory_mb: int | None = None,
     isolated: bool = True,
 ) -> dict[str, int]:
     """Read lightweight PDF metadata for preflight without extracting page text."""
@@ -528,19 +650,26 @@ def extract_pdf_pages(
     max_pages: int = MAX_PDF_PAGES,
     max_chars: int = MAX_PDF_EXTRACTED_CHARS,
     timeout: float = DEFAULT_PDF_PARSE_TIMEOUT_SECONDS,
-    max_memory_mb: int = DEFAULT_PDF_WORKER_MEMORY_MB,
+    max_memory_mb: int | None = None,
     isolated: bool = True,
+    on_progress: Callable[[dict[str, object]], None] | None = None,
 ) -> list[dict[str, object]]:
     """Extract raw text per page from a PDF using pypdf."""
 
     absolute_path = Path(pdf_path).resolve()
     _validate_pdf_file_size(absolute_path, max_file_bytes)
     if not isolated:
+        page_cb = (
+            (lambda page_no, total_pages: on_progress({'event': 'progress', 'page_no': page_no, 'total_pages': total_pages}))
+            if on_progress is not None
+            else None
+        )
         return _extract_pdf_pages_inprocess(
             absolute_path,
             max_file_bytes=max_file_bytes,
             max_pages=max_pages,
             max_chars=max_chars,
+            on_page_progress=page_cb,
         )
     raw = _PDF_WORKER_CLIENT.request(
         {
@@ -552,6 +681,7 @@ def extract_pdf_pages(
         },
         timeout=timeout,
         max_memory_mb=max_memory_mb,
+        on_progress=on_progress,
     )
     return [dict(item) for item in list(raw or ()) if isinstance(item, dict)]
 
@@ -564,8 +694,9 @@ def parse_pdf_file(
     max_pages: int = MAX_PDF_PAGES,
     max_chars: int = MAX_PDF_EXTRACTED_CHARS,
     timeout: float = DEFAULT_PDF_PARSE_TIMEOUT_SECONDS,
-    max_memory_mb: int = DEFAULT_PDF_WORKER_MEMORY_MB,
+    max_memory_mb: int | None = None,
     isolated: bool = True,
+    on_progress: Callable[[dict[str, object]], None] | None = None,
 ) -> ParsedFile:
     """Parse one PDF into isolated paragraph-like chunks."""
 
@@ -582,6 +713,7 @@ def parse_pdf_file(
             timeout=timeout,
             max_memory_mb=max_memory_mb,
             isolated=isolated,
+            on_progress=on_progress,
         )
     )
     title = absolute_path.name

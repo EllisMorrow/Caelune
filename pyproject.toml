@@ -1,6 +1,6 @@
 [project]
 name = "caelune"
-version = "0.5.10"
+version = "0.5.11"
 description = "Caelune is a local-first desktop RAG for private Markdown, PDF, and Tika-backed knowledge bases."
 readme = "README.md"
 requires-python = ">=3.13"

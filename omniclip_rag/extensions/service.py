@@ -36,7 +36,7 @@ from .build_state import (
 from .models import ExtensionDirectoryState, ExtensionIndexState, TikaFormatSupportTier
 from .paths import build_extension_data_paths
 from .registry import ExtensionRegistry, ExtensionRegistryState
-from .runtimes import TikaParseError, TikaSidecarManager, parse_file_with_tika
+from .runtimes import TikaParseError, TikaSidecarManager, compute_tika_parse_timeout, parse_file_with_tika
 from .runtimes.tika_runtime import MAX_TIKA_FILE_BYTES
 
 LOGGER = logging.getLogger(__name__)
@@ -45,6 +45,7 @@ EXTENSION_BUILD_HEARTBEAT_SECONDS = 5.0
 EXTENSION_BUILD_WATCHDOG_STALL_SECONDS = 120.0
 EXTENSION_BUILD_WATCHDOG_REPEAT_SECONDS = 60.0
 EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS = 20.0
+VECTOR_UPSERT_PROGRESS_CHUNK_SIZE = 1024
 EXTENSION_MAX_PARSED_TEXT_CHARS = 2_000_000
 EXTENSION_MAX_PARSED_CHUNKS = 5000
 EXTENSION_TEXT_CARRIER_TARGET_CJK = 220
@@ -56,12 +57,12 @@ EXTENSION_TEXT_CARRIER_TARGET_WORDS_MIN = 80
 EXTENSION_TEXT_CARRIER_TARGET_WORDS_MAX = 140
 EXTENSION_TEXT_CARRIER_HARD_WORDS = 180
 EXTENSION_PDF_PARSER_SCHEMA_VERSION = 'pdf-parser-v1'
-EXTENSION_TIKA_PARSER_SCHEMA_VERSION = 'tika-parser-v1'
+EXTENSION_TIKA_PARSER_SCHEMA_VERSION = 'tika-parser-v2'
 EXTENSION_SUPPORTED_PYPDF_RANGE = '>=7.2.0,<8.0.0'
 EXTENSION_SUPPORTED_TIKA_SERVER_VERSION = '3.2.3'
 EXTENSION_SUPPORTED_JAVA_RANGE = '21+'
-EXTENSION_TEXT_CARRIER_TIKA_FORMATS = frozenset({'doc', 'docx', 'epub', 'txt', 'rtf', 'odt', 'eml', 'msg'})
-EXTENSION_STRUCTURED_RISK_TIKA_FORMATS = frozenset({'html', 'htm', 'mhtml', 'mht', 'xml', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'tar', 'rar'})
+EXTENSION_TEXT_CARRIER_TIKA_FORMATS = frozenset({'doc', 'docx', 'epub', 'txt', 'rtf', 'odt', 'eml', 'msg', 'html', 'htm', 'mhtml', 'mht'})
+EXTENSION_STRUCTURED_RISK_TIKA_FORMATS = frozenset({'xml', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'tar', 'rar'})
 _CJK_CHAR_RE = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]')
 _LATIN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['_-][A-Za-z0-9]+)?")
 _GENERIC_TIKA_ANCHOR_RE = re.compile(r'^chunk\s+\d+$', re.IGNORECASE)
@@ -86,6 +87,8 @@ def _tika_parse_settings_signature() -> str:
     payload = {
         'schema_version': EXTENSION_TIKA_PARSER_SCHEMA_VERSION,
         'server_version': EXTENSION_SUPPORTED_TIKA_SERVER_VERSION,
+        'max_file_bytes': int(MAX_TIKA_FILE_BYTES or 0),
+        'text_carrier_formats': sorted(EXTENSION_TEXT_CARRIER_TIKA_FORMATS),
         'max_parsed_chunks': int(EXTENSION_MAX_PARSED_CHUNKS),
         'max_parsed_text_chars': int(EXTENSION_MAX_PARSED_TEXT_CHARS),
         'target_cjk_min': int(EXTENSION_TEXT_CARRIER_TARGET_CJK_MIN),
@@ -210,9 +213,18 @@ def _inspect_pdf_file(pdf_path: Path) -> dict[str, int]:
     return parser.inspect_pdf_file(pdf_path)
 
 
-def _parse_pdf_file(source_root: Path, absolute_path: Path):
+_ACTIVE_PDF_PARSE_STATE = threading.local()
+
+
+def _parse_pdf_file(
+    source_root: Path,
+    absolute_path: Path,
+    *,
+    on_progress: Callable[[dict[str, object]], None] | None = None,
+):
     parser = import_module('omniclip_rag.extensions.parsers.pdf')
-    return parser.parse_pdf_file(source_root, absolute_path)
+    progress_cb = on_progress if on_progress is not None else getattr(_ACTIVE_PDF_PARSE_STATE, 'on_progress', None)
+    return parser.parse_pdf_file(source_root, absolute_path, on_progress=progress_cb)
 
 
 def _detect_tika_format(path: Path) -> str:
@@ -522,6 +534,21 @@ class ExtensionBuildProgressMonitor:
             if material_progress:
                 self._last_forward_at = now
         _emit_progress(self.on_progress, enriched)
+
+    def pulse(self, *, page_no: int = 0, total_pages: int = 0) -> None:
+        """Advance watchdog forward-progress timestamp without clobbering file counts."""
+        now = time.monotonic()
+        touch_extension_build_lease(self.extension_paths, build_id=self.build_id)
+        with self._lock:
+            self._last_forward_at = now
+            snapshot = dict(self._latest_payload)
+        if snapshot:
+            snapshot['elapsed_seconds'] = round(now - self.start_monotonic, 1)
+            snapshot['heartbeat_only'] = True
+            if total_pages > 0:
+                snapshot['page_no'] = int(page_no)
+                snapshot['total_pages'] = int(total_pages)
+            _emit_progress(self.on_progress, snapshot)
 
     def _run(self) -> None:
         while not self._stop_event.wait(EXTENSION_BUILD_HEARTBEAT_SECONDS):
@@ -1015,6 +1042,10 @@ class PdfExtensionService:
         pre_snapshot = self._state.snapshot.pdf
         prior_build_state = read_extension_build_state(self.extension_paths)
         prior_sig = _read_extension_index_signature(self.extension_paths)
+        previous_retry_paths = set(prior_sig.get('retry_paths') or ())
+        previous_retry_paths.update((prior_build_state or {}).get('retry_paths') or ())
+        if previous_retry_paths:
+            build_payload['retry_paths'] = sorted(previous_retry_paths)
         previous_snapshot_ready = bool(
             pre_snapshot.index_state == ExtensionIndexState.READY
             and not pre_snapshot.build_in_progress
@@ -1042,7 +1073,7 @@ class PdfExtensionService:
             previous_vector_ready=previous_vector_ready,
             previous_parse_settings_signature=str(prior_sig.get('parse_settings_signature') or ''),
             previous_vector_state_signature=str(prior_sig.get('vector_state_signature') or ''),
-            previous_retry_paths=tuple(prior_sig.get('retry_paths') or ()),
+            previous_retry_paths=tuple(sorted(previous_retry_paths)),
         )
         _clear_extension_index_signature(self.extension_paths)
         self._update_pdf_status(
@@ -1082,6 +1113,7 @@ class PdfExtensionService:
                     if (self._vector_enabled and vector_ready)
                     else 'disabled'
                 ),
+                retry_paths=sorted(build_context.pending_retry_paths),
             )
             clear_extension_build_state(self.extension_paths)
             self._update_pdf_status(
@@ -1450,10 +1482,9 @@ class PdfExtensionService:
                 or (all_configured_roots and not _path_belongs_to_roots(path, all_configured_roots))
             )
         ]
-        changed_paths = [
-            path for path, metadata in current_manifest.items()
-            if previous_manifest.get(path) != metadata
-        ]
+        changed_paths, retry_paths = _extension_incremental_paths(
+            self.extension_paths, build_context, current_manifest, previous_manifest, available_roots
+        )
         if deleted_paths:
             self._delete_paths_from_index(deleted_paths)
 
@@ -1501,7 +1532,7 @@ class PdfExtensionService:
             _wait_for_extension_controls(build_context.pause_event, build_context.cancel_event)
             source_root, pdf_path = source_by_path[path]
             current_meta = current_manifest[path]
-            if can_check_reuse and self._can_reuse_existing_pdf_index(
+            if can_check_reuse and path not in retry_paths and self._can_reuse_existing_pdf_index(
                 pdf_path=pdf_path,
                 previous_metadata=previous_manifest.get(path),
                 current_metadata=current_meta,
@@ -1613,6 +1644,18 @@ class PdfExtensionService:
 
     def _replace_one_pdf(self, source_root: Path, pdf_path: Path, *, build_context: ExtensionBuildContext | None = None) -> ExtensionFileOutcome:
         resolved = pdf_path.resolve()
+        progress_cb: Callable[[dict[str, object]], None] | None = None
+        if build_context is not None and build_context.on_progress is not None:
+            monitor = getattr(build_context.on_progress, '__self__', None)
+            if isinstance(monitor, ExtensionBuildProgressMonitor):
+                def _on_pdf_page_progress(event: dict[str, object]) -> None:
+                    monitor.pulse(
+                        page_no=int(event.get('page_no', 0) or 0),
+                        total_pages=int(event.get('total_pages', 0) or 0),
+                    )
+                progress_cb = _on_pdf_page_progress
+        prev_progress_cb = getattr(_ACTIVE_PDF_PARSE_STATE, 'on_progress', None)
+        _ACTIVE_PDF_PARSE_STATE.on_progress = progress_cb
         try:
             parsed = _parse_pdf_file(source_root, resolved)
         except Exception as exc:
@@ -1630,6 +1673,8 @@ class PdfExtensionService:
                 advice='请检查 PDF 是否损坏，或先重新导出为更稳定的 PDF 后再导入。',
             )
             return ExtensionFileOutcome(status='expected_skip', reason=reason, path=str(resolved), issue_type='error_parse_failed')
+        finally:
+            _ACTIVE_PDF_PARSE_STATE.on_progress = prev_progress_cb
         chunk_count, total_chars = _parsed_file_metrics(parsed)
         if chunk_count > EXTENSION_MAX_PARSED_CHUNKS or total_chars > EXTENSION_MAX_PARSED_TEXT_CHARS:
             parsed = _regroup_parsed_file(parsed, pipeline='pdf')
@@ -1715,41 +1760,18 @@ class PdfExtensionService:
         if not self._vector_enabled:
             return 0
         documents = self.store.fetch_vector_documents(source_paths)
-        if documents:
-            document_total = len(documents)
-
-            def handle_vector_progress(payload: dict[str, object]) -> None:
-                if build_context is None:
-                    return
-                written = max(int(payload.get('written_count') or payload.get('current') or 0), 0)
-                ratio = min(max((written / document_total) if document_total else 1.0, 0.0), 1.0)
-                write_percent = 92.0 + (ratio * 7.0)
-                _emit_extension_stage(
-                    build_context.on_progress,
-                    stage=stage,
-                    stage_status='write_vector',
-                    current=processed_files,
-                    total=total_files,
-                    processed_files=processed_files,
-                    skipped_files=skipped_files,
-                    error_count=failed_files,
-                    deleted_files=deleted_files,
-                    overall_percent=write_percent,
-                    close_safe=False,
-                    recent_issue=recent_issue,
-                    build_id=build_context.build_id,
-                    pipeline=build_context.pipeline,
-                    eta_seconds=int(payload.get('eta_seconds') or 0),
-                )
-
-            self.vector_index.upsert(
-                documents,
-                on_progress=handle_vector_progress if build_context is not None else None,
-                pause_event=build_context.pause_event if build_context is not None else None,
-                cancel_event=build_context.cancel_event if build_context is not None else None,
-            )
-            return document_total
-        return 0
+        return _upsert_extension_vectors_in_chunks(
+            self.vector_index,
+            documents,
+            build_context=build_context,
+            stage=stage,
+            total_files=total_files,
+            processed_files=processed_files,
+            skipped_files=skipped_files,
+            failed_files=failed_files,
+            deleted_files=deleted_files,
+            recent_issue=recent_issue,
+        )
 
     def _delete_paths_from_index(self, source_paths: list[str]) -> None:
         clean_paths = [item for item in source_paths if item]
@@ -2274,6 +2296,10 @@ class TikaExtensionService:
         pre_snapshot = self._state.snapshot.tika
         prior_build_state = read_extension_build_state(self.extension_paths)
         prior_sig = _read_extension_index_signature(self.extension_paths)
+        previous_retry_paths = set(prior_sig.get('retry_paths') or ())
+        previous_retry_paths.update((prior_build_state or {}).get('retry_paths') or ())
+        if previous_retry_paths:
+            build_payload['retry_paths'] = sorted(previous_retry_paths)
         previous_snapshot_ready = bool(
             pre_snapshot.index_state == ExtensionIndexState.READY
             and not pre_snapshot.build_in_progress
@@ -2302,7 +2328,7 @@ class TikaExtensionService:
             previous_vector_ready=previous_vector_ready,
             previous_parse_settings_signature=str(prior_sig.get('parse_settings_signature') or ''),
             previous_vector_state_signature=str(prior_sig.get('vector_state_signature') or ''),
-            previous_retry_paths=tuple(prior_sig.get('retry_paths') or ()),
+            previous_retry_paths=tuple(sorted(previous_retry_paths)),
         )
         _clear_extension_index_signature(self.extension_paths)
         self._update_tika_status(
@@ -2756,14 +2782,9 @@ class TikaExtensionService:
                 or (all_configured_roots and not _path_belongs_to_roots(path, all_configured_roots))
             )
         ]
-        retry_paths = {path for path in build_context.previous_retry_paths if path in current_manifest}
-        for pending_path in build_context.previous_retry_paths:
-            if pending_path not in current_manifest and not _path_belongs_to_roots(pending_path, available_roots):
-                build_context.pending_retry_paths.add(pending_path)
-        changed_paths = [
-            path for path, metadata in current_manifest.items()
-            if previous_manifest.get(path) != metadata or path in retry_paths
-        ]
+        changed_paths, retry_paths = _extension_incremental_paths(
+            self.extension_paths, build_context, current_manifest, previous_manifest, available_roots
+        )
         if deleted_paths:
             self._delete_paths_from_index(deleted_paths)
 
@@ -2959,7 +2980,7 @@ class TikaExtensionService:
         if int(stat.st_size or 0) <= 0:
             LOGGER.info('Tika extension skipped empty file: %s', resolved)
             return TikaFileOutcome(status='expected_skip', reason=f'空文件 · {resolved.name}', path=str(resolved))
-        if int(stat.st_size or 0) > MAX_TIKA_FILE_BYTES:
+        if MAX_TIKA_FILE_BYTES > 0 and int(stat.st_size or 0) > MAX_TIKA_FILE_BYTES:
             reason = f'{resolved.name} · 文件体积超过 Tika 单文件上限 ({int(stat.st_size)} > {MAX_TIKA_FILE_BYTES})'
             LOGGER.warning('Tika extension skipped oversized file: %s (%s bytes)', resolved, int(stat.st_size))
             _append_issue_log(
@@ -2991,13 +3012,17 @@ class TikaExtensionService:
                     )
             pre_sha1 = _sha1_file_digest(resolved)
             runtime = self._state.snapshot.tika.runtime
+            tika_timeout = compute_tika_parse_timeout(
+                int(stat.st_size or 0),
+                base_timeout=max(EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS, 60.0),
+            )
             identity_getter = getattr(self.runtime_manager, 'active_process_identity', None)
             if callable(identity_getter):
                 expected_pid, job_handle = identity_getter()
                 parsed_content = parse_file_with_tika(
                     resolved,
                     port=runtime.port or 9998,
-                    timeout=EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS,
+                    timeout=tika_timeout,
                     expected_pid=expected_pid,
                     job_handle=job_handle,
                 )
@@ -3005,7 +3030,7 @@ class TikaExtensionService:
                 parsed_content = parse_file_with_tika(
                     resolved,
                     port=runtime.port or 9998,
-                    timeout=EXTENSION_TIKA_PARSE_TIMEOUT_SECONDS,
+                    timeout=tika_timeout,
                 )
             post_sha1 = _sha1_file_digest(resolved)
             stable_sha1 = pre_sha1 if post_sha1 == pre_sha1 else ''
@@ -3185,41 +3210,18 @@ class TikaExtensionService:
         if not self._vector_enabled:
             return 0
         documents = self.store.fetch_vector_documents(source_paths)
-        if documents:
-            document_total = len(documents)
-
-            def handle_vector_progress(payload: dict[str, object]) -> None:
-                if build_context is None:
-                    return
-                written = max(int(payload.get('written_count') or payload.get('current') or 0), 0)
-                ratio = min(max((written / document_total) if document_total else 1.0, 0.0), 1.0)
-                write_percent = 92.0 + (ratio * 7.0)
-                _emit_extension_stage(
-                    build_context.on_progress,
-                    stage=stage,
-                    stage_status='write_vector',
-                    current=processed_files,
-                    total=total_files,
-                    processed_files=processed_files,
-                    skipped_files=skipped_files,
-                    error_count=failed_files,
-                    deleted_files=deleted_files,
-                    overall_percent=write_percent,
-                    close_safe=False,
-                    recent_issue=recent_issue,
-                    build_id=build_context.build_id,
-                    pipeline=build_context.pipeline,
-                    eta_seconds=int(payload.get('eta_seconds') or 0),
-                )
-
-            self.vector_index.upsert(
-                documents,
-                on_progress=handle_vector_progress if build_context is not None else None,
-                pause_event=build_context.pause_event if build_context is not None else None,
-                cancel_event=build_context.cancel_event if build_context is not None else None,
-            )
-            return document_total
-        return 0
+        return _upsert_extension_vectors_in_chunks(
+            self.vector_index,
+            documents,
+            build_context=build_context,
+            stage=stage,
+            total_files=total_files,
+            processed_files=processed_files,
+            skipped_files=skipped_files,
+            failed_files=failed_files,
+            deleted_files=deleted_files,
+            recent_issue=recent_issue,
+        )
 
     def _delete_paths_from_index(self, source_paths: list[str]) -> None:
         clean_paths = [item for item in source_paths if item]
@@ -3718,6 +3720,31 @@ def _can_resume_extension_build(
     return status in {'interrupted', 'resumable', 'building', 'cancelling', 'paused'}
 
 
+def _extension_incremental_paths(
+    extension_paths: DataPaths,
+    build_context: ExtensionBuildContext,
+    current_manifest: dict[str, tuple[float, int]],
+    previous_manifest: dict[str, tuple[float, int]],
+    available_roots: tuple[str, ...],
+) -> tuple[list[str], set[str]]:
+    retry_paths = set(build_context.previous_retry_paths)
+    build_context.pending_retry_paths.update(
+        path for path in retry_paths if not _path_belongs_to_roots(path, available_roots)
+    )
+    changed_paths = [
+        path for path, metadata in current_manifest.items()
+        if previous_manifest.get(path) != metadata or path in retry_paths
+    ]
+    if build_context.state_payload is not None and (changed_paths or retry_paths):
+        # SQLite can commit before vectors do. Persist the candidates before
+        # modifying either index so a cancelled scan can safely try them again.
+        build_context.state_payload['retry_paths'] = sorted(
+            set(changed_paths) | build_context.pending_retry_paths
+        )
+        write_extension_build_state(extension_paths, build_context.state_payload)
+    return changed_paths, retry_paths
+
+
 def _wait_for_extension_controls(
     pause_event: threading.Event | None,
     cancel_event: threading.Event | None,
@@ -4184,6 +4211,68 @@ def _emit_progress(on_progress: Callable[[dict[str, object]], None] | None, payl
     if on_progress is None:
         return
     on_progress(payload)
+
+
+def _upsert_extension_vectors_in_chunks(
+    vector_index,
+    documents: list[dict[str, str]],
+    *,
+    build_context: ExtensionBuildContext | None,
+    stage: str,
+    total_files: int,
+    processed_files: int,
+    skipped_files: int,
+    failed_files: int,
+    deleted_files: int,
+    recent_issue: str,
+) -> int:
+    """Upsert extension vectors in bounded slices so long write phases keep emitting progress."""
+    if not documents:
+        return 0
+    document_total = len(documents)
+    chunk_size = max(int(VECTOR_UPSERT_PROGRESS_CHUNK_SIZE or 1024), 1)
+    for start in range(0, document_total, chunk_size):
+        if build_context is not None:
+            _wait_for_extension_controls(build_context.pause_event, build_context.cancel_event)
+        batch_docs = documents[start : start + chunk_size]
+
+        def _emit_slice_progress(written_in_slice: int, *, eta_seconds: int = 0) -> None:
+            if build_context is None:
+                return
+            total_written = min(document_total, start + max(int(written_in_slice), 0))
+            ratio = min(max((total_written / document_total) if document_total else 1.0, 0.0), 1.0)
+            _emit_extension_stage(
+                build_context.on_progress,
+                stage=stage,
+                stage_status='write_vector',
+                current=processed_files,
+                total=total_files,
+                processed_files=processed_files,
+                skipped_files=skipped_files,
+                error_count=failed_files,
+                deleted_files=deleted_files,
+                overall_percent=92.0 + (ratio * 7.0),
+                close_safe=False,
+                recent_issue=recent_issue,
+                build_id=build_context.build_id,
+                pipeline=build_context.pipeline,
+                eta_seconds=eta_seconds,
+            )
+
+        _emit_slice_progress(0)
+
+        def handle_vector_progress(payload: dict[str, object]) -> None:
+            written = max(int(payload.get('written_count') or payload.get('current') or 0), 0)
+            _emit_slice_progress(written, eta_seconds=int(payload.get('eta_seconds') or 0))
+
+        vector_index.upsert(
+            batch_docs,
+            on_progress=handle_vector_progress if build_context is not None else None,
+            pause_event=build_context.pause_event if build_context is not None else None,
+            cancel_event=build_context.cancel_event if build_context is not None else None,
+        )
+        _emit_slice_progress(len(batch_docs))
+    return document_total
 
 
 def _remember_recent_issue(issues: list[str], message: str, *, limit: int = 3) -> None:

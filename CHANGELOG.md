@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## V0.5.11 - 2026-12-09
+
+- PDF extraction adapts worker memory to system headroom and uses page progress to distinguish slow documents from stalled parsing. Large PDFs are no longer rejected solely for crossing the previous file-size or page-count limits.
+- Tika streams source uploads and budgets the extracted response in memory. Large HTML and saved web pages can be regrouped into searchable passages, with navigation and similar webpage boilerplate removed.
+- Extension vector writes report progress in smaller batches. Interrupted incremental updates remember the files to retry even when the source timestamps have not changed.
+
 ## V0.5.10 - 2026-12-08
 
 ### Added

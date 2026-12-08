@@ -1,5 +1,6 @@
 import os
 import shutil
+import sys
 import threading
 import time
 import unittest
@@ -673,6 +674,163 @@ class PdfIncrementalDedupTests(unittest.TestCase):
                 svc_vec.close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+    def test_pdf_removes_default_hard_limits_and_adapts_worker_memory(self) -> None:
+        from omniclip_rag.extensions.parsers import pdf as pdf_parser
+
+        self.assertEqual(pdf_parser.MAX_PDF_FILE_BYTES, 0)
+        self.assertEqual(pdf_parser.MAX_PDF_PAGES, 0)
+        self.assertEqual(pdf_parser._compute_adaptive_pdf_worker_memory_mb(available_mb=1024), 384)
+        self.assertEqual(pdf_parser._compute_adaptive_pdf_worker_memory_mb(available_mb=4096), 1792)
+        self.assertEqual(pdf_parser._compute_adaptive_pdf_worker_memory_mb(available_mb=16384), 4096)
+        self.assertEqual(pdf_parser._compute_adaptive_pdf_worker_memory_mb(96, available_mb=16384), 96)
+
+        from pypdf import PdfWriter
+
+        sample = TEST_ROOT / 'explicit_limits.pdf'
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        writer.add_blank_page(width=200, height=200)
+        with sample.open('wb') as handle:
+            writer.write(handle)
+        info = pdf_parser.inspect_pdf_file(sample, isolated=False)
+        self.assertEqual(info['page_count'], 2)
+        with self.assertRaises(ValueError):
+            pdf_parser.inspect_pdf_file(sample, max_file_bytes=4, isolated=False)
+        with self.assertRaises(ValueError):
+            pdf_parser.inspect_pdf_file(sample, max_pages=1, isolated=False)
+
+    def test_pdf_worker_progress_heartbeat_prevents_false_timeout_and_detects_stall(self) -> None:
+        from omniclip_rag.extensions.parsers import pdf as pdf_parser
+
+        sample = TEST_ROOT / 'heartbeat_worker.pdf'
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        write_text_pdf(sample, ['Heartbeat page'])
+        pdf_parser.shutdown_pdf_worker()
+        try:
+            heartbeat_worker_code = '\n'.join(
+                [
+                    'import json, os, socket, sys, time',
+                    's = socket.socket()',
+                    's.connect(("127.0.0.1", int(sys.argv[1])))',
+                    's.sendall((json.dumps({"auth": os.environ["OMNICLIP_PDF_WORKER_TOKEN"]}) + "\\n").encode())',
+                    's.recv(4096)',
+                    'for p in (1, 2, 3):',
+                    '    time.sleep(0.14)',
+                    '    s.sendall((json.dumps({"event": "progress", "page_no": p, "total_pages": 3}) + "\\n").encode())',
+                    'time.sleep(0.14)',
+                    's.sendall((json.dumps({"ok": True, "result": [{"page_no": 1, "text": "alive"}]}) + "\\n").encode())',
+                ]
+            )
+            progress_ticks: list[dict[str, object]] = []
+            with patch(
+                'omniclip_rag.extensions.parsers.pdf._pdf_worker_command',
+                side_effect=lambda port: [sys.executable, '-c', heartbeat_worker_code, str(port)],
+            ):
+                pages = pdf_parser.extract_pdf_pages(
+                    sample,
+                    timeout=0.30,
+                    isolated=True,
+                    on_progress=progress_ticks.append,
+                )
+            self.assertEqual(pages, [{'page_no': 1, 'text': 'alive'}])
+            self.assertEqual([int(item['page_no']) for item in progress_ticks], [1, 2, 3])
+
+            pdf_parser.shutdown_pdf_worker()
+            stall_worker_code = (
+                'import json, os, socket, sys, time; '
+                's = socket.socket(); s.connect(("127.0.0.1", int(sys.argv[1]))); '
+                's.sendall((json.dumps({"auth": os.environ["OMNICLIP_PDF_WORKER_TOKEN"]}) + "\\n").encode()); '
+                's.recv(4096); time.sleep(2.0)'
+            )
+            with patch(
+                'omniclip_rag.extensions.parsers.pdf._pdf_worker_command',
+                side_effect=lambda port: [sys.executable, '-c', stall_worker_code, str(port)],
+            ):
+                with self.assertRaises(TimeoutError):
+                    pdf_parser.extract_pdf_pages(sample, timeout=0.25, isolated=True)
+        finally:
+            pdf_parser.shutdown_pdf_worker()
+
+    def test_pdf_worker_retries_once_on_memory_error_with_expanded_budget(self) -> None:
+        from omniclip_rag.extensions.parsers import pdf as pdf_parser
+
+        sample = TEST_ROOT / 'retry_oom_worker.pdf'
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        write_text_pdf(sample, ['Retry OOM page'])
+        pdf_parser.shutdown_pdf_worker()
+        attempt_counter = {'count': 0}
+        seen_limits: list[int] = []
+
+        def fake_assign_job(pid: int, *, max_memory_mb: int = 512):
+            del pid
+            seen_limits.append(int(max_memory_mb))
+            return object()
+
+        mem_err_worker = (
+            'import json, os, socket, sys; '
+            's = socket.socket(); s.connect(("127.0.0.1", int(sys.argv[1]))); '
+            's.sendall((json.dumps({"auth": os.environ["OMNICLIP_PDF_WORKER_TOKEN"]}) + "\\n").encode()); '
+            's.recv(4096); '
+            's.sendall((json.dumps({"ok": False, "error_class": "MemoryError", "error_message": "MemoryError"}) + "\\n").encode())'
+        )
+        ok_worker = (
+            'import json, os, socket, sys; '
+            's = socket.socket(); s.connect(("127.0.0.1", int(sys.argv[1]))); '
+            's.sendall((json.dumps({"auth": os.environ["OMNICLIP_PDF_WORKER_TOKEN"]}) + "\\n").encode()); '
+            's.recv(4096); '
+            's.sendall((json.dumps({"ok": True, "result": [{"page_no": 1, "text": "recovered"}]}) + "\\n").encode())'
+        )
+
+        def pick_worker(port: int):
+            attempt_counter['count'] += 1
+            script = mem_err_worker if attempt_counter['count'] == 1 else ok_worker
+            return [sys.executable, '-c', script, str(port)]
+
+        try:
+            with patch('omniclip_rag.extensions.parsers.pdf.read_available_memory_mb', side_effect=[1024, 4096, 4096]), \
+                patch('omniclip_rag.extensions.parsers.pdf._assign_pdf_worker_job', side_effect=fake_assign_job), \
+                patch('omniclip_rag.extensions.parsers.pdf._pdf_worker_command', side_effect=pick_worker):
+                pages = pdf_parser.extract_pdf_pages(sample, timeout=5.0, isolated=True)
+            self.assertEqual(pages, [{'page_no': 1, 'text': 'recovered'}])
+            self.assertEqual(attempt_counter['count'], 2)
+            self.assertEqual(seen_limits, [384, 1792])
+        finally:
+            pdf_parser.shutdown_pdf_worker()
+
+    def test_upsert_extension_vectors_chunks_large_batches_for_progress(self) -> None:
+        fake_vec = _FakeProgressVectorIndex()
+        docs = [{'chunk_id': f'c-{i}', 'text': f'doc {i}'} for i in range(1500)]
+        events: list[dict[str, object]] = []
+        ctx = extension_service.ExtensionBuildContext(
+            pipeline='tika',
+            build_id='tika-chunk-progress',
+            task_kind=extension_service.ExtensionTaskKind.SCAN_ONCE,
+            manifest_signature='m',
+            parser_schema_version='v2',
+            source_roots=(),
+            enabled_formats=(),
+            on_progress=events.append,
+        )
+        total = extension_service._upsert_extension_vectors_in_chunks(
+            fake_vec,
+            docs,
+            build_context=ctx,
+            stage='tika_scan_once',
+            total_files=10,
+            processed_files=10,
+            skipped_files=0,
+            failed_files=0,
+            deleted_files=0,
+            recent_issue='',
+        )
+        self.assertEqual(total, 1500)
+        self.assertEqual(fake_vec.upsert_doc_counts, [1024, 476])
+        percents = [float(item['overall_percent']) for item in events]
+        self.assertEqual(percents[0], 92.0)
+        self.assertAlmostEqual(percents[-1], 99.0, places=4)
+        self.assertEqual(percents, sorted(percents))
 
 
 if __name__ == '__main__':

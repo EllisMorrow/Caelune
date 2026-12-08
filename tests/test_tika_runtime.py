@@ -1,3 +1,4 @@
+import io
 import shutil
 import unittest
 from pathlib import Path
@@ -6,6 +7,8 @@ from unittest.mock import patch
 from omniclip_rag.config import ensure_data_paths
 from omniclip_rag.extensions.runtimes.tika_runtime import (
     TIKA_JAR_NAME,
+    TikaParseError,
+    _read_tika_response,
     TikaSidecarManager,
     detect_tika_runtime,
     install_tika_runtime,
@@ -58,6 +61,18 @@ class TikaRuntimeTests(unittest.TestCase):
     def tearDown(self) -> None:
         if TEST_ROOT.exists():
             shutil.rmtree(TEST_ROOT, ignore_errors=True)
+
+    def test_extracted_response_memory_budget(self) -> None:
+        with patch('omniclip_rag.extensions.runtimes.tika_runtime.read_available_memory_mb', return_value=256):
+            self.assertEqual(_read_tika_response(io.BytesIO(b'body')), b'body')
+            with self.assertRaises(TikaParseError) as error:
+                _read_tika_response(io.BytesIO(b'x' * (16 * 1024 * 1024 + 1)))
+        self.assertEqual(error.exception.code, 'tika_response_too_large')
+        truncated = io.BytesIO(b'body')
+        truncated.length = 5
+        with self.assertRaises(TikaParseError) as incomplete:
+            _read_tika_response(truncated)
+        self.assertEqual(incomplete.exception.code, 'tika_transport_error')
 
     def test_detect_tika_runtime_reports_ready_bundle(self) -> None:
         paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))

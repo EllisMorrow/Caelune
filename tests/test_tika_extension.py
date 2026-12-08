@@ -154,12 +154,12 @@ class TikaExtensionTests(unittest.TestCase):
 
         class _FakeResponse:
             def __init__(self, body: str) -> None:
-                self._body = body.encode('utf-8')
+                self._body = BytesIO(body.encode('utf-8'))
                 self.headers = _FakeHeaders()
                 self.status = 200
 
-            def read(self):
-                return self._body
+            def read(self, size=-1):
+                return self._body.read(size)
 
             def __enter__(self):
                 return self
@@ -185,12 +185,12 @@ class TikaExtensionTests(unittest.TestCase):
 
         class _FakeResponse:
             def __init__(self, body: str) -> None:
-                self._body = body.encode('utf-8')
+                self._body = BytesIO(body.encode('utf-8'))
                 self.headers = _FakeHeaders()
                 self.status = 200
 
-            def read(self):
-                return self._body
+            def read(self, size=-1):
+                return self._body.read(size)
 
             def __enter__(self):
                 return self
@@ -424,6 +424,20 @@ class TikaExtensionTests(unittest.TestCase):
         self.assertIsInstance(build_state, dict)
         self.assertEqual(str(build_state.get('phase') or ''), 'write_vector')
 
+        self.assertIn(str(html_path.resolve()), build_state['retry_paths'])
+        recovered = TikaExtensionService(config, paths, runtime_manager=runtime_manager)
+        recovered._vector_enabled = True
+        recovered.vector_index = _FakeProgressVectorIndex()
+        try:
+            with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._fake_tika_parse) as parse:
+                retried = recovered.scan_once()
+            parse.assert_called_once()
+            self.assertEqual(retried.parsed_files, 1)
+            self.assertGreater(retried.reencoded_chunks, 0)
+            self.assertIsNone(read_extension_build_state(recovered.extension_paths))
+        finally:
+            recovered.close()
+
     def test_tika_full_rebuild_regroups_oversized_text_carrier_and_logs_issue(self) -> None:
         vault = TEST_ROOT / 'vault_oversized_text'
         vault.mkdir(parents=True, exist_ok=True)
@@ -465,8 +479,8 @@ class TikaExtensionTests(unittest.TestCase):
         vault.mkdir(parents=True, exist_ok=True)
         source_root = TEST_ROOT / 'tika_oversized_structured_source'
         source_root.mkdir(parents=True, exist_ok=True)
-        html_path = source_root / 'page.mhtml'
-        html_path.write_text('<html/>', encoding='utf-8')
+        xlsx_path = source_root / 'sheet.xlsx'
+        xlsx_path.write_text('xlsx', encoding='utf-8')
 
         paths = ensure_data_paths(str(TEST_ROOT / 'data_oversized_structured'), str(vault))
         config = AppConfig(vault_path=str(vault), data_root=str(paths.global_root), vector_backend='disabled', reranker_enabled=False)
@@ -474,12 +488,12 @@ class TikaExtensionTests(unittest.TestCase):
         state.tika_config.enabled = True
         state.tika_config.source_directories = [ExtensionSourceDirectory(path=str(source_root), selected=True, state=ExtensionDirectoryState.ENABLED)]
         for item in state.tika_config.selected_formats:
-            item.enabled = item.format_id == 'mhtml'
+            item.enabled = item.format_id == 'xlsx'
         ExtensionRegistry().save(paths, state)
 
         runtime_manager = _FakeTikaRuntimeManager()
         service = TikaExtensionService(config, paths, runtime_manager=runtime_manager)
-        oversized = build_oversized_tika_parsed_file(source_root, html_path, format_id='mhtml')
+        oversized = build_oversized_tika_parsed_file(source_root, xlsx_path, format_id='xlsx')
         try:
             with patch('omniclip_rag.extensions.service.parse_file_with_tika', return_value=TikaParsedContent(content='', content_type='text/plain', strategy='text_plain', metadata=None)), \
                 patch('omniclip_rag.extensions.service._parse_tika_file', return_value=oversized):
@@ -1131,6 +1145,107 @@ class TikaIncrementalDedupTests(unittest.TestCase):
                 svc.close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+    def test_tika_full_rebuild_regroups_oversized_mhtml_archive_instead_of_skipping(self) -> None:
+        vault = TEST_ROOT / 'vault_regroup_mhtml'
+        vault.mkdir(parents=True, exist_ok=True)
+        source_root = TEST_ROOT / 'tika_regroup_mhtml_source'
+        source_root.mkdir(parents=True, exist_ok=True)
+        mhtml_path = source_root / 'article.mhtml'
+        mhtml_path.write_text('From: test\n\n<html><body><p>article</p></body></html>', encoding='utf-8')
+
+        paths = ensure_data_paths(str(TEST_ROOT / 'data_regroup_mhtml'), str(vault))
+        config = AppConfig(vault_path=str(vault), data_root=str(paths.global_root), vector_backend='disabled', reranker_enabled=False)
+        state = ExtensionRegistryState()
+        state.tika_config.enabled = True
+        state.tika_config.source_directories = [ExtensionSourceDirectory(path=str(source_root), selected=True, state=ExtensionDirectoryState.ENABLED)]
+        for item in state.tika_config.selected_formats:
+            item.enabled = item.format_id == 'mhtml'
+        ExtensionRegistry().save(paths, state)
+
+        runtime_manager = _FakeTikaRuntimeManager()
+        service = TikaExtensionService(config, paths, runtime_manager=runtime_manager)
+        oversized = build_oversized_tika_parsed_file(source_root, mhtml_path, format_id='mhtml')
+        try:
+            with patch('omniclip_rag.extensions.service.parse_file_with_tika', return_value=TikaParsedContent(content='', content_type='text/plain', strategy='text_plain', metadata=None)), \
+                patch('omniclip_rag.extensions.service._parse_tika_file', return_value=oversized):
+                report = service.full_rebuild()
+                manifest = service.store.fetch_file_manifest()
+                hits = service.store.search_candidates('第1段中文正文', 5)
+        finally:
+            service.close()
+
+        self.assertEqual(report.indexed_files, 1)
+        self.assertEqual(report.skipped_files, 0)
+        self.assertEqual(report.regrouped_files, 1)
+        self.assertLess(report.indexed_chunks, 5501)
+        self.assertIn('article.mhtml', next(iter(manifest.keys())))
+        self.assertTrue(hits)
+
+    def test_tika_xhtml_normalizer_skips_navigation_and_boilerplate_subtrees(self) -> None:
+        from omniclip_rag.extensions.normalizers.tika_output import normalize_tika_xhtml
+
+        xhtml = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<nav><ul><li><p>Nav item 1</p></li><li><p>Nav item 2</p></li></ul></nav>'
+            '<header><div><span>Site Banner</span></div></header>'
+            '<aside><p>Related Ad Noise</p></aside>'
+            '<main><h1>Main Article</h1><p>Useful body paragraph.</p></main>'
+            '<footer><p>Copyright Footer</p></footer>'
+            '<script><p>Hidden Script Text</p></script>'
+            '</body></html>'
+        )
+        rows = normalize_tika_xhtml(xhtml)
+        texts = [item['text'] for item in rows]
+        self.assertEqual(texts, ['Useful body paragraph.'])
+        self.assertEqual(rows[0]['anchor'], 'Main Article')
+
+    def test_tika_runtime_removes_default_size_limit_streams_uploads_and_adapts_heap(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading as _threading
+        from omniclip_rag.extensions.runtimes import tika_runtime
+
+        self.assertEqual(tika_runtime.MAX_TIKA_FILE_BYTES, 0)
+        self.assertEqual(tika_runtime._compute_adaptive_tika_heap_mb(available_mb=1024), 512)
+        self.assertEqual(tika_runtime._compute_adaptive_tika_heap_mb(available_mb=4096), 1536)
+        self.assertEqual(tika_runtime._compute_adaptive_tika_heap_mb(available_mb=16384), 3072)
+        self.assertEqual(tika_runtime.compute_tika_parse_timeout(5 * 1024 * 1024), 60.0)
+        self.assertGreater(tika_runtime.compute_tika_parse_timeout(150 * 1024 * 1024), 120.0)
+
+        received_bodies: list[bytes] = []
+
+        class _StreamHandler(BaseHTTPRequestHandler):
+            def do_PUT(self):
+                length = int(self.headers.get('Content-Length', '0') or 0)
+                received_bodies.append(self.rfile.read(length))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b'streamed ok')
+
+            def log_message(self, format, *args):
+                del format, args
+
+        server = HTTPServer(('127.0.0.1', 0), _StreamHandler)
+        thread = _threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        big_payload = (b'ABCD1234' * (300 * 1024))  # ~2.4 MiB across >1 read chunk
+        doc = TEST_ROOT / 'stream_upload.txt'
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_bytes(big_payload)
+        try:
+            port = int(server.server_port)
+            parsed = tika_runtime.parse_file_with_tika(
+                doc,
+                port=port,
+                timeout=10.0,
+                expected_pid=os.getpid(),
+            )
+            self.assertEqual(parsed.content, 'streamed ok')
+            self.assertEqual(received_bodies, [big_payload])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == '__main__':

@@ -28,6 +28,45 @@ from ...config import DataPaths
 from ..models import TikaRuntimeStatus
 
 
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ('dwLength', ctypes.wintypes.DWORD),
+        ('dwMemoryLoad', ctypes.wintypes.DWORD),
+        ('ullTotalPhys', ctypes.c_uint64),
+        ('ullAvailPhys', ctypes.c_uint64),
+        ('ullTotalPageFile', ctypes.c_uint64),
+        ('ullAvailPageFile', ctypes.c_uint64),
+        ('ullTotalVirtual', ctypes.c_uint64),
+        ('ullAvailVirtual', ctypes.c_uint64),
+        ('ullAvailExtendedVirtual', ctypes.c_uint64),
+    ]
+
+
+def read_available_memory_mb() -> int | None:
+    """Read currently available physical RAM in MiB, or None if unavailable."""
+
+    if os.name == 'nt':
+        try:
+            status = _MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return max(int(status.ullAvailPhys // (1024 * 1024)), 0)
+        except Exception:
+            return None
+        return None
+    try:
+        meminfo = Path('/proc/meminfo')
+        if meminfo.exists():
+            for line in meminfo.read_text(encoding='utf-8', errors='ignore').splitlines():
+                if line.startswith('MemAvailable:'):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(int(parts[1]) // 1024, 0)
+    except Exception:
+        return None
+    return None
+
+
 LOGGER = logging.getLogger(__name__)
 TIKA_VERSION = '3.2.3'
 DEFAULT_TIKA_PORT = 9998
@@ -47,10 +86,35 @@ HEALTHCHECK_PATH = '/tika'
 _PARSE_PATH = '/tika'
 _RMETA_PATH = '/rmeta'
 _HEALTHY_HTTP_CODES = {200, 204, 405, 415}
-MAX_TIKA_FILE_BYTES = 100 * 1024 * 1024
+MAX_TIKA_FILE_BYTES = 0
 MAX_JRE_ARCHIVE_FILES = 20_000
 MAX_JRE_ARCHIVE_BYTES = 1024 * 1024 * 1024
 DEFAULT_TIKA_MAX_HEAP_MB = 1024
+MIN_TIKA_HEAP_MB = 512
+MAX_TIKA_HEAP_MB = 3072
+_TIKA_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def _compute_adaptive_tika_heap_mb(*, available_mb: int | None = None) -> int:
+    """Choose a Java heap limit (-Xmx) adapted to current free physical memory."""
+
+    avail = available_mb if available_mb is not None else read_available_memory_mb()
+    if avail is None:
+        return DEFAULT_TIKA_MAX_HEAP_MB
+    safe_avail = int(avail)
+    budget = min(int(safe_avail * 0.35), max(safe_avail - 1024, MIN_TIKA_HEAP_MB))
+    clamped = max(MIN_TIKA_HEAP_MB, min(MAX_TIKA_HEAP_MB, budget))
+    rounded = ((clamped + 128) // 256) * 256
+    return max(MIN_TIKA_HEAP_MB, min(MAX_TIKA_HEAP_MB, rounded))
+
+
+def compute_tika_parse_timeout(file_size_bytes: int, base_timeout: float = 60.0) -> float:
+    """Scale Tika HTTP request timeout cleanly with file size up to 600s."""
+
+    safe_base = max(float(base_timeout or 60.0), 10.0)
+    extra_bytes = max(int(file_size_bytes or 0) - (20 * 1024 * 1024), 0)
+    extra_seconds = (extra_bytes / (50 * 1024 * 1024)) * 30.0
+    return min(600.0, max(safe_base, safe_base + extra_seconds))
 
 
 @dataclass(slots=True)
@@ -245,19 +309,18 @@ def parse_file_with_tika(
 
     path = Path(file_path).resolve()
     stat = path.stat()
-    if max_file_bytes > 0 and int(stat.st_size or 0) > max_file_bytes:
+    file_size = int(stat.st_size or 0)
+    if max_file_bytes > 0 and file_size > max_file_bytes:
         raise TikaParseError(
-            f'Tika input file exceeds max size limit ({int(stat.st_size)} > {max_file_bytes} bytes)',
+            f'Tika input file exceeds max size limit ({file_size} > {max_file_bytes} bytes)',
             code='tika_file_too_large',
         )
-    with path.open('rb') as handle:
-        payload = handle.read()
 
     errors: list[str] = []
     try:
         text_body = _tika_request(
             path,
-            payload,
+            file_size,
             port=port,
             timeout=timeout,
             request_path=_PARSE_PATH,
@@ -274,14 +337,14 @@ def parse_file_with_tika(
             )
         errors.append('text/plain: empty_body')
     except TikaParseError as exc:
-        if exc.code == 'tika_unverified_endpoint':
+        if exc.code in {'tika_unverified_endpoint', 'tika_response_too_large'}:
             raise
         errors.append(f'text/plain: {exc}')
 
     try:
         raw_json = _tika_request(
             path,
-            payload,
+            file_size,
             port=port,
             timeout=timeout,
             request_path=_RMETA_PATH,
@@ -300,7 +363,7 @@ def parse_file_with_tika(
             )
         errors.append('rmeta/json: empty_content')
     except TikaParseError as exc:
-        if exc.code == 'tika_unverified_endpoint':
+        if exc.code in {'tika_unverified_endpoint', 'tika_response_too_large'}:
             raise
         errors.append(f'rmeta/json: {exc}')
     except json.JSONDecodeError as exc:
@@ -325,6 +388,7 @@ class TikaSidecarManager:
         self._process: subprocess.Popen[str] | None = None
         self._job_handle = None
         self._install_root = ''
+        self._active_heap_mb: int = DEFAULT_TIKA_MAX_HEAP_MB
         atexit.register(self.shutdown)
 
     def status(self, paths: DataPaths) -> TikaRuntimeStatus:
@@ -395,12 +459,13 @@ class TikaSidecarManager:
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
             last_failure = 'Tika sidecar port ownership could not be verified.'
+            heap_mb = _compute_adaptive_tika_heap_mb()
             for attempt in range(3):
                 active_port = _allocate_local_port(self._port if attempt == 0 else 0)
                 self._active_port = active_port
                 command = [
                     status.java_path,
-                    f'-Xmx{DEFAULT_TIKA_MAX_HEAP_MB}m',
+                    f'-Xmx{heap_mb}m',
                     '-jar',
                     status.jar_path,
                     '--host',
@@ -408,6 +473,7 @@ class TikaSidecarManager:
                     '--port',
                     str(active_port),
                 ]
+                self._active_heap_mb = heap_mb
                 LOGGER.info('Starting isolated Tika sidecar on 127.0.0.1:%s: %s', active_port, command)
                 process = subprocess.Popen(
                     command,
@@ -695,9 +761,27 @@ def _emit_progress(callback, **payload) -> None:
     callback(dict(payload))
 
 
+def _read_tika_response(response) -> bytes:
+    # The source file is streamed, but the parser still needs the extracted
+    # response in memory. Budget for the decoded text and downstream copies.
+    available_mb = read_available_memory_mb()
+    budget_mb = 64 if available_mb is None else min(128, max(16, available_mb // 16))
+    limit = budget_mb * 1024 * 1024
+    expected_bytes = getattr(response, 'length', None)
+    payload = response.read(limit + 1)
+    if len(payload) > limit:
+        raise TikaParseError(
+            f'Tika extracted response exceeds the available-memory budget ({budget_mb} MiB).',
+            code='tika_response_too_large',
+        )
+    if isinstance(expected_bytes, int) and len(payload) != expected_bytes:
+        raise TikaParseError('Tika returned an incomplete response.', code='tika_transport_error')
+    return payload
+
+
 def _tika_request(
     path: Path,
-    payload: bytes,
+    file_size: int,
     *,
     port: int,
     timeout: float,
@@ -706,10 +790,12 @@ def _tika_request(
     expected_pid: int | None = None,
     job_handle=None,
 ) -> str:
+    content_length = max(int(file_size or 0), 0)
     headers = {
         'Accept': accept,
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': f'attachment; filename="{quote(path.name)}"',
+        'Content-Length': str(content_length),
     }
     if expected_pid is not None:
         conn = http.client.HTTPConnection('127.0.0.1', int(port), timeout=timeout)
@@ -728,9 +814,15 @@ def _tika_request(
                     'Connected TCP peer on Tika port is not owned by the managed sidecar process.',
                     code='tika_unverified_endpoint',
                 )
-            conn.request('PUT', request_path, body=payload, headers=headers)
+            conn.putrequest('PUT', request_path)
+            for key, value in headers.items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            with path.open('rb') as handle:
+                for chunk in iter(lambda: handle.read(_TIKA_UPLOAD_CHUNK_BYTES), b''):
+                    conn.send(chunk)
             response = conn.getresponse()
-            raw_body = response.read()
+            raw_body = _read_tika_response(response)
             charset = response.headers.get_content_charset('utf-8') or 'utf-8'
             decoded = raw_body.decode(charset, errors='replace')
             if int(response.status) >= 400:
@@ -755,15 +847,16 @@ def _tika_request(
                 pass
 
     url = f'http://127.0.0.1:{port}{request_path}'
-    request = urllib.request.Request(url=url, data=payload, headers=headers, method='PUT')
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            charset = response.headers.get_content_charset('utf-8')
-            return response.read().decode(charset, errors='replace')
+        with path.open('rb') as handle:
+            request = urllib.request.Request(url=url, data=handle, headers=headers, method='PUT')
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                charset = response.headers.get_content_charset('utf-8')
+                return _read_tika_response(response).decode(charset, errors='replace')
     except urllib.error.HTTPError as exc:
         body = ''
         try:
-            body = exc.read().decode('utf-8', errors='replace')
+            body = exc.read(64 * 1024).decode('utf-8', errors='replace')
         except Exception:
             body = ''
         raise TikaParseError(
@@ -1014,6 +1107,7 @@ __all__ = [
     'TikaSidecarManager',
     'build_manual_install_context',
     'check_tika_health',
+    'compute_tika_parse_timeout',
     'detect_tika_runtime',
     'install_tika_runtime',
     'parse_file_with_tika',

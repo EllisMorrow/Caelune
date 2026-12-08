@@ -84,6 +84,7 @@ Open the [latest release](https://github.com/EllisMorrow/Caelune/releases/latest
 - **Markdown and Logseq awareness** — understands Markdown content plus common Logseq properties, block references, and embeds.
 - **Hybrid retrieval** — combines SQLite FTS5, structure-aware scoring, LanceDB vector search, `BAAI/bge-m3`, and optional `BAAI/bge-reranker-v2-m3`.
 - **PDF and Tika extensions** — maintains separate extension indexes and returns unified results with explicit source labels. The Tika catalog exposes 1,290 format entries; real compatibility still depends on the source file and parser.
+  In v0.5.11, PDF parsing uses page progress to keep long documents moving, and Tika can regroup large saved webpages. Use the desktop extension incremental update to retry documents previously skipped.
 - **Event-driven live watch** — reacts to real file changes, waits for the configurable quiet period, and performs incremental updates in disposable worker processes.
 - **Visible query stages** — preparing, lexical recall, semantic recall, fusion, reranking, finalization, and context packing remain visible in the Query Console.
 - **Resource-aware execution** — Auto mode prefers a usable NVIDIA CUDA path and falls back safely when Windows Commit, physical memory, or GPU memory is insufficient.
