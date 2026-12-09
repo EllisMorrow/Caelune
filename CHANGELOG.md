@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## V0.5.12 - 2026-12-09
+
+- Extract searchable text from HTML and saved web archives while filtering embedded styles, scripts, navigation and image data. Split long web passages before vector encoding while keeping headings and code examples.
+- Incremental Tika updates reprocess previously indexed webpages once after upgrading, including files whose timestamps have not changed.
+- Extension tasks keep the stopping state visible until cancellation completes and label the Tika service stop action separately.
+
 ## V0.5.11 - 2026-12-09
 
 - PDF extraction adapts worker memory to system headroom and uses page progress to distinguish slow documents from stalled parsing. Large PDFs are no longer rejected solely for crossing the previous file-size or page-count limits.

@@ -34,6 +34,7 @@ from .build_state import (
     write_extension_diagnostic_report,
 )
 from .models import ExtensionDirectoryState, ExtensionIndexState, TikaFormatSupportTier
+from .normalizers.tika_output import WEB_CHUNK_CHARS, WEB_FORMATS, WEB_INDEX_VERSION
 from .paths import build_extension_data_paths
 from .registry import ExtensionRegistry, ExtensionRegistryState
 from .runtimes import TikaParseError, TikaSidecarManager, compute_tika_parse_timeout, parse_file_with_tika
@@ -57,7 +58,7 @@ EXTENSION_TEXT_CARRIER_TARGET_WORDS_MIN = 80
 EXTENSION_TEXT_CARRIER_TARGET_WORDS_MAX = 140
 EXTENSION_TEXT_CARRIER_HARD_WORDS = 180
 EXTENSION_PDF_PARSER_SCHEMA_VERSION = 'pdf-parser-v1'
-EXTENSION_TIKA_PARSER_SCHEMA_VERSION = 'tika-parser-v2'
+EXTENSION_TIKA_PARSER_SCHEMA_VERSION = 'tika-parser-v3'
 EXTENSION_SUPPORTED_PYPDF_RANGE = '>=7.2.0,<8.0.0'
 EXTENSION_SUPPORTED_TIKA_SERVER_VERSION = '3.2.3'
 EXTENSION_SUPPORTED_JAVA_RANGE = '21+'
@@ -2782,8 +2783,15 @@ class TikaExtensionService:
                 or (all_configured_roots and not _path_belongs_to_roots(path, all_configured_roots))
             )
         ]
+        web_versions = self.store.fetch_file_property('web_index_version')
+        legacy_web_paths = {
+            path for path, (_, _, format_id) in source_by_path.items()
+            if format_id in WEB_FORMATS and path in previous_manifest
+            and web_versions.get(path) != WEB_INDEX_VERSION
+        }
         changed_paths, retry_paths = _extension_incremental_paths(
-            self.extension_paths, build_context, current_manifest, previous_manifest, available_roots
+            self.extension_paths, build_context, current_manifest, previous_manifest, available_roots,
+            force_paths=legacy_web_paths,
         )
         if deleted_paths:
             self._delete_paths_from_index(deleted_paths)
@@ -3726,6 +3734,8 @@ def _extension_incremental_paths(
     current_manifest: dict[str, tuple[float, int]],
     previous_manifest: dict[str, tuple[float, int]],
     available_roots: tuple[str, ...],
+    *,
+    force_paths: set[str] | None = None,
 ) -> tuple[list[str], set[str]]:
     retry_paths = set(build_context.previous_retry_paths)
     build_context.pending_retry_paths.update(
@@ -3733,7 +3743,7 @@ def _extension_incremental_paths(
     )
     changed_paths = [
         path for path, metadata in current_manifest.items()
-        if previous_manifest.get(path) != metadata or path in retry_paths
+        if previous_manifest.get(path) != metadata or path in retry_paths or path in (force_paths or ())
     ]
     if build_context.state_payload is not None and (changed_paths or retry_paths):
         # SQLite can commit before vectors do. Persist the candidates before
@@ -3742,7 +3752,7 @@ def _extension_incremental_paths(
             set(changed_paths) | build_context.pending_retry_paths
         )
         write_extension_build_state(extension_paths, build_context.state_payload)
-    return changed_paths, retry_paths
+    return changed_paths, retry_paths | (force_paths or set())
 
 
 def _wait_for_extension_controls(
@@ -4089,6 +4099,8 @@ def _regroup_parsed_file(parsed, *, pipeline: str):
     group: list[object] = []
     group_mode = ''
     current_units = 0
+    current_chars = 0
+    web = getattr(parsed, 'page_properties', {}).get('format_id') in WEB_FORMATS
     for chunk in chunks:
         text = str(getattr(chunk, 'raw_text', '') or '').strip()
         if not text:
@@ -4098,6 +4110,7 @@ def _regroup_parsed_file(parsed, *, pipeline: str):
             group = [chunk]
             group_mode = chunk_mode
             current_units = _chunk_unit_count(text, group_mode)
+            current_chars = len(text)
             continue
         if group_mode == 'word' and chunk_mode == 'cjk':
             group_mode = 'cjk'
@@ -4110,7 +4123,7 @@ def _regroup_parsed_file(parsed, *, pipeline: str):
             should_flush = True
         elif prospective_units > hard_max and current_units > 0:
             should_flush = True
-        if should_flush:
+        if should_flush or (web and current_chars + len(text) + 2 > WEB_CHUNK_CHARS):
             _flush_regrouped_group(regrouped_chunks, group, pipeline=pipeline, parsed=parsed)
             group = [chunk]
             group_mode = chunk_mode
@@ -4118,6 +4131,7 @@ def _regroup_parsed_file(parsed, *, pipeline: str):
             continue
         group.append(chunk)
         current_units = prospective_units
+        current_chars += len(text) + 2
     _flush_regrouped_group(regrouped_chunks, group, pipeline=pipeline, parsed=parsed)
     if regrouped_chunks:
         parsed.chunks = regrouped_chunks

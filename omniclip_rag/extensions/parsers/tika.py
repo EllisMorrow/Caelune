@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterable
 
 from ...models import ChunkRecord, ParsedFile
-from ..normalizers.tika_output import normalize_tika_content
+from ..normalizers.tika_output import WEB_FORMATS, WEB_INDEX_VERSION, normalize_tika_content, normalize_web_content
 from ..runtimes.tika_runtime import TikaParsedContent
 
 _FORMAT_SUFFIX_ALIASES: dict[str, tuple[str, ...]] = {
@@ -98,7 +98,9 @@ def parse_tika_file(
     resolved_source_sha1 = _sha1_file(resolved_path) if source_file_sha1 is None else str(source_file_sha1 or '')
     relative_path = str(resolved_path)
     title = resolved_path.name
-    normalized = normalize_tika_content(
+    web = format_id in WEB_FORMATS
+    normalize = normalize_web_content if web else normalize_tika_content
+    normalized = normalize(
         parsed_content.content,
         content_type=parsed_content.content_type,
         metadata=parsed_content.metadata,
@@ -119,6 +121,7 @@ def parse_tika_file(
         kind='tika',
         page_properties={
             'format_id': format_id,
+            **({'web_index_version': WEB_INDEX_VERSION} if web else {}),
             'source_file_sha1': resolved_source_sha1,
             'tika_strategy': parsed_content.strategy,
             'tika_content_type': parsed_content.content_type,
@@ -145,6 +148,7 @@ def parse_tika_file(
                 raw_text=text,
                 properties={
                     'format_id': format_id,
+            **({'web_index_version': WEB_INDEX_VERSION} if web else {}),
                     'source_root': str(source_root),
                     'tag': str(row.get('tag') or ''),
                     'tika_strategy': parsed_content.strategy,

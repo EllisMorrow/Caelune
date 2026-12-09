@@ -1660,6 +1660,56 @@ class QtUiTests(unittest.TestCase):
             workspace.deleteLater()
             app.processEvents()
 
+    def test_extension_stop_stays_visible_through_heartbeat_and_task_completion(self) -> None:
+        app = get_app()
+        for language, pipeline, action in [('zh-CN', 'pdf', 'scan_once'), ('en', 'tika', 'rebuild')]:
+            with self.subTest(language=language, pipeline=pipeline):
+                paths = ensure_data_paths(str(TEST_ROOT / f'extension_stop_{pipeline}'), str(SAMPLE_ROOT))
+                config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root), vector_backend='disabled')
+                workspace = ConfigWorkspace(config=config, paths=paths, language_code=language, theme=build_theme('light', 100))
+                try:
+                    messages = []
+                    workspace.statusMessageChanged.connect(messages.append)
+                    source = config_workspace_module.normalize_vault_path(str(SAMPLE_ROOT))
+                    workspace._extension_task_worker = object()
+                    workspace._extension_task_key = f'{action}:{pipeline}'
+                    workspace._extension_active_source_key = (pipeline, source) if action == 'scan_once' else None
+                    workspace._extension_cancel_event = threading.Event()
+                    workspace._extension_state.snapshot.tika.runtime.running = True
+                    late = {'pipeline': pipeline, 'stage_status': 'write_vector', 'overall_percent': 92, 'close_safe': False}
+                    workspace._handle_extension_task_progress(late)
+                    workspace._refresh_extension_action_buttons()
+                    workspace.ext_stop_button.click()
+                    workspace._handle_extension_task_progress({**late, 'heartbeat_only': True, 'overall_percent': 99})
+                    workspace._handle_extension_source_progress(pipeline, source, late)
+                    self.assertEqual(workspace._extension_global_progress['stage_status'], 'cancelling')
+                    self.assertEqual(workspace.ext_global_progress_label.text(), text(language, 'extensions_task_cancel_requested'))
+                    self.assertEqual(workspace.ext_stop_button.text(), text(language, 'extensions_global_stopping'))
+                    self.assertFalse(workspace.ext_stop_button.isEnabled())
+                    report = SimpleNamespace(cancelled=True, resume_available=action == 'rebuild')
+                    payload = {'pipeline': pipeline, 'source_path': source, 'report': report, 'action': action}
+                    with patch.object(workspace, '_request_extension_state_reload'):
+                        if action == 'scan_once':
+                            workspace._after_extension_source_task(payload)
+                            self.assertEqual(workspace._extension_source_progress[(pipeline, source)], messages[-1])
+                        else:
+                            workspace._after_extension_rebuild(payload)
+                    workspace._on_extension_task_finished()
+                    self.assertEqual(workspace._extension_global_progress['stage_status'], 'cancelled')
+                    self.assertTrue(workspace._extension_global_progress['close_safe'])
+                    self.assertEqual(workspace.ext_global_progress_bar.value(), 92)
+                    self.assertEqual(workspace.ext_global_progress_label.text(), text(language, 'extensions_progress_stopped'))
+                    self.assertEqual(workspace.ext_stop_button.text(), text(language, 'extensions_global_stop_tika'))
+                    self.assertTrue(workspace.ext_stop_button.isEnabled())
+                    workspace._extension_state.snapshot.tika.runtime.running = False
+                    workspace._refresh_extension_action_buttons()
+                    self.assertEqual(workspace.ext_stop_button.text(), text(language, 'extensions_global_stop'))
+                    self.assertFalse(workspace.ext_stop_button.isEnabled())
+                finally:
+                    workspace._extension_task_worker = None
+                    workspace.deleteLater()
+                    app.processEvents()
+
     def test_extension_global_progress_uses_busy_bar_for_single_file_pdf_inspection(self) -> None:
         app = get_app()
         theme = build_theme('light', 100)

@@ -10,6 +10,7 @@ import json
 import logging
 import ntpath
 import os
+import re
 import shutil
 import socket
 import struct
@@ -296,6 +297,38 @@ def check_tika_health(port: int = DEFAULT_TIKA_PORT, timeout: float = 1.0) -> bo
         return False
 
 
+def _read_web_document(path: Path, file_size: int) -> str:
+    from email import policy
+    from email.parser import BytesParser
+
+    available_mb = read_available_memory_mb()
+    # The MIME decoder needs temporary copies. Large archives can still use
+    # the isolated Java parser when the Python text path is over budget.
+    budget_mb = min(256, max(16, (available_mb or 512) // 16))
+    if file_size > budget_mb * 1024 * 1024:
+        return ''
+    try:
+        if path.suffix.lower() in {'.html', '.htm'}:
+            raw = path.read_bytes()
+            match = re.search(br'<meta[^>]+charset\s*=\s*["\x27]?([\w.-]+)', raw[:8192], re.I)
+            encoding = match.group(1).decode('ascii') if match else 'utf-8-sig'
+            return raw.decode(encoding, errors='replace')
+        with path.open('rb') as source:
+            message = BytesParser(policy=policy.default).parse(source)
+        start = str(message.get_param('start') or '').strip('<>')
+        html = [
+            part for part in message.walk()
+            if part.get_content_type() == 'text/html' and part.get_content_disposition() != 'attachment'
+        ]
+        if not html:
+            return ''
+        root = next((part for part in html if start and str(part.get('Content-ID') or '').strip('<>') == start), html[0])
+        result = root.get_content(errors='replace')
+        return result if isinstance(result, str) else ''
+    except (LookupError, OSError, ValueError, TypeError, MemoryError):
+        return ''
+
+
 def parse_file_with_tika(
     file_path: Path,
     *,
@@ -315,6 +348,25 @@ def parse_file_with_tika(
             f'Tika input file exceeds max size limit ({file_size} > {max_file_bytes} bytes)',
             code='tika_file_too_large',
         )
+
+    if path.suffix.lower() in {'.html', '.htm', '.mhtml', '.mht'}:
+        from ..normalizers.tika_output import normalize_web_content
+
+        web_source = _read_web_document(path, file_size)
+        if web_source and normalize_web_content(web_source, content_type='text/html'):
+            return TikaParsedContent(web_source, 'text/html', 'web_source_html', None)
+        content_type = 'application/xhtml+xml'
+        try:
+            body = _tika_request(
+                path, file_size, port=port, timeout=timeout,
+                request_path=_PARSE_PATH, accept=content_type,
+                expected_pid=expected_pid, job_handle=job_handle,
+            )
+            if normalize_web_content(body, content_type=content_type):
+                return TikaParsedContent(body, content_type, 'web_xhtml', None)
+        except TikaParseError as exc:
+            if exc.code in {'tika_unverified_endpoint', 'tika_response_too_large'}:
+                raise
 
     errors: list[str] = []
     try:

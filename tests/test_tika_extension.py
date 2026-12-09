@@ -143,6 +143,41 @@ class TikaExtensionTests(unittest.TestCase):
         rows = normalize_tika_content(json.dumps(payload), content_type='application/json', metadata=payload)
         self.assertEqual([row['text'] for row in rows], ['Doc body line 1.', 'Doc body line 2.'])
 
+    def test_mhtml_selects_root_html_and_excludes_styles_and_attachments(self) -> None:
+        from email.message import EmailMessage
+        from tempfile import TemporaryDirectory
+
+        archive = EmailMessage()
+        archive.make_related()
+        archive.set_param('start', '<article>')
+        attachment = EmailMessage()
+        attachment.set_content('<p>UnrelatedHtml</p>', subtype='html')
+        archive.attach(attachment)
+        article = EmailMessage()
+        article.set_content(
+            '<html><head><title>ArchiveTitle</title><style>.poison{x:y}</style></head>'
+            '<body><header><h1>ArticleHeading</h1></header><p>UsefulArticle</p>'
+            '<script>PoisonScript</script><nav>UnrelatedNav</nav>'
+            '<img src="data:image/png;base64,BBBB" />'
+            '<pre>.cssExample { color: red; }</pre></body></html>',
+            subtype='html',
+        )
+        article['Content-ID'] = '<article>'
+        archive.attach(article)
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'paper.mht'
+            path.write_bytes(archive.as_bytes())
+            from omniclip_rag.extensions.parsers.tika import parse_tika_file
+            with patch('omniclip_rag.extensions.runtimes.tika_runtime._tika_request') as java:
+                result = parse_file_with_tika(path)
+                java.assert_not_called()
+            parsed = parse_tika_file(path.parent, path, result, format_id='mhtml')
+        body = '\n'.join(chunk.raw_text for chunk in parsed.chunks)
+        for term in ('ArchiveTitle', 'ArticleHeading', 'UsefulArticle', 'cssExample'):
+            self.assertIn(term, body)
+        for term in ('UnrelatedHtml', 'PoisonScript', 'UnrelatedNav', 'data:image', '.poison'):
+            self.assertNotIn(term, body)
+
     def test_parse_file_with_tika_prefers_plain_text(self) -> None:
         source = TEST_ROOT / 'plain.txt'
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -409,7 +444,7 @@ class TikaExtensionTests(unittest.TestCase):
             html_path.write_text('v2-updated', encoding='utf-8')
             progress_events: list[dict[str, object]] = []
             with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._fake_tika_parse):
-                report = service.scan_once(on_progress=progress_events.append)
+                report = service.scan_once(source_paths=[str(source_root)], on_progress=progress_events.append)
         finally:
             service.close()
 
@@ -430,7 +465,7 @@ class TikaExtensionTests(unittest.TestCase):
         recovered.vector_index = _FakeProgressVectorIndex()
         try:
             with patch('omniclip_rag.extensions.service.parse_file_with_tika', side_effect=self._fake_tika_parse) as parse:
-                retried = recovered.scan_once()
+                retried = recovered.scan_once(source_paths=[str(source_root)])
             parse.assert_called_once()
             self.assertEqual(retried.parsed_files, 1)
             self.assertGreater(retried.reencoded_chunks, 0)
@@ -878,6 +913,50 @@ class TikaIncrementalDedupTests(unittest.TestCase):
         del port, timeout
         body = Path(file_path).read_text(encoding='utf-8')
         return TikaParsedContent(content=body, content_type='text/html', strategy='text_plain', metadata=None)
+
+    def test_unchanged_legacy_web_archive_is_replaced_once(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        old = TikaParsedContent('oldcssmarker oldbase64marker', 'text/plain', 'text_plain', None)
+        new = TikaParsedContent(
+            '<html><body><div><style>.oldcssmarker { color: red; }</style>'
+            '<h1>WebTitleMarker</h1><p>RealBodyMarker</p>'
+            '<p>Reference <img src="data:image/png;base64,AAAA" /></p>'
+            '<pre>.codeExample { color: green; }</pre>'
+            '<p>' + ('Sentence content. ' * 200) + '</p></div></body></html>',
+            'application/xhtml+xml', 'web_xhtml', None,
+        )
+        with TemporaryDirectory() as temp:
+            _, sources, config, paths = self._write_tika_state(Path(temp))
+            target = sources / 'article.html'
+            target.write_text('unchanged input', encoding='utf-8')
+            svc = TikaExtensionService(config, paths, runtime_manager=_FakeTikaRuntimeManager())
+            vectors = _FakeProgressVectorIndex()
+            svc._vector_enabled = True
+            svc.vector_index = vectors
+            try:
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', return_value=old):
+                    svc.full_rebuild()
+                svc.store.connection.execute(
+                    "UPDATE files SET page_properties_json=json_remove(page_properties_json, '$.web_index_version')"
+                )
+                svc.store.connection.commit()
+                current = target.stat()
+                with patch('omniclip_rag.extensions.service.parse_file_with_tika', return_value=new) as parse:
+                    report = svc.scan_once()
+                    self.assertEqual(report.parsed_files, 1)
+                    self.assertEqual(svc.scan_once().parsed_files, 0)
+                    parse.assert_called_once()
+                self.assertEqual((target.stat().st_mtime_ns, target.stat().st_size), (current.st_mtime_ns, current.st_size))
+                self.assertFalse(svc.store.search_candidates('oldcssmarker', 5))
+                for token in ('WebTitleMarker', 'RealBodyMarker', 'codeExample'):
+                    self.assertTrue(svc.store.search_candidates(token, 5), token)
+                rows = svc.store.fetch_all_rendered_chunks()
+                self.assertTrue(all(len(row['rendered_text']) <= 1400 for row in rows))
+                self.assertEqual(vectors.stored_chunk_ids, {row['chunk_id'] for row in rows})
+                self.assertTrue(vectors.deleted_batches)
+            finally:
+                svc.close()
 
     def test_tika_scan_once_skips_unchanged_and_backfills_old_indexes_with_safety_guards(self) -> None:
         import tempfile

@@ -732,6 +732,14 @@ class MetadataStore:
             if row["source_path"]
         }
 
+    def fetch_file_property(self, name: str) -> dict[str, object]:
+        rows = self.connection.execute(
+            "SELECT source_path, CASE WHEN json_valid(page_properties_json) "
+            "THEN json_extract(page_properties_json, ?) END AS value FROM files",
+            (f'$.{name}',),
+        )
+        return {row['source_path']: row['value'] for row in rows}
+
     def fetch_file_index_state(self, source_paths: Iterable[str]) -> dict[str, dict[str, object]]:
         """Fetch stored file hashes and ordered chunk signatures for unchanged-file checks."""
         targets = [str(item).strip() for item in source_paths if str(item).strip()]

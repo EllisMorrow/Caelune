@@ -532,6 +532,49 @@ def build_text_pdf(lines: list[str]) -> bytes:
 
 
 class PdfIncrementalDedupTests(unittest.TestCase):
+    def test_cancelled_pdf_source_update_retries_same_file_on_next_update(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'source'
+            source.mkdir()
+            target = source / 'test.pdf'
+            write_text_pdf(target, ['Pdf retry after cancellation'])
+            paths = ensure_data_paths(str(root / 'data'), str(source))
+            config = AppConfig(vault_path=str(source), data_root=str(paths.global_root), vector_backend='disabled')
+            state = ExtensionRegistryState()
+            state.pdf_config.enabled = True
+            state.pdf_config.source_directories = [
+                ExtensionSourceDirectory(path=str(source), selected=True, state=ExtensionDirectoryState.ENABLED)
+            ]
+            ExtensionRegistry().save(paths, state)
+            svc = PdfExtensionService(config, paths, probe_vector_runtime=False)
+            svc._vector_enabled = True
+            svc.vector_index = _FakeProgressVectorIndex()
+            cancelled = threading.Event()
+            progress = []
+
+            def stop_during_write(payload):
+                progress.append(payload)
+                if payload.get('stage_status') == 'write_vector':
+                    cancelled.set()
+
+            try:
+                report = svc.scan_once(source_paths=[str(source)], on_progress=stop_during_write, cancel_event=cancelled)
+                self.assertTrue(report.cancelled)
+                self.assertTrue(any(item.get('stage_status') == 'write_vector' for item in progress))
+                pending = read_extension_build_state(svc.extension_paths)
+                self.assertIn(str(target.resolve()), pending['retry_paths'])
+                self.assertFalse(svc.vector_index.stored_chunk_ids)
+                retried = svc.scan_once(source_paths=[str(source)])
+                self.assertEqual(retried.parsed_files, 1)
+                self.assertEqual(retried.reencoded_chunks, 1)
+                self.assertTrue(svc.store.search_candidates('retry after cancellation', 5))
+                self.assertIsNone(read_extension_build_state(svc.extension_paths))
+            finally:
+                svc.close()
+
     def test_pdf_scan_once_skips_unchanged_and_guards_old_incomplete_and_settings_changes(self) -> None:
         import tempfile
 

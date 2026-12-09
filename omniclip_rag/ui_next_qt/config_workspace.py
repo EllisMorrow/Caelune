@@ -3854,6 +3854,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
             return self._tr('extensions_progress_stage_cleanup')
         if normalized == 'cancelling':
             return self._tr('extensions_status_cancelling')
+        if normalized == 'cancelled':
+            return self._tr('extensions_progress_stopped')
         return self._extension_pipeline_label(pipeline)
 
     def _reset_extension_progress_activity(self) -> None:
@@ -3887,7 +3889,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         stage_status = str(payload.get('stage_status') or '').strip().lower()
         if stage_status not in {'inspect_pdf', 'inspect_tika', 'parse_pdf', 'parse_tika'}:
             return False
-        if stage_status in {'failed', 'finalizing', 'cancelling'}:
+        if stage_status in {'failed', 'finalizing', 'cancelling', 'cancelled'}:
             return False
         total = max(int(payload.get('total') or 0), 0)
         return total <= 1
@@ -3981,7 +3983,14 @@ class ConfigWorkspace(QtWidgets.QWidget):
         current_status = self._extension_status_for_pipeline(current_pipeline)
         self.ext_preflight_button.setEnabled(not busy and not remote_busy)
         self.ext_rebuild_button.setEnabled(not busy and not remote_busy)
-        self.ext_stop_button.setEnabled(busy or runtime.running or runtime.starting)
+        cancelling = busy and self._extension_stop_pending()
+        runtime_only = not busy and not remote_busy and (runtime.running or runtime.starting)
+        self.ext_stop_button.setEnabled((busy and not cancelling) or runtime_only)
+        self.ext_stop_button.setText(self._tr(
+            'extensions_global_stopping' if cancelling
+            else 'extensions_global_stop_tika' if runtime_only
+            else 'extensions_global_stop'
+        ))
         self.ext_open_logs_button.setEnabled(True)
         self.ext_open_diagnostics_button.setEnabled(True)
         self.ext_clear_resume_button.setEnabled(not busy and bool(getattr(current_status, 'resume_available', False)))
@@ -4009,7 +4018,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
         skipped = max(int(payload.get('skipped_files') or 0), 0)
         errors = max(int(payload.get('error_count') or payload.get('failed_files') or 0), 0)
         use_busy_bar = self._extension_progress_should_use_busy_bar(payload)
-        if stage_status == 'failed':
+        if stage_status == 'cancelling':
+            headline = self._tr('extensions_task_cancel_requested')
+        elif stage_status == 'cancelled':
+            headline = self._tr('extensions_progress_stopped')
+        elif stage_status == 'failed':
             headline = self._tr('extensions_progress_failed')
         elif use_busy_bar:
             headline = self._tr('extensions_progress_stage_active', stage=stage_label)
@@ -4143,8 +4156,37 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.statusMessageChanged.emit(message or self._tr('extensions_task_failed_generic'))
         self._append_log(traceback_text.strip() or message, focus_log=True)
 
+    def _extension_stop_pending(self) -> bool:
+        return self._extension_cancel_event is not None and self._extension_cancel_event.is_set()
+
+    def _show_extension_task_stopped(self, pipeline: str, report, *, retry_update: bool = False) -> str:
+        resumable = bool(getattr(report, 'resume_available', False))
+        status = self._extension_status_for_pipeline(pipeline)
+        status.build_in_progress = False
+        status.resume_available = resumable
+        status.index_state = ExtensionIndexState.RESUMABLE if resumable else ExtensionIndexState.INTERRUPTED
+        if resumable:
+            key = 'extensions_task_cancelled_resume_available'
+        elif retry_update:
+            key = 'extensions_task_cancelled_retry_update'
+        else:
+            key = 'extensions_task_cancelled'
+        message = self._tr(key)
+        self._extension_global_progress = {
+            'pipeline': pipeline,
+            'stage_status': 'cancelled',
+            'overall_percent': float((self._extension_global_progress or {}).get('overall_percent') or 0.0),
+            'close_safe': True,
+            'recent_issue': message,
+        }
+        self._refresh_extension_global_progress_ui()
+        self._request_extension_state_reload()
+        self.statusMessageChanged.emit(message)
+        self._append_log(message)
+        return message
+
     def _handle_extension_task_progress(self, payload: object) -> None:
-        if not isinstance(payload, dict):
+        if self._extension_stop_pending() or not isinstance(payload, dict):
             return
         self._extension_global_progress = dict(payload)
         self._update_extension_progress_activity(self._extension_global_progress)
@@ -4249,17 +4291,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         pipeline = str(payload.get('pipeline') or 'pdf')
         report = payload.get('report')
         if bool(getattr(report, 'cancelled', False)):
-            self._extension_global_progress = {
-                'stage_status': 'finalizing',
-                'overall_percent': float((self._extension_global_progress or {}).get('overall_percent') or 0.0),
-                'close_safe': True,
-                'recent_issue': self._tr('extensions_status_resumable'),
-            }
-            self._refresh_extension_global_progress_ui()
-            self._request_extension_state_reload()
-            message = self._tr('extensions_task_cancelled_resume_available' if bool(getattr(report, 'resume_available', False)) else 'extensions_task_cancelled')
-            self.statusMessageChanged.emit(message)
-            self._append_log(message)
+            self._show_extension_task_stopped(pipeline, report)
             return
         self._request_extension_state_reload()
         if pipeline == 'tika':
@@ -4319,7 +4351,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         return True
 
     def _handle_extension_source_progress(self, pipeline: str, source_path: str, payload: object) -> None:
-        if not isinstance(payload, dict):
+        if self._extension_stop_pending() or not isinstance(payload, dict):
             return
         stage_label = self._extension_source_stage_text(pipeline, str(payload.get('stage_status') or ''))
         percent = float(payload.get('overall_percent') or 0.0)
@@ -4518,11 +4550,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
         action = str(payload.get('action') or 'rebuild')
         report = payload.get('report')
         if bool(getattr(report, 'cancelled', False)):
-            message = self._tr('extensions_task_cancelled_resume_available' if bool(getattr(report, 'resume_available', False)) else 'extensions_task_cancelled')
+            message = self._show_extension_task_stopped(pipeline, report, retry_update=action == 'scan_once')
             self._set_extension_source_progress(pipeline, source_path, message)
-            self.statusMessageChanged.emit(message)
-            self._append_log(message)
-            self._request_extension_state_reload()
             return
         if action == 'delete' and source_path:
             removed = self._remove_extension_source_directory(pipeline, source_path)
@@ -5263,7 +5292,9 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _handle_extension_stop_action(self, _checked: bool = False) -> None:
         runtime = self._extension_state.snapshot.tika.runtime
         if self._extension_task_worker is not None:
-            if self._extension_cancel_event is not None and not self._extension_cancel_event.is_set():
+            if self._extension_stop_pending():
+                return
+            if self._extension_cancel_event is not None:
                 self._extension_cancel_event.set()
             pipeline = 'tika' if isinstance(self._extension_task_key, str) and ':tika' in self._extension_task_key else 'pdf'
             status = self._extension_status_for_pipeline(pipeline)
@@ -5273,10 +5304,17 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 **(self._extension_global_progress or {}),
                 'pipeline': pipeline,
                 'stage_status': 'cancelling',
-                'recent_issue': self._tr('extensions_task_cancel_requested'),
+                'recent_issue': '',
+                'heartbeat_only': False,
+                'watchdog_stalled': False,
                 'close_safe': False,
             }
+            if self._extension_active_source_key is not None:
+                self._set_extension_source_progress(
+                    *self._extension_active_source_key, self._tr('extensions_status_cancelling')
+                )
             self._refresh_extension_overview()
+            self._refresh_extension_action_buttons()
             self._refresh_extension_global_progress_ui()
             self.statusMessageChanged.emit(self._tr('extensions_task_cancel_requested'))
             self._append_log(self._tr('extensions_task_cancel_requested'))
