@@ -1559,12 +1559,13 @@ class PdfExtensionService:
                 pipeline=build_context.pipeline,
                 eta_seconds=_estimate_eta_seconds(started_at=build_context.start_monotonic, current=current, total=total),
             )
-            self._delete_paths_from_index([path])
-            outcome = self._replace_one_pdf(source_root, pdf_path, build_context=build_context)
+            outcome = self._replace_one_pdf(source_root, pdf_path, build_context=build_context, replace_existing=True)
             parsed_files += 1
-            mutated_paths.append(path)
-            if outcome.status != 'indexed':
+            if outcome.status == 'indexed':
+                mutated_paths.append(path)
+            else:
                 skipped_files += 1
+                build_context.pending_retry_paths.add(path)
                 if outcome.reason:
                     _remember_recent_issue(recent_issues, outcome.reason)
         if metadata_touches:
@@ -1643,7 +1644,10 @@ class PdfExtensionService:
         )
         return len(deleted_paths), skipped_files, unchanged_skipped_files, parsed_files, reencoded_chunks, recent_issues
 
-    def _replace_one_pdf(self, source_root: Path, pdf_path: Path, *, build_context: ExtensionBuildContext | None = None) -> ExtensionFileOutcome:
+    def _replace_one_pdf(
+        self, source_root: Path, pdf_path: Path, *,
+        build_context: ExtensionBuildContext | None = None, replace_existing: bool = False,
+    ) -> ExtensionFileOutcome:
         resolved = pdf_path.resolve()
         progress_cb: Callable[[dict[str, object]], None] | None = None
         if build_context is not None and build_context.on_progress is not None:
@@ -1661,7 +1665,7 @@ class PdfExtensionService:
             parsed = _parse_pdf_file(source_root, resolved)
         except Exception as exc:
             LOGGER.warning('PDF extension skipped broken file: %s (%s: %s)', resolved, type(exc).__name__, exc)
-            reason = f'{resolved.name} · {type(exc).__name__}'
+            reason = f'{resolved.name} · {exc or type(exc).__name__}'
             _append_issue_log(
                 getattr(build_context, 'issue_log', None),
                 pipeline='pdf',
@@ -1695,6 +1699,8 @@ class PdfExtensionService:
                 advice=_regroup_advice(),
             )
             LOGGER.info('PDF extension regrouped oversize text carrier: %s (%s chunks -> %s chunks)', resolved, chunk_count, regrouped_count)
+        if replace_existing:
+            self._delete_paths_from_index([str(resolved)])
         self.store.replace_file(parsed)
         rendered_payloads = [
             (chunk.chunk_id, chunk.raw_text)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## V0.5.13 - 2026-12-10
+
+- PDF preflight and indexing retry unusually deep page trees with a bounded traversal. Incremental updates preserve the previous index when a file cannot be parsed and retry it on the next scan.
+
 ## V0.5.12 - 2026-12-09
 
 - Extract searchable text from HTML and saved web archives while filtering embedded styles, scripts, navigation and image data. Split long web passages before vector encoding while keeping headings and code examples.

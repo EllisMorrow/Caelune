@@ -19,7 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from pypdf import PdfReader
+from pypdf import PdfReader, apply_configuration, get_configuration
+from pypdf.errors import LimitReachedError
 
 from ...models import ChunkRecord, ParsedFile
 from ..normalizers.pdf import normalize_pdf_pages
@@ -29,6 +30,7 @@ LOGGER = logging.getLogger(__name__)
 MAX_PDF_FILE_BYTES = 0
 MAX_PDF_PAGES = 0
 MAX_PDF_EXTRACTED_CHARS = 5_000_000
+_PDF_COMPAT_PAGE_TREE_DEPTH = 512
 DEFAULT_PDF_INSPECT_TIMEOUT_SECONDS = 15.0
 DEFAULT_PDF_PARSE_TIMEOUT_SECONDS = 30.0
 DEFAULT_PDF_WORKER_MEMORY_MB = 512
@@ -79,6 +81,22 @@ def _sha1_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _read_pdf_page_tree(path: Path) -> tuple[PdfReader, int]:
+    reader = PdfReader(str(path))
+    try:
+        return reader, len(reader.pages)
+    except LimitReachedError as exc:
+        if (
+            not str(exc).startswith('Maximum page tree depth reached:')
+            or get_configuration().page_tree_maximum_depth >= _PDF_COMPAT_PAGE_TREE_DEPTH
+        ):
+            raise
+
+    # pypdf keeps its cycle and entry checks active during the bounded retry.
+    with apply_configuration(page_tree_maximum_depth=_PDF_COMPAT_PAGE_TREE_DEPTH):
+        return reader, len(reader.pages)
+
+
 def _inspect_pdf_file_inprocess(
     absolute_path: Path,
     *,
@@ -86,8 +104,7 @@ def _inspect_pdf_file_inprocess(
     max_pages: int = MAX_PDF_PAGES,
 ) -> dict[str, int]:
     size = _validate_pdf_file_size(absolute_path, max_file_bytes)
-    reader = PdfReader(str(absolute_path))
-    page_count = int(len(reader.pages))
+    _, page_count = _read_pdf_page_tree(absolute_path)
     if max_pages > 0 and page_count > max_pages:
         raise ValueError(f'PDF page count exceeds limit ({page_count} > {max_pages})')
     return {
@@ -105,8 +122,7 @@ def _extract_pdf_pages_inprocess(
     on_page_progress: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, object]]:
     _validate_pdf_file_size(absolute_path, max_file_bytes)
-    reader = PdfReader(str(absolute_path))
-    page_count = int(len(reader.pages))
+    reader, page_count = _read_pdf_page_tree(absolute_path)
     if max_pages > 0 and page_count > max_pages:
         raise ValueError(f'PDF page count exceeds limit ({page_count} > {max_pages})')
     pages: list[dict[str, object]] = []

@@ -4,8 +4,14 @@ import sys
 import threading
 import time
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
+from pypdf import PdfWriter, get_configuration
+from pypdf.errors import PdfReadError
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject
 
 import omniclip_rag  # noqa: F401
 
@@ -18,13 +24,44 @@ from omniclip_rag.extensions.normalizers.pdf import normalize_pdf_pages
 from omniclip_rag.extensions.registry import ExtensionRegistry, ExtensionRegistryState
 from omniclip_rag.extensions.service import PdfExtensionService
 from omniclip_rag.extensions.paths import build_extension_data_paths
-from omniclip_rag.extensions.parsers.pdf import parse_pdf_file
+from omniclip_rag.extensions.parsers.pdf import extract_pdf_pages, inspect_pdf_file, parse_pdf_file
 from omniclip_rag.models import ChunkRecord, ParsedFile
 from omniclip_rag.service import OmniClipService
 from omniclip_rag.storage import MetadataStore
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = ROOT / '.tmp' / 'test_pdf_extension'
+
+
+@pytest.mark.parametrize('cyclic', [False, True])
+def test_pdf_deep_page_tree_retry(tmp_path, cyclic):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=100, height=200)
+    root = writer.root_object.raw_get('/Pages')
+    parent = root
+    for _ in range(105):
+        node = DictionaryObject({
+            NameObject('/Type'): NameObject('/Pages'),
+            NameObject('/Count'): NumberObject(1),
+            NameObject('/Parent'): parent,
+        })
+        reference = writer._add_object(node)
+        parent.get_object()[NameObject('/Kids')] = ArrayObject([reference])
+        parent = reference
+    page[NameObject('/Parent')] = parent
+    parent.get_object()[NameObject('/Kids')] = ArrayObject([root if cyclic else page.indirect_reference])
+    output = BytesIO()
+    writer.write(output)
+    path = tmp_path / 'deep.pdf'
+    path.write_bytes(output.getvalue())
+
+    if cyclic:
+        with pytest.raises(PdfReadError, match='cyclic page references'):
+            inspect_pdf_file(path, isolated=False)
+    else:
+        assert inspect_pdf_file(path, isolated=False)['page_count'] == 1
+        assert extract_pdf_pages(path, isolated=False) == [{'page_no': 1, 'text': ''}]
+    assert get_configuration().page_tree_maximum_depth == 100
 
 
 class _FakeProgressVectorIndex:
@@ -532,6 +569,38 @@ def build_text_pdf(lines: list[str]) -> bytes:
 
 
 class PdfIncrementalDedupTests(unittest.TestCase):
+    def test_pdf_parse_failure_preserves_index_and_retries(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'pdfs'
+            source.mkdir()
+            target = source / 'test.pdf'
+            write_text_pdf(target, ['Original PDF phrase'])
+            paths = ensure_data_paths(str(root / 'data'), str(source))
+            config = AppConfig(vault_path=str(source), data_root=str(paths.global_root), vector_backend='disabled')
+            state = ExtensionRegistryState()
+            state.pdf_config.enabled = True
+            state.pdf_config.source_directories = [
+                ExtensionSourceDirectory(path=str(source), selected=True, state=ExtensionDirectoryState.ENABLED)
+            ]
+            ExtensionRegistry().save(paths, state)
+            svc = PdfExtensionService(config, paths, probe_vector_runtime=False)
+            try:
+                self.assertEqual(svc.scan_once(source_paths=[str(source)]).skipped_files, 0)
+                target.write_bytes(b'Invalid replacement PDF')
+                self.assertEqual(svc.scan_once(source_paths=[str(source)]).skipped_files, 1)
+                self.assertTrue(svc.store.search_candidates('Original PDF phrase', 5))
+                retry = extension_service._read_extension_index_signature(svc.extension_paths)
+                self.assertIn(str(target.resolve()), retry['retry_paths'])
+                write_text_pdf(target, ['New replacement PDF phrase'])
+                self.assertEqual(svc.scan_once(source_paths=[str(source)]).skipped_files, 0)
+                self.assertTrue(svc.store.search_candidates('New replacement PDF phrase', 5))
+                self.assertEqual(svc.scan_once(source_paths=[str(source)]).parsed_files, 0)
+            finally:
+                svc.close()
+
     def test_cancelled_pdf_source_update_retries_same_file_on_next_update(self) -> None:
         from tempfile import TemporaryDirectory
 
