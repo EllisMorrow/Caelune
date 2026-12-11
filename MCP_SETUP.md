@@ -289,6 +289,54 @@ Important notes:
 
 If you use a custom data root or runtime root, add the required environment variables in the same MCP server block according to your local layout.
 
+## First-time setup or reconnecting an existing library
+
+1. On the [latest release page](https://github.com/EllisMorrow/Caelune/releases/latest), download the Windows desktop ZIP named **Caelune-v…-WIN-EXE.zip**. Extract it and run **Caelune.exe**.
+2. Choose your notes folder in the desktop app and build the index from **Start**. Set up PDF and Tika separately under **Extensions** if you want those sources.
+3. In your MCP client, point the server environment variable **CAELUNE_DATA_ROOT** at the desktop app's **data directory**. For CLI, supply that directory with **--data-root**. It contains Caelune's indexes and settings. Your notes folder contains the original documents.
+4. Reconnect the MCP client and run **omniclip.status**, or run **cli status --json**. Check that the expected vault is listed and ready.
+
+If you already built an index in the desktop app, start at step 3. The [GitHub project](https://github.com/EllisMorrow/Caelune) links to the desktop documentation and downloads.
+
+## CLI examples
+
+Open PowerShell in the extracted MCP ZIP directory. Substitute your own data directory and copy references from the query response.
+
+~~~powershell
+.\Caelune-MCP.exe cli status --data-root "D:\Caelune-data" --json
+.\Caelune-MCP.exe cli query "Al Brooks" --mode lexical --data-root "D:\Caelune-data" --json
+.\Caelune-MCP.exe cli query "What patterns recur in my trading reviews?" --mode hybrid --vaults all --json
+.\Caelune-MCP.exe cli read "<first-ref>" "<second-ref>" --before 1 --after 1 --max-chars 4000 --json
+~~~
+
+The last two commands use the default data directory or the directory set via **CAELUNE_DATA_ROOT**. Omit **--json** to display human-readable output. Without **--vaults**, search uses the active vault.
+
+## MCP tool examples
+
+For a known phrase, call **omniclip.search** with arguments such as:
+
+~~~json
+{"query":"Al Brooks","query_mode":"lexical-only","allowed_families":["markdown","pdf"]}
+~~~
+
+For a broad question, use **hybrid**, the default. Read **effective_mode** in the response to see what ran. To expand multiple results, pass their references to **omniclip.read**:
+
+~~~json
+{"refs":["<first-ref>","<second-ref>"],"before_chunks":1,"after_chunks":1,"max_chars":4000}
+~~~
+
+Each result maps to **passage_ids** in the shared **passages** list. Use those IDs when citing a result. **errors** lists references that could not be read, while **truncated** indicates that the batch budget limited the displayed text. For a stale reference, search again and copy the new reference.
+
+## Troubleshooting
+
+| Status or symptom | What to do |
+| --- | --- |
+| No configured vault | Check the reported data directory. Connect an existing desktop index or follow the first-time desktop setup above. |
+| Vault exists but the index is missing or unfinished | Open the desktop app for that data directory and build or resume the named vault. |
+| Search runs in keyword mode unexpectedly | Check the reported effective mode and warnings. Use desktop Runtime settings to configure semantic search when needed. |
+| PDF or Tika was skipped | Inspect **unavailable_sources**. Enable or index that source in desktop Extensions, or retry after a concurrent write finishes. |
+| One vault was skipped in a cross-vault query | Inspect **skipped_vaults** and check that vault's status. Other ready vaults can still return hits. |
+
 ## How To Ask Your AI
 
 After the MCP server is connected, you can speak to the AI naturally. Good examples:

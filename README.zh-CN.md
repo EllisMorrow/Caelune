@@ -160,6 +160,12 @@ flowchart LR
    - `omniclip.search`：取得带来源标签的检索结果
    - `omniclip.read`：按检索返回的 `ref` 精读上下文（也可通过 `Caelune-MCP.exe cli status|query|read` 只读调用）
 
+### 只下载了 MCP 或 CLI 时
+
+先看工具返回的运行状态和数据目录。如果你已经用桌面版建过库，用 **CAELUNE_DATA_ROOT** 或 CLI 的 **--data-root** 指向已有数据目录。首次使用则从 [最新发行页](https://github.com/EllisMorrow/Caelune/releases/latest) 下载 Windows 桌面 ZIP，解压运行 **Caelune.exe**，选好资料目录并建库。
+
+查书名、专有名词可以使用关键词模式。MCP 传 **query_mode: lexical-only**，CLI 用 **--mode lexical**。需要理解含义的查询可以使用默认混合模式。搜索后，MCP 的 **omniclip.read** 可通过 **refs** 一次精读最多 8 条引用，CLI 的 **cli read** 可依次传入多条引用。完整命令和故障处理见 [MCP 与 CLI 使用指南](MCP_SETUP.md#first-time-setup-or-reconnecting-an-existing-library)。
+
 部分客户端不能直接连接本地 `stdio` Server，需要本地代理。请看 [MCP 接入 Wiki](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) 和 [MCP_SETUP.md](MCP_SETUP.md)。
 
 ## 使用文档
