@@ -16,7 +16,7 @@ import time
 import traceback
 import tempfile
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1674,6 +1674,8 @@ class OmniClipService:
         started_at = time.perf_counter()
         limit = max(int(limit or self.config.query_limit or 0), 1)
         profile = build_query_profile(query_text, limit)
+        if normalized_query_mode == 'lexical-only':
+            profile = replace(profile, use_vector=False)
         candidate_limit = profile.candidate_limit
         vector_backend_enabled = (self.config.vector_backend or 'disabled').strip().lower() not in {'', 'disabled', 'none', 'off'}
         reranker_enabled = bool(getattr(self.config, 'reranker_enabled', False)) and normalized_query_mode == 'hybrid'
@@ -2221,6 +2223,7 @@ class OmniClipService:
         before_chunks: int,
         after_chunks: int,
         max_chars: int,
+        include_segments: bool = False,
     ) -> dict[str, object] | None:
         ext_sqlite = self.paths.root / 'extensions' / source_family / 'state' / f'{source_family}.sqlite3'
         if not ext_sqlite.exists():
@@ -2273,11 +2276,19 @@ class OmniClipService:
             actual_after = 0
 
         segments: list[str] = []
+        segment_records: list[dict[str, object]] = []
         for row in rows:
             raw_piece = str(row['rendered_text'] or row['raw_text'] or '').strip('\n')
             redacted_piece = _apply_output_redaction(raw_piece, self.config).strip('\n')
             if redacted_piece:
                 segments.append(redacted_piece)
+                if include_segments:
+                    segment_records.append({
+                        'chunk_id': str(row['chunk_id']),
+                        'line_start': int(row['line_start']),
+                        'line_end': int(row['line_end']),
+                        'text': redacted_piece,
+                    })
         combined = '\n\n'.join(segments).strip('\n')
         total_chars = len(combined)
         truncated = total_chars > max_chars
@@ -2299,6 +2310,7 @@ class OmniClipService:
             'text': final_text,
             'total_chars': total_chars,
             'truncated': truncated,
+            **({'segments': segment_records} if include_segments else {}),
         }
         if source_family == 'pdf':
             page_no = self._extract_extension_page_no(
@@ -2317,6 +2329,7 @@ class OmniClipService:
         after_chunks: int = 1,
         max_chars: int = 4000,
         source_family: str = 'markdown',
+        include_segments: bool = False,
     ) -> dict[str, object] | None:
         """Read a chunk plus adjacent siblings from the matching family index."""
         normalized_chunk_id = str(chunk_id or '').strip()
@@ -2333,6 +2346,7 @@ class OmniClipService:
                 before_chunks=safe_before,
                 after_chunks=safe_after,
                 max_chars=safe_max_chars,
+                include_segments=include_segments,
             )
         if normalized_family != 'markdown':
             return None
@@ -2354,6 +2368,7 @@ class OmniClipService:
         chunk_lookup = _LazyChunkLookup(self.store, {row['chunk_id']: row for row in rows})
         file_cache: dict[str, list[str]] = {}
         segments: list[str] = []
+        segment_records: list[dict[str, object]] = []
         vault_dir = self.config.vault_dir if self.config.vault_path else None
         for index, row in enumerate(rows):
             rendered_piece = ''
@@ -2386,6 +2401,13 @@ class OmniClipService:
             redacted_piece = _apply_output_redaction(rendered_piece, self.config).strip('\n')
             if redacted_piece:
                 segments.append(redacted_piece)
+                if include_segments:
+                    segment_records.append({
+                        'chunk_id': str(row['chunk_id']),
+                        'line_start': int(row['line_start']),
+                        'line_end': int(row['line_end']),
+                        'text': redacted_piece,
+                    })
 
         separator = '\n' if str(target['kind'] or '') == 'logseq_block' else '\n\n'
         combined = separator.join(segments).strip('\n')
@@ -2409,6 +2431,7 @@ class OmniClipService:
             'text': final_text,
             'total_chars': total_chars,
             'truncated': truncated,
+            **({'segments': segment_records} if include_segments else {}),
         }
 
     def pending_rebuild(self) -> dict[str, object] | None:

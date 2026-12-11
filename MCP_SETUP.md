@@ -107,6 +107,7 @@ Read-only local knowledge retrieval across:
 Inputs:
 
 - `query` (required)
+- `query_mode` (optional, `hybrid` or `lexical-only`; default `hybrid`)
 - `allowed_families` (optional)
 - `vaults` (optional list of vault IDs/names/paths or `["all"]`; defaults to active vault when omitted)
 - `top_k` (default `5`, max `8`)
@@ -131,10 +132,15 @@ Expand a matched passage and adjacent chunks from the same note/document using a
 
 Inputs:
 
-- `ref` (required, e.g. `v1:<vault_id>:<source_family>:<chunk_id>`)
+- `ref` (single passage, e.g. `v1:<vault_id>:<source_family>:<chunk_id>`)
+- `refs` (1–8 references in a batch, supplied in place of `ref`)
 - `before_chunks` (default `1`, `0-5`)
 - `after_chunks` (default `1`, `0-5`)
 - `max_chars` (default `4000`, `200-12000`)
+
+A batch returns a shared list of passages, a passage-ID list for each reference, and individual errors. The character budget covers the entire batch. In the CLI, pass multiple references as positional arguments to the read command.
+
+If you only installed MCP or CLI, [download the Windows desktop ZIP](https://github.com/EllisMorrow/Caelune/releases/latest), extract it, and start Caelune.exe to select your notes and build an index. The [GitHub project](https://github.com/EllisMorrow/Caelune) has setup instructions. To connect an existing index, set CAELUNE_DATA_ROOT to the desktop app's data directory or pass that directory with --data-root.
 
 ## Headless Self-Check
 

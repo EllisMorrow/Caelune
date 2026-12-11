@@ -797,6 +797,21 @@ class McpTests(unittest.TestCase):
 
                 self.assertEqual(seen_families, {'markdown', 'pdf', 'tika'})
 
+                refs = [hit['ref'] for hit in search_res['results'][:7]]
+                batch = asyncio.run(app.server.call_tool(MCP_READ_TOOL, {
+                    'refs': [*refs, 'bad-ref'], 'max_chars': 200,
+                }))
+                self.assertFalse(batch.isError)
+                payload = batch.structuredContent
+                self.assertEqual([row['ref'] for row in payload['results']], refs)
+                self.assertEqual(payload['errors'][0]['error_code'], 'invalid_ref')
+                self.assertLessEqual(sum(len(row['text']) for row in payload['passages']), 200)
+                lexical = asyncio.run(app.server.call_tool(MCP_SEARCH_TOOL, {
+                    'query': '统一主题词', 'query_mode': 'lexical-only',
+                }))
+                self.assertFalse(lexical.isError)
+                self.assertEqual(lexical.structuredContent['effective_mode'], 'lexical_only')
+
                 # Verify adjacent expansion + redaction + multiline preservation per extension family
                 pdf_hit = next(item for item in search_res['results'] if item['source_family'] == 'pdf')
                 pdf_read = asyncio.run(

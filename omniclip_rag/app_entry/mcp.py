@@ -13,7 +13,7 @@ from ..data_root_bootstrap import (
 )
 from ..errors import ActiveDataRootUnavailableError
 from ..headless.bootstrap import create_headless_context
-from ..mcp.core import DESKTOP_RELEASES_URL, MCP_SELFTEST_QUERY, OmniClipMcpApplication
+from ..mcp.core import DESKTOP_RELEASES_URL, DESKTOP_SETUP_STEPS, MCP_SELFTEST_QUERY, OmniClipMcpApplication
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -118,7 +118,7 @@ def build_readonly_cli_parser(*, prog: str = 'Caelune-MCP cli') -> argparse.Argu
             + shared_epilog
         ),
     )
-    read_parser.add_argument('ref', help='Scoped passage ref returned by query/search (v1:<vault_id>:<source_family>:<chunk_id>).')
+    read_parser.add_argument('ref', nargs='+', help='Scoped passage ref returned by query/search (v1:<vault_id>:<source_family>:<chunk_id>).')
     read_parser.add_argument('--before', type=int, default=None, help='Adjacent chunks before match (0-5).')
     read_parser.add_argument('--after', type=int, default=None, help='Adjacent chunks after match (0-5).')
     read_parser.add_argument('--max-chars', type=int, default=None, help='Max characters to return (200-12000).')
@@ -153,7 +153,8 @@ def execute_readonly_cli(app: OmniClipMcpApplication, args: argparse.Namespace) 
         return 1 if is_error else 0
     if args.command == 'read':
         payload, is_error = app.read_payload(
-            ref=args.ref,
+            ref=args.ref[0] if len(args.ref) == 1 else None,
+            refs=args.ref if len(args.ref) > 1 else None,
             before_chunks=getattr(args, 'before', None),
             after_chunks=getattr(args, 'after', None),
             max_chars=getattr(args, 'max_chars', None),
@@ -217,7 +218,7 @@ def _startup_error_payload(exc: BaseException, *, data_root: str) -> dict[str, o
         'guidance': guidance,
         'next_steps': [
             f'If you already built an index elsewhere, pass --data-root <existing_data_dir> (or set {DATA_ROOT_OVERRIDE_ENV} / {LEGACY_DATA_ROOT_OVERRIDE_ENV}) pointing to that existing Caelune data directory.',
-            f'If this is your first time using Caelune, open Caelune desktop app (Caelune.exe from {DESKTOP_RELEASES_URL}) to initialize your workspace and build your first index.',
+            *DESKTOP_SETUP_STEPS,
         ],
     }
 

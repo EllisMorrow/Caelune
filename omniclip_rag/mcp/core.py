@@ -39,7 +39,15 @@ MCP_MAX_READ_CHUNKS = 5
 MCP_DEFAULT_READ_CHARS = 4000
 MCP_MAX_READ_CHARS = 12000
 MCP_SELFTEST_QUERY = '我的思维'
-DESKTOP_RELEASES_URL = 'https://github.com/EllisMorrow/Caelune/releases'
+GITHUB_PROJECT_URL = 'https://github.com/EllisMorrow/Caelune'
+DESKTOP_RELEASES_URL = f'{GITHUB_PROJECT_URL}/releases/latest'
+DESKTOP_SETUP_STEPS = (
+    f'Download Caelune-v…-WIN-EXE.zip from {DESKTOP_RELEASES_URL}. Extract it, run Caelune.exe, '
+    'choose your notes folder, and build the first index in Start.',
+    f'Caelune project and setup documentation: {GITHUB_PROJECT_URL}',
+    'For an existing index, run Caelune-MCP.exe cli status --data-root "C:/path/to/Caelune-data" --json. '
+    'For MCP, set CAELUNE_DATA_ROOT in the client environment to that same Caelune data directory, then reconnect.',
+)
 _READABLE_FAMILIES = frozenset({'markdown', 'pdf', 'tika'})
 _VAULT_ID_PATTERN = re.compile(r'^[A-Za-z0-9._-]+$')
 _DEGRADED_WARNING_CODES = {
@@ -96,6 +104,7 @@ class OmniClipMcpApplication:
             top_k: int | None = None,
             max_snippet_chars: int | None = None,
             vaults: list[str] | None = None,
+            query_mode: str = 'hybrid',
         ) -> types.CallToolResult:
             return self.search_result(
                 query=query,
@@ -103,6 +112,7 @@ class OmniClipMcpApplication:
                 top_k=top_k,
                 max_snippet_chars=max_snippet_chars,
                 vaults=vaults,
+                query_mode=query_mode,
             )
 
         @self.server.tool(
@@ -111,13 +121,15 @@ class OmniClipMcpApplication:
             annotations=_READ_ONLY_ANNOTATIONS,
         )
         def read(
-            ref: str,
+            ref: str | None = None,
+            refs: list[str] | None = None,
             before_chunks: int | None = None,
             after_chunks: int | None = None,
             max_chars: int | None = None,
         ) -> types.CallToolResult:
             return self.read_result(
                 ref=ref,
+                refs=refs,
                 before_chunks=before_chunks,
                 after_chunks=after_chunks,
                 max_chars=max_chars,
@@ -382,7 +394,7 @@ class OmniClipMcpApplication:
                 'no_vault_configured',
                 'No knowledge base is configured in the active data directory yet. MCP and CLI are read-only and cannot create or build indexes automatically.',
                 [
-                    f'First time using Caelune? Download and open Caelune desktop app (Caelune.exe) from {DESKTOP_RELEASES_URL}, choose your notes folder, and complete the first index build.',
+                    *DESKTOP_SETUP_STEPS,
                     f'Already built an index before? You do not need to rebuild. Current data root is "{data_root}". Point --data-root (CLI/MCP) or OMNICLIP_DATA_ROOT to your existing Caelune data directory and run status again.',
                 ],
             )
@@ -395,6 +407,7 @@ class OmniClipMcpApplication:
                 f'Unfinished index build state exists (rebuild_state.json) for: {target_label}. MCP and CLI cannot confirm whether Caelune.exe is currently running that build.',
                 [
                     f'Open Caelune desktop app (Caelune.exe, {DESKTOP_RELEASES_URL}) to check build progress or resume/rebuild the index, then re-check status.',
+                    DESKTOP_SETUP_STEPS[-1],
                     f'If your finished index lives in another folder, current data root is "{data_root}" — reconnect with --data-root <existing_data_dir> or OMNICLIP_DATA_ROOT.',
                 ],
             )
@@ -407,6 +420,7 @@ class OmniClipMcpApplication:
                 f'Vault(s) configured ({target_label}), but no ready search index exists yet in this data directory. MCP and CLI are read-only and cannot build indexes.',
                 [
                     f'To build an index here: open Caelune desktop app Caelune.exe ({DESKTOP_RELEASES_URL}), select the vault above, and finish building its index.',
+                    DESKTOP_SETUP_STEPS[-1],
                     f'Already built an index before? Current data root is "{data_root}". Reconnect using --data-root <existing_data_dir> or set OMNICLIP_DATA_ROOT to your existing data directory instead of rebuilding.',
                 ],
             )
@@ -555,6 +569,8 @@ class OmniClipMcpApplication:
         query_mode: str = 'hybrid',
         score_threshold: float | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        if query_mode not in {'hybrid', 'lexical-only'}:
+            return {'error_code': 'invalid_query_mode', 'message': 'Use hybrid or lexical-only.'}, True
         normalized_query = str(query or '').strip()
         if not normalized_query:
             return (
@@ -839,6 +855,7 @@ class OmniClipMcpApplication:
         top_k: int | None = None,
         max_snippet_chars: int | None = None,
         vaults: list[str] | None = None,
+        query_mode: str = 'hybrid',
     ) -> types.CallToolResult:
         payload, is_error = self.search_payload(
             query=query,
@@ -846,6 +863,7 @@ class OmniClipMcpApplication:
             top_k=top_k,
             max_snippet_chars=max_snippet_chars,
             vaults=vaults,
+            query_mode=query_mode,
         )
         formatter = self._format_search_error_text if is_error else self._format_search_text
         return self._result(payload=payload, text=formatter(payload), is_error=is_error)
@@ -874,12 +892,18 @@ class OmniClipMcpApplication:
     def read_payload(
         self,
         *,
-        ref: str,
+        ref: str | None = None,
+        refs: list[str] | None = None,
+        include_segments: bool = False,
         before_chunks: int | None = None,
         after_chunks: int | None = None,
         max_chars: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        parsed_ref = self._parse_scoped_ref(ref)
+        if refs is not None:
+            if ref is not None or not 1 <= len(refs) <= 8:
+                return {'error_code': 'invalid_refs', 'message': 'Supply either ref or 1–8 refs.'}, True
+            return self._read_batch(refs, before_chunks, after_chunks, max_chars)
+        parsed_ref = self._parse_scoped_ref(ref or '')
         data_root_str = str(self.bundle.paths.global_root)
         if parsed_ref is None:
             return (
@@ -909,6 +933,7 @@ class OmniClipMcpApplication:
                     'next_steps': [
                         'Run omniclip.status / cli status to verify configured vaults and data root (use --data-root or OMNICLIP_DATA_ROOT if your index is in another directory).',
                         'Run omniclip.search / cli query again to obtain a valid ref from the current vaults.',
+                        *(DESKTOP_SETUP_STEPS if not configured_vaults else (DESKTOP_SETUP_STEPS[-1],)),
                     ],
                 },
                 True,
@@ -934,6 +959,7 @@ class OmniClipMcpApplication:
                 after_chunks=safe_after,
                 max_chars=safe_max_chars,
                 source_family=source_family,
+                **({'include_segments': True} if include_segments else {}),
             )
         finally:
             if should_close:
@@ -971,16 +997,58 @@ class OmniClipMcpApplication:
             False,
         )
 
+    def _read_batch(
+        self, refs: list[str], before: int | None, after: int | None, max_chars: int | None,
+    ) -> tuple[dict[str, Any], bool]:
+        budget = min(max(MCP_DEFAULT_READ_CHARS if max_chars is None else max_chars, 200), MCP_MAX_READ_CHARS)
+        remaining = budget
+        passages: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        seen: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for ref in dict.fromkeys(refs):
+            payload, failed = self.read_payload(
+                ref=ref, before_chunks=before, after_chunks=after, include_segments=True,
+            )
+            if failed:
+                errors.append({**payload, 'ref': ref})
+                continue
+            ids = []
+            truncated = False
+            for segment in payload.pop('segments'):
+                key = (payload['vault_id'], payload['source_family'], payload['source_path'], segment['chunk_id'])
+                passage = seen.get(key)
+                if passage is None:
+                    if not remaining:
+                        truncated = True
+                        continue
+                    text = segment['text'][:remaining]
+                    remaining -= len(text)
+                    passage = {
+                        **segment, 'text': text, 'passage_id': len(passages) + 1,
+                        'truncated': len(text) < len(segment['text']),
+                    }
+                    seen[key] = passage
+                    passages.append(passage)
+                ids.append(passage['passage_id'])
+                truncated |= passage['truncated']
+            payload.pop('text')
+            results.append({**payload, 'ref': ref, 'passage_ids': ids, 'truncated': truncated})
+        return {'results': results, 'passages': passages, 'errors': errors,
+                'max_chars': budget, 'used_chars': budget - remaining}, not results
+
     def read_result(
         self,
         *,
-        ref: str,
+        ref: str | None = None,
+        refs: list[str] | None = None,
         before_chunks: int | None = None,
         after_chunks: int | None = None,
         max_chars: int | None = None,
     ) -> types.CallToolResult:
         payload, is_error = self.read_payload(
             ref=ref,
+            refs=refs,
             before_chunks=before_chunks,
             after_chunks=after_chunks,
             max_chars=max_chars,
@@ -1335,6 +1403,14 @@ class OmniClipMcpApplication:
         return '\n'.join(lines)
 
     def _format_read_text(self, payload: dict[str, Any]) -> str:
+        if 'results' in payload:
+            lines = [
+                f"{row['ref']} → passages {row['passage_ids']}" + (' (truncated)' if row['truncated'] else '')
+                for row in payload['results']
+            ]
+            lines.extend(f"[{row['passage_id']}] {row['text']}" for row in payload['passages'])
+            lines.extend(f"{row['ref']}: {row['message']}" for row in payload['errors'])
+            return '\n'.join(lines)
         header = (
             f"Passage {payload.get('ref')} | vault={payload.get('vault_name') or payload.get('vault_id')} "
             f"| path={payload.get('source_path')} | lines={payload.get('window_line_start')}-{payload.get('window_line_end')}"
@@ -1349,6 +1425,8 @@ class OmniClipMcpApplication:
         return '\n'.join(lines)
 
     def _format_read_error_text(self, payload: dict[str, Any]) -> str:
+        if 'results' in payload:
+            return self._format_read_text(payload)
         lines = [
             'Caelune read failed.',
             f"Error: {payload.get('error_code')}",

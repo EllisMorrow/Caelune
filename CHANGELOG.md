@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## V0.5.14 - 2026-12-11
+
+- Guide MCP and CLI users to the Windows desktop download and show how to connect an existing data directory.
+- Read up to eight scoped references in one request, with shared passages, per-reference errors, and a total text budget.
+- Choose hybrid or keyword-only retrieval in MCP search.
+
 ## V0.5.13 - 2026-12-10
 
 - PDF preflight and indexing retry unusually deep page trees with a bounded traversal. Incremental updates preserve the previous index when a file cannot be parsed and retry it on the next scan.
