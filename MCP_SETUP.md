@@ -7,7 +7,7 @@
 V1 deliberately keeps the surface small, read-only, and durable:
 
 - transport: `stdio`
-- MCP tools: `omniclip.status`, `omniclip.search`, `omniclip.read`
+- MCP tools: `omniclip.status`, `omniclip.find_documents`, `omniclip.search`, `omniclip.read`
 - read-only CLI mode: `Caelune-MCP.exe cli status|query|read`
 - no GUI startup
 - no write/build/delete/config operations
@@ -326,6 +326,20 @@ For a broad question, use **hybrid**, the default. Read **effective_mode** in th
 ~~~
 
 Each result maps to **passage_ids** in the shared **passages** list. Use those IDs when citing a result. **errors** lists references that could not be read, while **truncated** indicates that the batch budget limited the displayed text. For a stale reference, search again and copy the new reference.
+
+## Find a document, then search inside it
+
+Use **omniclip.find_documents** with a title, filename, or relative path. You can pass **vaults** and **allowed_families** to select the libraries and source types to inspect. The response is based on indexed document metadata.
+
+Pass a returned **document_id** to **omniclip.search** within the same vault selection. For a folder, pass **directory** such as **journals/2026**. Directory matching includes descendants and respects folder boundaries. Markdown paths are relative to the vault. For extension files, the path can be relative to the vault or a configured extension source folder. Use a document ID to select one exact file when names repeat.
+
+~~~powershell
+.\Caelune-MCP.exe cli find "Al Brooks" --vaults all --json
+.\Caelune-MCP.exe cli query "stop loss" --vaults all --document-id "<document_id>" --json
+.\Caelune-MCP.exe cli query "review" --directory "journals/2026" --json
+~~~
+
+The scope applies before keyword and vector candidates are selected. For multi-vault searches, **searched_vaults[].timing_ms** reports time to open each vault, resolve the scope, and run the query. **stages** provides the query's lexical, vector, fusion, rerank, and finalization measurements when available. These measurements exclude client transport and response formatting.
 
 ## Troubleshooting
 

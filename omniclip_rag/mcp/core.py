@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import time
 import json
 import logging
 import os
@@ -8,7 +10,7 @@ import re
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from mcp import types
@@ -30,6 +32,7 @@ LOGGER = logging.getLogger(__name__)
 MCP_SEARCH_TOOL = 'omniclip.search'
 MCP_STATUS_TOOL = 'omniclip.status'
 MCP_READ_TOOL = 'omniclip.read'
+MCP_FIND_TOOL = 'omniclip.find_documents'
 MCP_DEFAULT_TOP_K = 5
 MCP_MAX_TOP_K = 8
 MCP_DEFAULT_SNIPPET_CHARS = 800
@@ -105,6 +108,8 @@ class OmniClipMcpApplication:
             max_snippet_chars: int | None = None,
             vaults: list[str] | None = None,
             query_mode: str = 'hybrid',
+            document_id: str | None = None,
+            directory: str | None = None,
         ) -> types.CallToolResult:
             return self.search_result(
                 query=query,
@@ -113,7 +118,21 @@ class OmniClipMcpApplication:
                 max_snippet_chars=max_snippet_chars,
                 vaults=vaults,
                 query_mode=query_mode,
+                document_id=document_id,
+                directory=directory,
             )
+
+        @self.server.tool(
+            name=MCP_FIND_TOOL,
+            description='Find indexed documents by title, filename, or relative path. Use document_id to scope search.',
+            annotations=_READ_ONLY_ANNOTATIONS,
+        )
+        def find_documents(
+            query: str, vaults: list[str] | None = None, allowed_families: list[str] | None = None,
+            limit: int = 10,
+        ) -> types.CallToolResult:
+            payload, failed = self.find_documents_payload(query, vaults, allowed_families, limit)
+            return self._result(payload=payload, text=self.format_document_results(payload), is_error=failed)
 
         @self.server.tool(
             name=MCP_READ_TOOL,
@@ -558,6 +577,108 @@ class OmniClipMcpApplication:
             item['rank'] = rank
         return merged
 
+    @staticmethod
+    def _relative_selector(value: str) -> str:
+        normalized = value.strip().replace('\\', '/').strip()
+        path = PurePosixPath(normalized)
+        if not normalized or path.is_absolute() or ':' in normalized or '..' in path.parts or not path.parts:
+            raise ValueError('Use a relative directory inside the selected vault or extension source.')
+        return path.as_posix().casefold()
+
+    def _indexed_documents(self, entry: dict[str, Any], families: set[str], *, include_heading: bool = False):
+        paths = build_data_paths(self.bundle.paths.global_root, entry['path'])
+        registry = ExtensionRegistry().load(paths)
+        for family in sorted(families.intersection(entry.get('available_families', ()))):
+            roots = [Path(entry['path'])]
+            db = paths.sqlite_file
+            if family != 'markdown':
+                db = paths.root / 'extensions' / family / 'state' / f'{family}.sqlite3'
+                roots.extend(
+                    Path(item.path) for item in getattr(registry, f'{family}_config').source_directories
+                    if item.path
+                )
+            if not db.is_file():
+                continue
+            with contextlib.closing(sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True, timeout=2)) as conn:
+                query = 'SELECT source_path, title, NULL FROM files'
+                if family == 'markdown' and include_heading:
+                    query = '''
+                        SELECT files.source_path, files.title, (
+                            SELECT chunks.anchor FROM chunks
+                            WHERE chunks.source_path = files.source_path
+                                AND chunks.kind = 'md_section' AND chunks.depth = 0
+                                AND chunks.anchor <> '' AND chunks.anchor <> files.title
+                            ORDER BY chunks.position LIMIT 1
+                        )
+                        FROM files
+                    '''
+                rows = conn.execute(query).fetchall()
+            for source_path, title, heading in rows:
+                source = Path(source_path)
+                relatives = (
+                    [source.relative_to(root).as_posix() for root in roots if source.is_relative_to(root)]
+                    if source.is_absolute() else [source.as_posix()]
+                )
+                identity = hashlib.sha256(
+                    f"{entry['vault_id']}\0{family}\0{source_path}".encode('utf-8')
+                ).hexdigest()
+                yield source_path, relatives, {
+                    'document_id': identity, 'vault_id': entry['vault_id'],
+                    'vault_name': entry['name'], 'source_family': family,
+                    'title': heading or title or source.stem, 'filename': source.name,
+                    'relative_path': relatives[0] if relatives else '',
+                }
+
+    def find_documents_payload(
+        self, query: str, vaults: list[str] | None = None,
+        allowed_families: list[str] | None = None, limit: int = 10,
+    ) -> tuple[dict[str, Any], bool]:
+        needle = query.strip().replace('\\', '/').casefold()
+        if not needle:
+            return {'error_code': 'query_empty', 'message': 'Enter a title, filename, or relative path.'}, True
+        status = self.status_payload()
+        configured = status.get('vaults') or []
+        if not configured:
+            return {**status, 'error_code': 'no_vault_configured', 'message': 'No vault configured.'}, True
+        entries, warnings = self._resolve_requested_vaults(vaults, configured)
+        families = self.service._normalize_query_families(allowed_families)
+        matches: list[tuple[int, dict[str, Any]]] = []
+        for entry in entries:
+            try:
+                for _, relatives, metadata in self._indexed_documents(entry, families, include_heading=True):
+                    values = [metadata['title'].casefold(), metadata['filename'].casefold(),
+                              *(path.casefold() for path in relatives)]
+                    if any(needle in value for value in values):
+                        matches.append((0 if needle in values else 1, metadata))
+            except (sqlite3.Error, OSError) as exc:
+                warnings.append(f"document_lookup_failed:{entry['vault_id']}:{exc}")
+        matches.sort(key=lambda item: (item[0], item[1]['title'].casefold(), item[1]['document_id']))
+        return {'results': [item for _, item in matches[:min(max(limit, 1), 50)]],
+                'warnings': warnings}, False
+
+    @staticmethod
+    def format_document_results(payload: dict[str, Any]) -> str:
+        lines = [payload.get('message') or 'Indexed documents']
+        lines.extend(
+            f"{row['title']} | {row['vault_name']} | {row['relative_path'] or row['filename']} | {row['document_id']}"
+            for row in payload.get('results', [])
+        )
+        lines.extend(payload.get('warnings', []))
+        lines.extend(payload.get('next_steps', []))
+        return '\n'.join(lines)
+
+    def _search_scope(
+        self, entry: dict[str, Any], families: set[str], document_id: str | None, directory: str | None,
+    ) -> dict[str, Any]:
+        if document_id is None and directory is None:
+            return {}
+        selected = {
+            path for path, relatives, metadata in self._indexed_documents(entry, families)
+            if (document_id is None or metadata['document_id'] == document_id)
+            and (directory is None or any(rel.casefold().startswith(directory + '/') for rel in relatives))
+        }
+        return {'source_paths': selected}
+
     def search_payload(
         self,
         *,
@@ -568,7 +689,15 @@ class OmniClipMcpApplication:
         vaults: list[str] | None = None,
         query_mode: str = 'hybrid',
         score_threshold: float | None = None,
+        document_id: str | None = None,
+        directory: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        try:
+            directory = self._relative_selector(directory) if directory is not None else None
+            if document_id is not None and not re.fullmatch(r'[0-9a-f]{64}', document_id):
+                raise ValueError('Use a document_id returned by omniclip.find_documents.')
+        except ValueError as exc:
+            return {'error_code': 'invalid_scope', 'message': str(exc)}, True
         if query_mode not in {'hybrid', 'lexical-only'}:
             return {'error_code': 'invalid_query_mode', 'message': 'Use hybrid or lexical-only.'}, True
         normalized_query = str(query or '').strip()
@@ -621,8 +750,13 @@ class OmniClipMcpApplication:
                 }
                 if score_threshold is not None:
                     query_kwargs['score_threshold'] = float(score_threshold)
+                scope_started = time.perf_counter()
+                query_kwargs.update(self._search_scope(active_entry, normalized_families, document_id, directory))
+                query_started = time.perf_counter()
+                scope_ms = round((query_started - scope_started) * 1000, 2)
                 result = self.service.query(normalized_query, **query_kwargs)
-            except RuntimeError as exc:
+                query_ms = round((time.perf_counter() - query_started) * 1000, 2)
+            except (RuntimeError, sqlite3.Error, OSError) as exc:
                 error_message = str(exc).strip() or exc.__class__.__name__
                 error_code = 'index_not_ready' if ('索引还没建立' in error_message or '当前索引未完成' in error_message) else 'query_failed'
                 return (
@@ -648,6 +782,11 @@ class OmniClipMcpApplication:
                 target_service=self.service,
                 query_mode=query_mode,
             )
+            if payload['searched_vaults']:
+                payload['searched_vaults'][0]['timing_ms'] = {
+                    'open': 0.0, 'scope': scope_ms, 'query': query_ms,
+                    'stages': (result.insights.query_stage or {}).get('stage_ms', {}),
+                }
             return payload, False
 
         matched_vaults, selection_warnings = self._resolve_requested_vaults(requested_vaults, configured_vaults)
@@ -735,7 +874,9 @@ class OmniClipMcpApplication:
         vault_modes: list[str] = []
         any_vault_degraded = False
         for entry in ready_vaults:
+            service_started = time.perf_counter()
             target_service, should_close = self._open_service_for_vault(entry)
+            open_ms = round((time.perf_counter() - service_started) * 1000, 2)
             try:
                 query_kwargs = {
                     'limit': per_vault_limit,
@@ -745,7 +886,12 @@ class OmniClipMcpApplication:
                 }
                 if score_threshold is not None:
                     query_kwargs['score_threshold'] = float(score_threshold)
+                scope_started = time.perf_counter()
+                query_kwargs.update(self._search_scope(entry, normalized_families, document_id, directory))
+                query_started = time.perf_counter()
+                scope_ms = round((query_started - scope_started) * 1000, 2)
                 result = target_service.query(normalized_query, **query_kwargs)
+                query_ms = round((time.perf_counter() - query_started) * 1000, 2)
                 vault_warnings = list(dict.fromkeys(str(item) for item in (result.insights.runtime_warnings or ()) if str(item)))
                 query_stage = dict(result.insights.query_stage or {})
                 if str(query_stage.get('fallback_reason') or '').strip() == 'markdown_index_not_ready':
@@ -793,10 +939,16 @@ class OmniClipMcpApplication:
                         'vault_id': str(entry['vault_id']),
                         'name': str(entry['name']),
                         'effective_mode': vault_effective_mode,
+                        'timing_ms': {
+                            'open': open_ms,
+                            'scope': scope_ms,
+                            'query': query_ms,
+                            'stages': query_stage.get('stage_ms', {}),
+                        },
                         'snapshot_id': str(entry.get('snapshot_id') or ''),
                     }
                 )
-            except RuntimeError as exc:
+            except (RuntimeError, sqlite3.Error, OSError) as exc:
                 all_warnings.append(f"vault_query_failed:{entry['vault_id']}:{str(exc).strip() or exc.__class__.__name__}")
             finally:
                 if should_close:
@@ -856,6 +1008,8 @@ class OmniClipMcpApplication:
         max_snippet_chars: int | None = None,
         vaults: list[str] | None = None,
         query_mode: str = 'hybrid',
+        document_id: str | None = None,
+        directory: str | None = None,
     ) -> types.CallToolResult:
         payload, is_error = self.search_payload(
             query=query,
@@ -864,6 +1018,8 @@ class OmniClipMcpApplication:
             max_snippet_chars=max_snippet_chars,
             vaults=vaults,
             query_mode=query_mode,
+            document_id=document_id,
+            directory=directory,
         )
         formatter = self._format_search_error_text if is_error else self._format_search_text
         return self._result(payload=payload, text=formatter(payload), is_error=is_error)

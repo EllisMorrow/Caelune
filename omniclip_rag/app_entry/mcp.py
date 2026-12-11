@@ -107,6 +107,18 @@ def build_readonly_cli_parser(*, prog: str = 'Caelune-MCP cli') -> argparse.Argu
     query_parser.add_argument('--data-root', '--data-dir', dest='data_root', default='', help='Path to an existing Caelune global data directory.')
     query_parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON.')
 
+    query_parser.add_argument('--document-id', help='Document ID returned by find.')
+    query_parser.add_argument('--directory', help='Directory relative to the vault or extension source root.')
+
+    find_parser = subparsers.add_parser('find', help='Find indexed documents by title, filename, or relative path.')
+    find_parser.add_argument('query_text')
+    find_parser.add_argument('--vault', default='', help='Active vault path override.')
+    find_parser.add_argument('--vaults', nargs='+', default=None)
+    find_parser.add_argument('--family', action='append', dest='families', default=None)
+    find_parser.add_argument('--limit', type=int, default=10)
+    find_parser.add_argument('--data-root', '--data-dir', dest='data_root', default='')
+    find_parser.add_argument('--json', action='store_true')
+
     read_parser = subparsers.add_parser(
         'read',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -135,6 +147,10 @@ def execute_readonly_cli(app: OmniClipMcpApplication, args: argparse.Namespace) 
         text = json.dumps(payload, ensure_ascii=False, indent=2, default=str) if as_json else app._format_status_text(payload)
         print(text)
         return 0
+    if args.command == 'find':
+        payload, failed = app.find_documents_payload(args.query_text, args.vaults, args.families, args.limit)
+        print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else app.format_document_results(payload))
+        return int(failed)
     if args.command == 'query':
         payload, is_error = app.search_payload(
             query=args.query_text,
@@ -144,6 +160,8 @@ def execute_readonly_cli(app: OmniClipMcpApplication, args: argparse.Namespace) 
             vaults=getattr(args, 'vaults', None),
             query_mode=_cli_query_mode(getattr(args, 'mode', 'hybrid')),
             score_threshold=getattr(args, 'threshold', None),
+            document_id=getattr(args, 'document_id', None),
+            directory=getattr(args, 'directory', None),
         )
         if as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))

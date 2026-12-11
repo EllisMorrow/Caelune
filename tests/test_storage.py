@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import sqlite3
@@ -63,6 +64,23 @@ class MetadataStoreTests(unittest.TestCase):
             ).fetchone()["rendered_text"]
             self.assertEqual(fts_count, len(parsed.chunks))
             self.assertEqual(sample, "- 渲染文本 119")
+        finally:
+            store.close()
+
+    def test_document_scope_filters_before_keyword_candidate_limit(self) -> None:
+        store = MetadataStore(TMP_ROOT / "state" / "scoped.db")
+        try:
+            outside = _build_parsed_file("outside.md", 60)
+            target = _build_parsed_file("research/topic.md", 1)
+            target.chunks = [replace(target.chunks[0], chunk_id="scoped-target")]
+            for document in (outside, target):
+                store.replace_file(document)
+                store.update_rendered_chunks([(chunk.chunk_id, "quartz evidence") for chunk in document.chunks])
+            self.assertEqual(
+                [row["chunk_id"] for row in store.search_candidates("quartz", 1, source_paths={"research/topic.md"})],
+                ["scoped-target"],
+            )
+            self.assertEqual(store.search_candidates("quartz", 1, source_paths=set()), [])
         finally:
             store.close()
 

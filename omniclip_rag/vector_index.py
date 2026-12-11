@@ -70,7 +70,7 @@ class VectorIndex(Protocol):
 
     def existing_chunk_ids(self, chunk_ids: Iterable[str]) -> set[str]: ...
 
-    def search(self, query_text: str, limit: int) -> list["_VectorCandidate"]: ...
+    def search(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list["_VectorCandidate"]: ...
 
     def warmup(self) -> dict[str, object]: ...
 
@@ -305,7 +305,7 @@ class NullVectorIndex:
         del chunk_ids
         return set()
 
-    def search(self, query_text: str, limit: int) -> list[_VectorCandidate]:
+    def search(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[_VectorCandidate]:
         return []
 
     def warmup(self) -> dict[str, object]:
@@ -375,7 +375,7 @@ class MissingRuntimeVectorIndex:
         del chunk_ids
         return set()
 
-    def search(self, query_text: str, limit: int) -> list[_VectorCandidate]:
+    def search(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[_VectorCandidate]:
         return []
 
     def warmup(self) -> dict[str, object]:
@@ -1309,12 +1309,16 @@ class LanceDbVectorIndex:
             return set()
         return found
 
-    def search(self, query_text: str, limit: int) -> list[_VectorCandidate]:
-        if not query_text.strip() or not self._table_exists():
+    def search(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[_VectorCandidate]:
+        if (source_paths is not None and not source_paths) or not query_text.strip() or not self._table_exists():
             return []
         raw_vector = self._encode([query_text])[0]
         vector = self._coerce_vector(raw_vector)
-        rows = self._table().search(vector).limit(limit).to_list()
+        query = self._table().search(vector)
+        if source_paths is not None:
+            quoted = ", ".join(f"'{self._escape(path)}'" for path in sorted(source_paths))
+            query = query.where(f"source_path IN ({quoted})", prefilter=True)
+        rows = query.limit(limit).to_list()
         return [
             _VectorCandidate(chunk_id=row["chunk_id"], score=_distance_to_score(row.get("_distance", 1.0)))
             for row in rows

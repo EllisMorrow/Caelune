@@ -1665,10 +1665,12 @@ class OmniClipService:
         on_progress: Callable[[dict[str, object]], None] | None = None,
         query_mode: str | None = None,
         device_policy: str | None = None,
+        source_paths: set[str] | None = None,
     ) -> QueryResult:
         requested_families = self._normalize_query_families(allowed_families)
         if not requested_families:
             raise RuntimeError('query_family_none_selected')
+        scope_kwargs = {} if source_paths is None else {"source_paths": source_paths}
         normalized_query_mode = self._normalize_query_mode(query_mode)
         normalized_device_policy = self._normalize_device_policy(device_policy, self.config.vector_device)
         started_at = time.perf_counter()
@@ -1742,7 +1744,7 @@ class OmniClipService:
                         candidates=0,
                         limit=candidate_limit,
                     )
-                    storage_candidates = _filter_candidate_rows_by_page_blocklist(self.store.search_candidates(query_text, candidate_limit), page_block_patterns)
+                    storage_candidates = _filter_candidate_rows_by_page_blocklist(self.store.search_candidates(query_text, candidate_limit, **scope_kwargs), page_block_patterns)
                     trace_storage_candidates = len(storage_candidates)
                     _emit_query_progress(on_progress, 'candidate', percent=22, candidates=len(storage_candidates), limit=candidate_limit)
                 stage_ms['lexical'] = max(int((time.perf_counter() - lexical_started_at) * 1000), 0)
@@ -1778,7 +1780,7 @@ class OmniClipService:
                         else:
                             try:
                                 trace_vector_query_executed = True
-                                vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit)}
+                                vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit, **scope_kwargs)}
                                 last_execution_fn = getattr(self.vector_index, 'last_execution_report', None)
                                 if callable(last_execution_fn):
                                     vector_execution = dict(last_execution_fn() or {})
@@ -1816,7 +1818,7 @@ class OmniClipService:
                 if candidate_rows:
                     markdown_hits = rank_candidates(query_text, candidate_rows, vector_candidates, profile)
                 elif normalized_query_mode != 'vector-only':
-                    rows = _filter_candidate_rows_by_page_blocklist(self.store.fetch_all_rendered_chunks(), page_block_patterns)
+                    rows = _filter_candidate_rows_by_page_blocklist(self.store.fetch_all_rendered_chunks(**scope_kwargs), page_block_patterns)
                     markdown_hits = rank_candidates(query_text, rows, vector_candidates, profile)
                 markdown_hits = [normalize_markdown_hit(hit) for hit in markdown_hits]
                 if markdown_hits:
@@ -1840,6 +1842,7 @@ class OmniClipService:
             limit=candidate_limit,
             profile=profile,
             allowed_families=requested_families,
+            **scope_kwargs,
         )
         raw_extension_issues = dict(getattr(self.extension_query_broker, 'last_family_issues', None) or {})
         reported_extension_issues: dict[str, dict[str, str]] = {}

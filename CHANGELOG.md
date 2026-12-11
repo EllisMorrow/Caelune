@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## V0.5.15 - 2026-12-11
+
+- Find indexed documents by filename, title, or relative path in MCP and CLI.
+- Scope keyword and semantic retrieval to an indexed document or a relative directory before selecting candidates.
+- Report per-vault open, scope, and query timings in structured search results.
+
 ## V0.5.14 - 2026-12-11
 
 - Guide MCP and CLI users to the Windows desktop download and show how to connect an existing data directory.

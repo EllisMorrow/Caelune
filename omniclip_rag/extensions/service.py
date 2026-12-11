@@ -884,7 +884,7 @@ class PdfExtensionService:
             self.coordinator.release(request)
             self._persist_state()
 
-    def query_hits(self, query_text: str, *, limit: int, profile: QueryProfile | None = None) -> list[SearchHit]:
+    def query_hits(self, query_text: str, *, limit: int, profile: QueryProfile | None = None, source_paths: set[str] | None = None) -> list[SearchHit]:
         """Query only the isolated PDF index and annotate hits with PDF identity."""
         self._refresh_state()
         if not self._state.pdf_config.enabled:
@@ -893,18 +893,19 @@ class PdfExtensionService:
             return []
         limit = max(int(limit or 0), 1)
         query_profile = profile or build_query_profile(query_text, limit)
+        scope_kwargs = {} if source_paths is None else {"source_paths": source_paths}
         candidate_limit = max(query_profile.candidate_limit, limit)
-        storage_candidates = self.store.search_candidates(query_text, candidate_limit)
+        storage_candidates = self.store.search_candidates(query_text, candidate_limit, **scope_kwargs)
         vector_candidates: dict[str, float] = {}
         if query_profile.use_vector and self._vector_enabled:
             vector_limit = max(self.config.vector_candidate_limit, candidate_limit)
-            vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit)}
+            vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit, **scope_kwargs)}
         candidate_rows = self._merge_candidate_rows(storage_candidates, vector_candidates)
         if candidate_rows:
             hits = rank_candidates(query_text, candidate_rows, vector_candidates, query_profile)
         else:
             fallback_limit = max(candidate_limit * 8, 500)
-            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(limit=fallback_limit), vector_candidates, query_profile)
+            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(limit=fallback_limit, **scope_kwargs), vector_candidates, query_profile)
         return [self._decorate_hit(hit) for hit in hits]
 
     def source_summaries(self, *, source_paths: list[str] | tuple[str, ...] | None = None) -> dict[str, ExtensionSourceIndexSummary]:
@@ -2130,7 +2131,7 @@ class TikaExtensionService:
             self.coordinator.release(request)
             self._persist_state()
 
-    def query_hits(self, query_text: str, *, limit: int, profile: QueryProfile | None = None) -> list[SearchHit]:
+    def query_hits(self, query_text: str, *, limit: int, profile: QueryProfile | None = None, source_paths: set[str] | None = None) -> list[SearchHit]:
         self._refresh_state()
         if not self._state.tika_config.enabled:
             return []
@@ -2138,18 +2139,19 @@ class TikaExtensionService:
             return []
         limit = max(int(limit or 0), 1)
         query_profile = profile or build_query_profile(query_text, limit)
+        scope_kwargs = {} if source_paths is None else {"source_paths": source_paths}
         candidate_limit = max(query_profile.candidate_limit, limit)
-        storage_candidates = self.store.search_candidates(query_text, candidate_limit)
+        storage_candidates = self.store.search_candidates(query_text, candidate_limit, **scope_kwargs)
         vector_candidates: dict[str, float] = {}
         if query_profile.use_vector and self._vector_enabled:
             vector_limit = max(self.config.vector_candidate_limit, candidate_limit)
-            vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit)}
+            vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit, **scope_kwargs)}
         candidate_rows = self._merge_candidate_rows(storage_candidates, vector_candidates)
         if candidate_rows:
             hits = rank_candidates(query_text, candidate_rows, vector_candidates, query_profile)
         else:
             fallback_limit = max(candidate_limit * 8, 500)
-            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(limit=fallback_limit), vector_candidates, query_profile)
+            hits = rank_candidates(query_text, self.store.fetch_all_rendered_chunks(limit=fallback_limit, **scope_kwargs), vector_candidates, query_profile)
         return [self._decorate_tika_hit(hit) for hit in hits]
 
     def source_summaries(self, *, source_paths: list[str] | tuple[str, ...] | None = None) -> dict[str, ExtensionSourceIndexSummary]:

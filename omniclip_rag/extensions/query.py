@@ -54,6 +54,7 @@ class ExtensionQueryBroker:
         query_text: str,
         limit: int,
         profile,
+        source_paths: set[str] | None = None,
     ) -> list[SearchHit]:
         if not enabled:
             self.last_family_issues[family] = {'family': family, 'reason': 'disabled', 'detail': ''}
@@ -68,7 +69,7 @@ class ExtensionQueryBroker:
         service = None
         try:
             service = service_cls(self.config, self.paths)
-            hits = service.query_hits(query_text, limit=limit, profile=profile)
+            hits = service.query_hits(query_text, limit=limit, profile=profile, **({} if source_paths is None else {"source_paths": source_paths}))
             self.last_family_issues.pop(family, None)
             return hits
         except Exception as exc:
@@ -84,7 +85,7 @@ class ExtensionQueryBroker:
             if service is not None:
                 service.close()
 
-    def collect_pdf_hits(self, query_text: str, *, limit: int, profile) -> list[SearchHit]:
+    def collect_pdf_hits(self, query_text: str, *, limit: int, profile, **scope) -> list[SearchHit]:
         registry_state = ExtensionRegistry().load(self.paths)
         from .service import PdfExtensionService
 
@@ -96,9 +97,10 @@ class ExtensionQueryBroker:
             query_text=query_text,
             limit=limit,
             profile=profile,
+            **scope,
         )
 
-    def collect_tika_hits(self, query_text: str, *, limit: int, profile) -> list[SearchHit]:
+    def collect_tika_hits(self, query_text: str, *, limit: int, profile, **scope) -> list[SearchHit]:
         registry_state = ExtensionRegistry().load(self.paths)
         from .service import TikaExtensionService
 
@@ -110,18 +112,19 @@ class ExtensionQueryBroker:
             query_text=query_text,
             limit=limit,
             profile=profile,
+            **scope,
         )
 
-    def collect_extension_hits(self, query_text: str, *, limit: int, profile, allowed_families: set[str] | None = None) -> dict[str, list[SearchHit]]:
+    def collect_extension_hits(self, query_text: str, *, limit: int, profile, allowed_families: set[str] | None = None, **scope) -> dict[str, list[SearchHit]]:
         self.last_family_issues = {}
         enabled = {item.strip().lower() for item in (allowed_families or {'pdf', 'tika'}) if str(item).strip()}
         family_hits: dict[str, list[SearchHit]] = {}
         if 'pdf' in enabled:
-            pdf_hits = self.collect_pdf_hits(query_text, limit=limit, profile=profile)
+            pdf_hits = self.collect_pdf_hits(query_text, limit=limit, profile=profile, **scope)
             if pdf_hits:
                 family_hits['pdf'] = pdf_hits
         if 'tika' in enabled:
-            tika_hits = self.collect_tika_hits(query_text, limit=limit, profile=profile)
+            tika_hits = self.collect_tika_hits(query_text, limit=limit, profile=profile, **scope)
             if tika_hits:
                 family_hits['tika'] = tika_hits
         return family_hits

@@ -654,16 +654,18 @@ class MetadataStore:
                 "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('fts_dirty', '0')"
             )
 
-    def fetch_all_rendered_chunks(self, limit: int | None = None) -> list[sqlite3.Row]:
+    def fetch_all_rendered_chunks(self, limit: int | None = None, *, source_paths: set[str] | None = None) -> list[sqlite3.Row]:
         sql = """
             SELECT chunk_id, title, anchor, source_path, rendered_text
             FROM chunks
+            WHERE (? IS NULL OR source_path IN (SELECT value FROM json_each(?)))
             ORDER BY source_path, position
             """
+        scope = json.dumps(sorted(source_paths)) if source_paths is not None else None
         if limit is not None:
             safe_limit = max(int(limit), 1)
-            return self.connection.execute(sql + " LIMIT ?", (safe_limit,)).fetchall()
-        return self.connection.execute(sql).fetchall()
+            return self.connection.execute(sql + " LIMIT ?", (scope, scope, safe_limit)).fetchall()
+        return self.connection.execute(sql, (scope, scope)).fetchall()
 
     def count_vector_documents(self, source_paths: Iterable[str] | None = None) -> int:
         if source_paths is None:
@@ -697,12 +699,12 @@ class MetadataStore:
     def fetch_vector_documents(self, source_paths: Iterable[str] | None = None) -> list[dict[str, str]]:
         return list(self.iter_vector_documents(source_paths))
 
-    def search_candidates(self, query_text: str, limit: int) -> list[dict[str, object]]:
+    def search_candidates(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[dict[str, object]]:
         self._ensure_fts_index_version()
         candidate_map: dict[str, dict[str, object]] = {}
-        for row in self._search_fts(query_text, limit):
+        for row in self._search_fts(query_text, limit, source_paths=source_paths):
             candidate_map[row["chunk_id"]] = dict(row)
-        for row in self._search_like(query_text, limit):
+        for row in self._search_like(query_text, limit, source_paths=source_paths):
             payload = dict(row)
             existing = candidate_map.get(row["chunk_id"])
             if existing is None:
@@ -868,7 +870,8 @@ class MetadataStore:
         digest = hashlib.sha1(f'{source_path}|{kind}|{position}|{block_id}'.encode('utf-8')).hexdigest()[:20]
         return f'dedup:{digest}'
 
-    def _search_fts(self, query_text: str, limit: int) -> list[sqlite3.Row]:
+    def _search_fts(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[sqlite3.Row]:
+        scope = json.dumps(sorted(source_paths)) if source_paths is not None else None
         fts_queries = build_fts_queries(query_text)
         if not fts_queries:
             return []
@@ -887,10 +890,11 @@ class MetadataStore:
                     JOIN chunks ON chunks.chunk_id = chunks_fts.chunk_id
                     JOIN files ON files.source_path = chunks.source_path
                     WHERE chunks_fts MATCH ?
+                    AND (? IS NULL OR chunks.source_path IN (SELECT value FROM json_each(?)))
                     ORDER BY fts_rank
                     LIMIT ?
                     """,
-                    (fts_query, limit),
+                    (fts_query, scope, scope, limit),
                 ).fetchall()
             except sqlite3.OperationalError:
                 continue
@@ -904,12 +908,13 @@ class MetadataStore:
                     return merged
         return merged
 
-    def _search_like(self, query_text: str, limit: int) -> list[sqlite3.Row]:
+    def _search_like(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[sqlite3.Row]:
         normalized = query_text.strip()
         if not normalized:
             return []
         escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{escaped}%"
+        scope = json.dumps(sorted(source_paths)) if source_paths is not None else None
         return self.connection.execute(
             """
             SELECT
@@ -923,11 +928,12 @@ class MetadataStore:
                 ) AS like_hits
             FROM chunks
             JOIN files ON files.source_path = chunks.source_path
-            WHERE chunks.title LIKE ? ESCAPE '\\' OR chunks.anchor LIKE ? ESCAPE '\\' OR chunks.rendered_text LIKE ? ESCAPE '\\'
+            WHERE (chunks.title LIKE ? ESCAPE '\\' OR chunks.anchor LIKE ? ESCAPE '\\' OR chunks.rendered_text LIKE ? ESCAPE '\\')
+            AND (? IS NULL OR chunks.source_path IN (SELECT value FROM json_each(?)))
             ORDER BY like_hits DESC, chunks.source_path, chunks.position
             LIMIT ?
             """,
-            (like, like, like, like, like, like, limit),
+            (like, like, like, like, like, like, scope, scope, limit),
         ).fetchall()
 
     def _resolve_variable_limit(self) -> int:

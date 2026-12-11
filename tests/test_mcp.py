@@ -425,7 +425,8 @@ class McpTests(unittest.TestCase):
                 '- Alpha 策略 后续验证\n',
                 encoding='utf-8',
             )
-            (vault_b / 'beta.md').write_text(
+            (vault_b / 'research').mkdir()
+            (vault_b / 'research' / 'beta.md').write_text(
                 '# Beta 交易笔记\n\n第一段背景说明。\n\n## Beta 核心策略\n\nBeta 策略 验证记录 ' + ('细节补充 ' * 60) + '\n\n## 结尾总结\n\n收敛动作。\n',
                 encoding='utf-8',
             )
@@ -494,6 +495,30 @@ class McpTests(unittest.TestCase):
                 self.assertEqual(hit_vaults, {'VaultAlpha', 'VaultBeta'})
                 self.assertIn('vault_not_found:MissingVault', multi_search['warnings'])
                 self.assertTrue(any(w.startswith('vault_not_ready:') for w in multi_search['warnings']))
+
+                self.assertTrue(all(item['timing_ms']['query'] >= 0 for item in multi_search['searched_vaults']))
+                found = asyncio.run(app.server.call_tool('omniclip.find_documents', {
+                    'query': 'research/beta.md', 'vaults': ['all'],
+                }))
+                self.assertFalse(found.isError)
+                document = found.structuredContent['results'][0]
+                self.assertEqual(document['relative_path'], 'research/beta.md')
+                title_results, failed = app.find_documents_payload('Beta 交易笔记', ['VaultBeta'])
+                self.assertFalse(failed)
+                self.assertEqual(title_results['results'][0]['document_id'], document['document_id'])
+                for scope in ({'document_id': document['document_id']}, {'directory': 'research'}):
+                    scoped = asyncio.run(app.server.call_tool(MCP_SEARCH_TOOL, {
+                        'query': '策略', 'vaults': ['all'], 'query_mode': 'lexical-only', **scope,
+                    }))
+                    self.assertFalse(scoped.isError)
+                    self.assertTrue(scoped.structuredContent['results'])
+                    self.assertEqual({hit['source_name'] for hit in scoped.structuredContent['results']}, {'beta.md'})
+                empty, failed = app.search_payload(query='策略', vaults=['all'], directory='research-other')
+                self.assertFalse(failed)
+                self.assertFalse(empty['results'])
+                invalid, failed = app.search_payload(query='策略', directory='../vault')
+                self.assertTrue(failed)
+                self.assertEqual(invalid['error_code'], 'invalid_scope')
 
                 alpha_hit = next(item for item in multi_search['results'] if item['vault_name'] == 'VaultAlpha')
                 beta_hit = next(item for item in multi_search['results'] if item['vault_name'] == 'VaultBeta')
@@ -811,6 +836,21 @@ class McpTests(unittest.TestCase):
                 }))
                 self.assertFalse(lexical.isError)
                 self.assertEqual(lexical.structuredContent['effective_mode'], 'lexical_only')
+
+                for family in ('pdf', 'tika'):
+                    hit = next(row for row in search_res['results'] if row['source_family'] == family)
+                    located, failed = app.find_documents_payload(
+                        hit['source_name'], allowed_families=[family],
+                    )
+                    self.assertFalse(failed)
+                    self.assertEqual(len(located['results']), 1)
+                    scoped, failed = app.search_payload(
+                        query='统一主题词', document_id=located['results'][0]['document_id'],
+                        query_mode='lexical-only',
+                    )
+                    self.assertFalse(failed)
+                    self.assertTrue(scoped['results'])
+                    self.assertEqual({row['source_family'] for row in scoped['results']}, {family})
 
                 # Verify adjacent expansion + redaction + multiline preservation per extension family
                 pdf_hit = next(item for item in search_res['results'] if item['source_family'] == 'pdf')
