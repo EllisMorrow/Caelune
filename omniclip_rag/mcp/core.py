@@ -48,7 +48,8 @@ DESKTOP_SETUP_STEPS = (
     f'Download Caelune-v…-WIN-EXE.zip from {DESKTOP_RELEASES_URL}. Extract it, run Caelune.exe, '
     'choose your notes folder, and build the first index in Start.',
     f'Caelune project and setup documentation: {GITHUB_PROJECT_URL}',
-    'For an existing index, run Caelune-MCP.exe cli status --data-root "C:/path/to/Caelune-data" --json. '
+    'Already built an index? In the desktop app, open Config → Start and copy the Data directory that contains your Caelune settings and indexes. '
+    'Run Caelune-MCP.exe cli status --data-root "C:/path/to/Caelune-data" --json. '
     'For MCP, set CAELUNE_DATA_ROOT in the client environment to that same Caelune data directory, then reconnect.',
 )
 _READABLE_FAMILIES = frozenset({'markdown', 'pdf', 'tika'})

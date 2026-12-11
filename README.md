@@ -80,6 +80,8 @@ Open the [latest release](https://github.com/EllisMorrow/Caelune/releases/latest
 
 ## Highlights
 
+In v0.5.16, right-click a search result to open its source file or folder. The reading panes offer font sizing and passage navigation, and the activity log shows timestamps with optional detailed diagnostics.
+
 - **Local-first storage** — indexes, configuration, models, logs, and Runtime payloads stay under the active local data root.
 - **Markdown and Logseq awareness** — understands Markdown content plus common Logseq properties, block references, and embeds.
 - **Hybrid retrieval** — combines SQLite FTS5, structure-aware scoring, LanceDB vector search, `BAAI/bge-m3`, and optional `BAAI/bge-reranker-v2-m3`.

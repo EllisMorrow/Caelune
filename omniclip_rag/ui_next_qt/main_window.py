@@ -486,10 +486,12 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-    def apply_ui_preferences(self, theme_code: str, scale_percent: int) -> None:
+    def apply_ui_preferences(self, theme_code: str, scale_percent: int, font_family: str | None = None) -> None:
         self._config.ui_theme = theme_code
         self._config.ui_scale_percent = scale_percent
-        theme = build_theme(theme_code, scale_percent)
+        if font_family is not None:
+            self._config.ui_font_family = font_family
+        theme = build_theme(theme_code, scale_percent, self._config.ui_font_family)
         app = QtWidgets.QApplication.instance()
         if app is not None:
             apply_application_style(app, theme, tooltips_enabled=bool(getattr(self._config, 'ui_tooltips_enabled', True)))

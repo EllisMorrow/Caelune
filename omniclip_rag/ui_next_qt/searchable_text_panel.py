@@ -1,8 +1,54 @@
 from __future__ import annotations
 
-from PySide6 import QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from .theme import ThemeState
+
+
+class _ReadingEditor(QtWidgets.QPlainTextEdit):
+    reading_width = None
+
+    def resizeEvent(self, event):
+        if self.reading_width is not None:
+            self.setViewportMargins(0, 0, max(0, self.width() - self.reading_width), 0)
+        super().resizeEvent(event)
+
+    def align_block_to_top(self, block: QtGui.QTextBlock) -> None:
+        # QPlainTextEdit lays out off-screen blocks lazily. Measure wrapped
+        # blocks first so the scrollbar can reach the exact heading line.
+        current = self.document().firstBlock()
+        while current.isValid():
+            self.blockBoundingRect(current)
+            current = current.next()
+        self.setTextCursor(QtGui.QTextCursor(block))
+        self.centerCursor()
+        self.verticalScrollBar().setValue(block.firstLineNumber())
+
+
+class _ReadingHighlighter(QtGui.QSyntaxHighlighter):
+    def __init__(self, document, color):
+        super().__init__(document)
+        self.color = color
+        self.headings = ()
+
+    def highlightBlock(self, text):
+        if text.startswith(('# ', '笔记片段', 'Note fragment ')) or text in self.headings:
+            fmt = QtGui.QTextCharFormat()
+            fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
+            fmt.setForeground(QtGui.QColor(self.color))
+            self.setFormat(0, self.currentBlock().length() - 1, fmt)
+
+
+class _TimestampHighlighter(QtGui.QSyntaxHighlighter):
+    def __init__(self, document, color):
+        super().__init__(document)
+        self.color = color
+
+    def highlightBlock(self, text):
+        if len(text) >= 10 and text[2] == ':' and text[5] == ':' and text[8:10] == '  ':
+            fmt = QtGui.QTextCharFormat()
+            fmt.setForeground(QtGui.QColor(self.color))
+            self.setFormat(0, 8, fmt)
 
 
 class SearchableTextPanel(QtWidgets.QWidget):
@@ -13,6 +59,11 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self._matches: list[tuple[int, int]] = []
         self._current_match_index = -1
         self._empty_text = empty_text
+        self._zoom = 0
+        self._reading_actions = []
+        self.populate_context_menu = None
+        self._highlighter = None
+        self._timestamps = None
 
         root_layout = QtWidgets.QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -25,7 +76,9 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.header_widget.setVisible(False)
         root_layout.addWidget(self.header_widget)
 
-        self.text_edit = QtWidgets.QPlainTextEdit(self)
+        self.text_edit = _ReadingEditor(self)
+        self.text_edit.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.text_edit.customContextMenuRequested.connect(self._show_menu)
         self.text_edit.setObjectName('SearchableTextBody')
         self.text_edit.setReadOnly(True)
         self.text_edit.setPlainText(empty_text)
@@ -38,6 +91,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         footer_layout.setSpacing(8)
         root_layout.addWidget(footer)
 
+        self.footer_layout = footer_layout
         footer_layout.addStretch(1)
 
         self.search_status_label = QtWidgets.QLabel(self._tr('text_search_empty'), footer)
@@ -58,8 +112,66 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.next_button.clicked.connect(self.find_next)
         footer_layout.addWidget(self.next_button)
 
+    def add_footer_action(self, label, callback):
+        button = QtWidgets.QPushButton(label, self)
+        button.clicked.connect(callback)
+        self.footer_layout.insertWidget(len(self._reading_actions), button)
+        self._reading_actions.append((label, callback))
+        return button
+
+    def enable_timestamps(self):
+        self._timestamps = _TimestampHighlighter(self.text_edit.document(), self._theme.colors['muted'])
+
+    def enable_reading_tools(self):
+        self.text_edit.setCenterOnScroll(True)
+        self._highlighter = _ReadingHighlighter(self.text_edit.document(), self._theme.colors['ink'])
+        self._highlighter.headings = (self._tr('preview_excerpt_label'), self._tr('preview_full_label'))
+        self.add_footer_action(self._tr('reader_smaller'), lambda: self._adjust_zoom(-1))
+        self.add_footer_action(self._tr('reader_larger'), lambda: self._adjust_zoom(1))
+        self.add_footer_action(self._tr('reader_reset'), lambda: self._adjust_zoom(0))
+        self._apply_reading_font()
+
+    def _adjust_zoom(self, delta):
+        self._zoom = max(-3, min(12, self._zoom + delta)) if delta else 0
+        self._apply_reading_font()
+
+    def _apply_reading_font(self):
+        font = QtWidgets.QApplication.font()
+        font.setPointSize(max(9, font.pointSize() + (1 if self._highlighter else 0) + self._zoom))
+        self.text_edit.document().setDefaultFont(font)
+        self.text_edit.setFont(font)
+        self.text_edit.setStyleSheet(f'font-size: {font.pointSize()}pt;')
+        if self._highlighter is not None:
+            self.text_edit.reading_width = int(font.pointSize() * 78)
+            self.text_edit.setViewportMargins(
+                0, 0, max(0, self.text_edit.width() - self.text_edit.reading_width), 0,
+            )
+
+    def _show_menu(self, point):
+        menu = self.text_edit.createStandardContextMenu()
+        menu.addSeparator()
+        menu.addAction(self._tr('reader_copy_all'), lambda: QtWidgets.QApplication.clipboard().setText(self.plain_text()))
+        menu.addAction(self._tr('reader_wrap'), self._toggle_wrap)
+        menu.addAction(self._tr('reader_find'), self.search_edit.setFocus)
+        for label, callback in self._reading_actions:
+            menu.addAction(label, callback)
+        if self.populate_context_menu is not None:
+            self.populate_context_menu(menu)
+        menu.exec(self.text_edit.viewport().mapToGlobal(point))
+
+    def _toggle_wrap(self):
+        mode = QtWidgets.QPlainTextEdit.LineWrapMode
+        self.text_edit.setLineWrapMode(mode.NoWrap if self.text_edit.lineWrapMode() == mode.WidgetWidth else mode.WidgetWidth)
+
     def set_theme(self, theme: ThemeState) -> None:
         self._theme = theme
+        self._apply_reading_font()
+        if self._highlighter is not None:
+            self._highlighter.color = theme.colors['ink']
+            self._highlighter.rehighlight()
+        if self._timestamps is not None:
+            self._timestamps.color = theme.colors['muted']
+            self._timestamps.rehighlight()
         self._apply_highlights()
 
     def set_header_visible(self, visible: bool) -> None:
@@ -70,8 +182,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self._reset_search_state(reapply=False)
 
     def append_text(self, text_value: str) -> None:
-        current = self.text_edit.toPlainText().strip()
-        if not current or current == self._empty_text:
+        if self.text_edit.document().isEmpty() or (self.text_edit.blockCount() == 1 and self.text_edit.toPlainText() == self._empty_text):
             self.set_text(text_value)
             return
         self.text_edit.appendPlainText(text_value)
@@ -106,13 +217,10 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self._apply_highlights()
 
     def scroll_to_line(self, line_no: int) -> None:
-        block = self.text_edit.document().findBlockByLineNumber(max(line_no - 1, 0))
+        block = self.text_edit.document().findBlockByNumber(max(line_no - 1, 0))
         if not block.isValid():
             return
-        cursor = self.text_edit.textCursor()
-        cursor.setPosition(block.position())
-        self.text_edit.setTextCursor(cursor)
-        self.text_edit.centerCursor()
+        self.text_edit.align_block_to_top(block)
 
     def _reset_search_state(self, *, reapply: bool) -> None:
         self._matches = []

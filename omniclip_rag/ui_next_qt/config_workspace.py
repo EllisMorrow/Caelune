@@ -469,7 +469,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
     queryReplayRequested = QtCore.Signal()
     logMessageAdded = QtCore.Signal(str)
     showQueryLogRequested = QtCore.Signal()
-    uiPreferencesChanged = QtCore.Signal(str, int)
+    uiPreferencesChanged = QtCore.Signal(str, int, str)
     tooltipPreferencesChanged = QtCore.Signal(bool)
     def __init__(
         self,
@@ -1467,7 +1467,12 @@ class ConfigWorkspace(QtWidgets.QWidget):
         form.addWidget(theme_label, 1, 0)
         self.ui_theme_combo = QtWidgets.QComboBox(card)
         self.ui_theme_combo.setToolTip(self._tip('ui_theme'))
-        self.ui_theme_combo.addItems(self._ui_theme_choices())
+        choices = self._ui_theme_choices()
+        self.ui_theme_combo.addItem(choices[0])
+        self.ui_theme_combo.insertSeparator(self.ui_theme_combo.count())
+        self.ui_theme_combo.addItems([choices[index] for index in (1, 3, 4, 5)])
+        self.ui_theme_combo.insertSeparator(self.ui_theme_combo.count())
+        self.ui_theme_combo.addItems([choices[index] for index in (2, 6, 7)])
         form.addWidget(self.ui_theme_combo, 1, 1)
         tooltips_label = QtWidgets.QLabel(self._tr('ui_tooltips_label'), card)
         tooltips_label.setProperty('role', 'muted')
@@ -1475,6 +1480,12 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.ui_tooltips_check = QtWidgets.QCheckBox(card)
         self.ui_tooltips_check.setToolTip(self._tip('ui_tooltips_enabled'))
         form.addWidget(self.ui_tooltips_check, 2, 1)
+        self.ui_font_combo = QtWidgets.QComboBox(card)
+        self.ui_font_combo.addItem(self._tr('ui_font_auto'), '')
+        for family in QtGui.QFontDatabase.families():
+            self.ui_font_combo.addItem(family, family)
+        form.addWidget(QtWidgets.QLabel(self._tr('ui_font_label'), card), 3, 0)
+        form.addWidget(self.ui_font_combo, 3, 1)
         hint = QtWidgets.QLabel(self._tr('ui_scale_hint'), card)
         hint.setProperty('role', 'muted')
         hint.setWordWrap(True)
@@ -6470,6 +6481,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.polling_check.setChecked(False)
             self.ui_scale_spin.setValue(normalize_ui_scale_percent(getattr(config, 'ui_scale_percent', 100), 100))
             self.ui_theme_combo.setCurrentText(self._ui_theme_label(getattr(config, 'ui_theme', 'system')))
+            self.ui_font_combo.setCurrentIndex(max(0, self.ui_font_combo.findData(config.ui_font_family)))
             self.ui_tooltips_check.setChecked(bool(getattr(config, 'ui_tooltips_enabled', True)))
             self.reranker_enabled_check.setChecked(getattr(config, 'reranker_enabled', False))
             self.export_ai_check.setChecked(getattr(config, 'context_export_mode', 'standard') == 'ai-collab')
@@ -6546,6 +6558,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             ui_language=getattr(self._config, 'ui_language', self._language_code),
             ui_theme=self._ui_theme_code(self.ui_theme_combo.currentText()),
             ui_scale_percent=self.ui_scale_spin.value(),
+            ui_font_family=str(self.ui_font_combo.currentData() or ""),
             ui_tooltips_enabled=self.ui_tooltips_check.isChecked(),
             ui_quick_start_expanded=getattr(self._config, 'ui_quick_start_expanded', True),
             ui_window_geometry=getattr(self._config, 'ui_window_geometry', ''),
@@ -7046,6 +7059,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             'force': self.force_check.isChecked(),
             'polling': self.polling_check.isChecked(),
             'ui_scale': self.ui_scale_spin.value(),
+            'ui_font_family': self.ui_font_combo.currentData(),
             'ui_theme': self._ui_theme_code(self.ui_theme_combo.currentText()),
             'ui_tooltips_enabled': self.ui_tooltips_check.isChecked(),
             'reranker_enabled': self.reranker_enabled_check.isChecked(),
@@ -7083,6 +7097,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.polling_check.setChecked(bool(payload.get('polling', self.polling_check.isChecked())))
             self.ui_scale_spin.setValue(int(payload.get('ui_scale', self.ui_scale_spin.value()) or self.ui_scale_spin.value()))
             self.ui_theme_combo.setCurrentText(self._ui_theme_label(payload.get('ui_theme') or self._ui_theme_code(self.ui_theme_combo.currentText())))
+            self.ui_font_combo.setCurrentIndex(max(0, self.ui_font_combo.findData(payload.get('ui_font_family', self.ui_font_combo.currentData()))))
             self.ui_tooltips_check.setChecked(bool(payload.get('ui_tooltips_enabled', self.ui_tooltips_check.isChecked())))
             self.reranker_enabled_check.setChecked(bool(payload.get('reranker_enabled', self.reranker_enabled_check.isChecked())))
             self.export_ai_check.setChecked(bool(payload.get('export_ai', self.export_ai_check.isChecked())))
@@ -7110,7 +7125,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             QtWidgets.QMessageBox.critical(self, self._tr('save_failed_title'), str(exc))
             return
         self._apply_config_to_controls(config, paths)
-        self.uiPreferencesChanged.emit(config.ui_theme, config.ui_scale_percent)
+        self.uiPreferencesChanged.emit(config.ui_theme, config.ui_scale_percent, config.ui_font_family)
         self.tooltipPreferencesChanged.emit(bool(getattr(config, 'ui_tooltips_enabled', True)))
         self.statusMessageChanged.emit(self._tr('status_saved', path=paths.config_file))
         self._append_log(self._tr('log_saved_config', path=paths.config_file))

@@ -1353,6 +1353,69 @@ class QtUiTests(unittest.TestCase):
             workspace.deleteLater()
             app.processEvents()
 
+    def test_context_jump_aligns_wrapped_sections_including_last_heading(self) -> None:
+        from omniclip_rag.ui_next_qt.searchable_text_panel import SearchableTextPanel
+
+        app = get_app()
+        panel = SearchableTextPanel(empty_text='', theme=build_theme('graphite', 120), tr=lambda key, **kw: key)
+        try:
+            panel.enable_reading_tools()
+            panel.resize(900, 420)
+            panel.set_text('\n'.join('Heading' if i % 4 == 0 else 'wrapped body ' * 100 for i in range(41)))
+            panel.show()
+            app.processEvents()
+            for line_no in (13, 29, 41):
+                panel.scroll_to_line(line_no)
+                app.processEvents()
+                self.assertEqual(panel.text_edit.firstVisibleBlock().blockNumber(), line_no - 1)
+            size = panel.text_edit.font().pointSize()
+            panel._adjust_zoom(1)
+            self.assertEqual(panel.text_edit.font().pointSize(), size + 1)
+        finally:
+            panel.deleteLater()
+            app.processEvents()
+
+    def test_activity_log_timestamps_and_hides_raw_query_diagnostics_by_default(self) -> None:
+        app = get_app()
+        paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root), vector_backend='disabled')
+        workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=build_theme('dark', 100))
+        try:
+            workspace._append_log('A query finished', persist=False)
+            workspace._append_log('QUERY_STAGE {"lexical": 5}', persist=False)
+            output = workspace.log_panel.plain_text()
+            self.assertRegex(output, r'\d{2}:\d{2}:\d{2}  A query finished')
+            self.assertNotIn('QUERY_STAGE', output)
+            workspace.log_diagnostics.setChecked(True)
+            self.assertIn('QUERY_STAGE', workspace.log_panel.plain_text())
+            self.assertIn('配置', workspace._query_warning_text('pdf_extension_disabled'))
+            self.assertNotIn('query_runtime_warning_', workspace._query_warning_text('unknown_future_code'))
+        finally:
+            workspace.deleteLater()
+            app.processEvents()
+
+    def test_result_menu_uses_the_hit_vault_for_relative_paths(self) -> None:
+        app = get_app()
+        secondary = TEST_SANDBOX / 'secondary'
+        secondary.mkdir(parents=True, exist_ok=True)
+        source = secondary / 'shared-name.md'
+        source.write_text('secondary source', encoding='utf-8')
+        paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root), vector_backend='disabled')
+        workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=build_theme('light', 100))
+        try:
+            hit = SearchHit(90, 'Test', '', source.name, 'secondary source', 'id', source_vault_path=str(secondary))
+            menu = QtWidgets.QMenu(workspace)
+            with patch.object(workspace, '_open_result_path') as opener:
+                workspace._add_source_actions(menu, hit)
+                actions = {action.text(): action for action in menu.actions()}
+                actions[text('zh-CN', 'result_open_source')].trigger()
+                actions[text('zh-CN', 'result_open_location')].trigger()
+                self.assertEqual([call.args[0] for call in opener.call_args_list], [source, secondary])
+        finally:
+            workspace.deleteLater()
+            app.processEvents()
+
     def test_query_workspace_migrates_key_tooltips(self) -> None:
         app = get_app()
         theme = build_theme('light', 100)
@@ -1996,6 +2059,9 @@ class QtUiTests(unittest.TestCase):
             labels = [workspace.ui_theme_combo.itemText(index) for index in range(workspace.ui_theme_combo.count())]
             for expected in ('暖纸色', '北境蓝灰', 'Solarized 浅色', 'Solarized 深色', '深石墨'):
                 self.assertIn(expected, labels)
+            self.assertGreaterEqual(labels.count(''), 2)
+            workspace.ui_font_combo.addItem('Test Font', 'Test Font')
+            workspace.ui_font_combo.setCurrentIndex(workspace.ui_font_combo.count() - 1)
             workspace.ui_theme_combo.setCurrentText('暖纸色')
             workspace._apply_ui_preferences()
             self.assertEqual(seen_preferences[-1][0], 'sepia')
@@ -2003,6 +2069,7 @@ class QtUiTests(unittest.TestCase):
             self.assertIsNotNone(loaded)
             assert loaded is not None
             self.assertEqual(loaded.ui_theme, 'sepia')
+            self.assertEqual(loaded.ui_font_family, 'Test Font')
         finally:
             workspace.deleteLater()
             app.processEvents()

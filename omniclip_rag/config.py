@@ -143,6 +143,7 @@ class AppConfig:
     ui_language: str = field(default_factory=detect_system_language)
     ui_theme: str = DEFAULT_UI_THEME
     ui_scale_percent: int = 100
+    ui_font_family: str = ""
     ui_tooltips_enabled: bool = True
     ui_quick_start_expanded: bool = True
     ui_window_geometry: str = ''
@@ -549,6 +550,7 @@ def load_config(paths: DataPaths) -> AppConfig | None:
     cleaned["ui_language"] = normalize_language(cleaned.get("ui_language"))
     cleaned["ui_theme"] = normalize_ui_theme(cleaned.get("ui_theme"))
     cleaned["ui_scale_percent"] = normalize_ui_scale_percent(cleaned.get("ui_scale_percent"), 100)
+    cleaned["ui_font_family"] = str(cleaned.get("ui_font_family") or "").strip()
     cleaned["watch_resource_peak_percent"] = normalize_watch_resource_peak_percent(
         cleaned.get("watch_resource_peak_percent"),
         15,

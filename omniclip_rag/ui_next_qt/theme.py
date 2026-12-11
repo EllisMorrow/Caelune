@@ -174,7 +174,7 @@ SOLARIZED_LIGHT_THEME_COLORS = {
     'card': '#FFFBF1',
     'soft': '#EEE8D5',
     'soft_2': '#F7F0DD',
-    'ink': '#586E75',
+    'ink': '#51666D',
     'muted': '#607277',
     'accent': '#268BD2',
     'accent_dark': '#1C6CA4',
@@ -418,6 +418,7 @@ class ThemeState:
     effective_theme: str
     scale_percent: int
     colors: dict[str, str]
+    font_family: str = ""
 
 
 class _TooltipProxyStyle(QtWidgets.QProxyStyle):
@@ -464,7 +465,7 @@ def detect_system_theme_mode() -> str:
         return 'light'
 
 
-def build_theme(theme_code: str, scale_percent: int) -> ThemeState:
+def build_theme(theme_code: str, scale_percent: int, font_family: str = "") -> ThemeState:
     normalized_theme = str(theme_code or 'system').strip().lower() or 'system'
     if normalized_theme not in {'system', *THEME_COLOR_MAP.keys()}:
         normalized_theme = 'system'
@@ -478,6 +479,7 @@ def build_theme(theme_code: str, scale_percent: int) -> ThemeState:
         effective_theme=effective_theme,
         scale_percent=scale,
         colors=colors,
+        font_family=font_family,
     )
 
 
@@ -506,7 +508,14 @@ def apply_application_style(
     colors = theme.colors
     base_style = QtWidgets.QStyleFactory.create('Fusion') or app.style()
     app.setStyle(_TooltipProxyStyle(base_style))
-    font = QtGui.QFont('Segoe UI', max(int(round(10 * theme.scale_percent / 100.0)), 9))
+    available = set(QtGui.QFontDatabase.families())
+    families = [family for family in (
+        theme.font_family, 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI',
+    ) if family in available]
+    font = app.font()
+    if families:
+        font.setFamilies(list(dict.fromkeys(families)))
+    font.setPointSize(max(int(round(10 * theme.scale_percent / 100.0)), 9))
     app.setFont(font)
     palette = app.palette()
     palette.setColor(QtGui.QPalette.ColorRole.Window, QtGui.QColor(colors['bg']))
@@ -536,7 +545,6 @@ def build_stylesheet(theme: ThemeState) -> str:
     return f"""
     QWidget {{
         color: {colors['ink']};
-        font-family: 'Segoe UI';
         font-size: {font_size}pt;
     }}
     QWidget:disabled {{
@@ -750,6 +758,7 @@ def build_stylesheet(theme: ThemeState) -> str:
         color: {colors['ink']};
         border: none;
         border-bottom: 1px solid {colors['border']};
+        border-right: 1px solid {colors['border']};
         padding: {scaled(theme, 9, minimum=7)}px;
         font-weight: 600;
     }}

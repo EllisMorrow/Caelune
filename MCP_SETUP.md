@@ -296,7 +296,7 @@ If you use a custom data root or runtime root, add the required environment vari
 3. In your MCP client, point the server environment variable **CAELUNE_DATA_ROOT** at the desktop app's **data directory**. For CLI, supply that directory with **--data-root**. It contains Caelune's indexes and settings. Your notes folder contains the original documents.
 4. Reconnect the MCP client and run **omniclip.status**, or run **cli status --json**. Check that the expected vault is listed and ready.
 
-If you already built an index in the desktop app, start at step 3. The [GitHub project](https://github.com/EllisMorrow/Caelune) links to the desktop documentation and downloads.
+If you already built an index in the desktop app but MCP or CLI cannot find it, open **Config → Start** in Caelune.exe and copy the **Data directory** shown there. Then start at step 3 with that directory. The [GitHub project](https://github.com/EllisMorrow/Caelune) links to the desktop documentation and downloads.
 
 ## CLI examples
 

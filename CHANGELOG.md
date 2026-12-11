@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## V0.5.16 - 2026-12-12
+
+- Open source files and folders from the results menu. Adjust reading size and move between passages from the detail and context panes.
+- Keep the selected context heading at the top of the reader. Choose an installed interface font and browse separate groups of light and dark themes.
+- Show timestamped activity messages with optional detailed diagnostics, and describe unavailable search sources in plain language.
+- Help MCP and CLI users find and reconnect to a data directory that already contains an index.
+
 ## V0.5.15 - 2026-12-11
 
 - Find indexed documents by filename, title, or relative path in MCP and CLI.

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..clipboard import copy_text
 from ..config import ensure_data_paths, normalize_vault_path
@@ -78,6 +78,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._current_context = ''
         self._context_sections: list[dict[str, object]] = []
         self._log_lines: list[str] = []
+        self._activity_entries: list[tuple[str, bool]] = []
         self._query_limit_recommendation: dict[str, object] | None = None
         self._worker: QtCore.QObject | None = None
         self._pending_query_splitter_state: bytes | None = None
@@ -359,6 +360,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.table_view.horizontalHeader().setMinimumHeight(scaled(self._theme, 38, minimum=34))
         self.table_view.horizontalHeader().sectionClicked.connect(self._sort_by_column)
         self.table_view.clicked.connect(self._handle_table_clicked)
+        self.table_view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._show_result_menu)
         self.table_view.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
         self.table_view.setMinimumHeight(0)
         table_layout.addWidget(self.table_view)
@@ -395,11 +398,26 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.log_panel.search_edit.setToolTip(self._tip('text_search_entry'))
         self.log_panel.search_button.setToolTip(self._tip('text_search_button'))
         self.log_panel.next_button.setToolTip(self._tip('text_search_next'))
+        self.log_panel.text_edit.setMaximumBlockCount(4000)
+        self.log_panel.enable_timestamps()
+        self.log_panel.set_header_visible(True)
+        self.log_diagnostics = QtWidgets.QCheckBox(self._tr('activity_show_diagnostics'), self.log_panel)
+        self.log_diagnostics.toggled.connect(self._refresh_activity_display)
+        self.log_panel.header_layout.addWidget(self.log_diagnostics)
+        self.log_panel.header_layout.addStretch(1)
         activity_layout.addWidget(self.log_panel, 1)
+        for panel in (self.preview_panel, self.context_panel):
+            panel.enable_reading_tools()
+        self.preview_panel.populate_context_menu = self._add_selected_source_actions
+        self.preview_panel.add_footer_action(self._tr('reader_previous'), lambda: self._step_preview(-1))
+        self.preview_panel.add_footer_action(self._tr('reader_next'), lambda: self._step_preview(1))
+        self.context_panel.add_footer_action(self._tr('reader_previous'), lambda: self._step_context(-1))
+        self.context_panel.add_footer_action(self._tr('reader_next'), lambda: self._step_context(1))
         self.context_panel.set_header_visible(True)
         self.context_jump_combo = QtWidgets.QComboBox(self.context_panel.header_widget)
         self.context_jump_combo.setToolTip(self._tip('context_jump'))
-        self.context_jump_combo.currentTextChanged.connect(self._jump_to_context_section)
+        self.context_jump_combo.currentIndexChanged.connect(self._jump_to_context_index)
+        self.context_jump_combo.activated.connect(self._jump_to_context_index)
         self.context_panel.header_layout.addWidget(self.context_jump_combo)
         self.context_panel.header_layout.addStretch(1)
         self.context_jump_summary_label = QtWidgets.QLabel(self._tr('context_jump_summary_empty'), self.context_panel.header_widget)
@@ -632,7 +650,11 @@ class QueryWorkspace(QtWidgets.QWidget):
             self.preview_panel.set_text(self._tr('preview_empty'))
             self.context_panel.set_text(self._tr('context_empty'))
         self._log_lines = [str(item) for item in (payload.get('log_lines') or []) if str(item).strip()]
-        self.log_panel.set_text('\n'.join(self._log_lines) if self._log_lines else self._tr('log_empty'))
+        self._activity_entries = [
+            (entry, any(marker in entry[:32] for marker in ('QUERY_PLAN ', 'QUERY_FINGERPRINT ', 'QUERY_STAGE ', 'QUERY_WARNING ')))
+            for entry in self._log_lines
+        ]
+        self._refresh_activity_display()
         self.set_external_block_state(
             blocked=bool(payload.get('external_blocked')),
             title=str(payload.get('external_block_title') or ''),
@@ -891,6 +913,69 @@ class QueryWorkspace(QtWidgets.QWidget):
             self.context_jump_combo.setCurrentIndex(0)
         self.context_jump_combo.blockSignals(False)
 
+    def _step_preview(self, direction: int) -> None:
+        row = self._selected_row()
+        row = (row + direction) if row is not None else 0
+        if 0 <= row < self.results_model.rowCount():
+            self.table_view.selectRow(row)
+            self.table_view.scrollTo(self.results_model.index(row, 0))
+
+    def _step_context(self, direction: int) -> None:
+        editor = self.context_panel.text_edit
+        current_line = editor.firstVisibleBlock().blockNumber() + 1
+        markers = [
+            line for line, value in enumerate(self._current_context.splitlines(), 1)
+            if value.startswith('笔记片段') and value.removeprefix('笔记片段').removesuffix('：').isdigit()
+        ]
+        if direction > 0:
+            target = next((line for line in markers if line > current_line), None)
+        else:
+            target = next((line for line in reversed(markers) if line < current_line), None)
+        if target is not None:
+            self.context_panel.scroll_to_line(target)
+
+    def _jump_to_context_index(self, index: int) -> None:
+        if 0 <= index < len(self._context_sections):
+            self.context_panel.scroll_to_line(int(self._context_sections[index].get('line') or 1))
+
+    def _show_result_menu(self, point) -> None:
+        index = self.table_view.indexAt(point)
+        if not index.isValid():
+            return
+        hit = self.results_model.hit_at(index.row())
+        if hit is None:
+            return
+        self.table_view.selectRow(index.row())
+        menu = QtWidgets.QMenu(self.table_view)
+        self._add_source_actions(menu, hit)
+        menu.exec(self.table_view.viewport().mapToGlobal(point))
+
+    def _add_selected_source_actions(self, menu) -> None:
+        row = self._selected_row()
+        hit = self.results_model.hit_at(row) if row is not None else None
+        if hit is not None:
+            self._add_source_actions(menu, hit)
+
+    def _add_source_actions(self, menu, hit) -> None:
+        source = Path(hit.source_path) if hit.source_path else None
+        if source is not None and not source.is_absolute():
+            root = getattr(hit, 'source_vault_path', '') or getattr(self._config, 'vault_path', '')
+            source = Path(root) / source if root else None
+        menu.addSeparator()
+        if source is not None and source.is_file():
+            menu.addAction(self._tr('result_open_source'), lambda: self._open_result_path(source))
+        if source is not None and source.parent.is_dir():
+            menu.addAction(self._tr('result_open_location'), lambda: self._open_result_path(source.parent))
+        if source is not None:
+            menu.addAction(self._tr('result_copy_path'), lambda: copy_text(str(source)))
+        menu.addAction(self._tr('result_copy_excerpt'), lambda: copy_text(
+            hit.display_text or hit.rendered_text or hit.preview_text
+        ))
+
+    def _open_result_path(self, path: Path) -> None:
+        if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
+            QtWidgets.QMessageBox.warning(self, self._tr('result_open_source'), self._tr('result_open_failed', path=path))
+
     def _jump_to_context_section(self, display_text: str) -> None:
         selected = str(display_text or '').strip()
         if not selected:
@@ -1028,7 +1113,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             return
         lines = []
         for item in warnings:
-            message = html.escape(self._tr(f'query_runtime_warning_{item}')).replace('\n', '<br/>')
+            message = html.escape(self._query_warning_text(item)).replace('\n', '<br/>')
             if item == 'markdown_vector_runtime_unavailable':
                 message = f"{message} <a href=\"runtime-repair\">{html.escape(self._tr('query_runtime_repair_link'))}</a>"
             lines.append(message)
@@ -1287,7 +1372,10 @@ class QueryWorkspace(QtWidgets.QWidget):
         for trace_line in tuple(getattr(insights, 'trace_lines', ()) or ()):
             self._append_log(trace_line, persist=persist_trace)
         for warning in self._query_runtime_warnings:
-            self._append_log(self._tr(f'query_runtime_warning_{warning}'))
+            self._append_log(self._query_warning_text(warning))
+            key = f'query_runtime_warning_{warning}'
+            if self._tr(key) == key:
+                self._append_log(f'QUERY_WARNING {warning}')
         for requirement_message in self._query_runtime_requirement_messages():
             self._append_log(requirement_message)
         reranker = getattr(insights, 'reranker', None)
@@ -1322,17 +1410,33 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._worker = None
         self._refresh_query_status_banner()
 
+    def _query_warning_text(self, code: str) -> str:
+        key = f'query_runtime_warning_{code}'
+        message = self._tr(key)
+        return self._tr('query_runtime_warning_unknown') if message == key else message
+
     def _append_log(self, message: str, *, persist: bool = True) -> None:
         text_value = str(message or '').strip()
         if not text_value:
             return
         if persist:
             LOGGER.info('%s', text_value)
-        self._log_lines.append(text_value)
-        if len(self._log_lines) == 1:
-            self.log_panel.set_text(text_value)
-        else:
-            self.log_panel.append_text(text_value)
+        technical = text_value.startswith(('QUERY_PLAN ', 'QUERY_FINGERPRINT ', 'QUERY_STAGE ', 'QUERY_WARNING '))
+        stamp = time.strftime('%H:%M:%S')
+        entry = '\n'.join(f'{stamp}  {line}' for line in text_value.splitlines())
+        self._activity_entries.append((entry, technical))
+        del self._activity_entries[:-1000]
+        self._log_lines.append(entry)
+        del self._log_lines[:-1000]
+        if not technical or self.log_diagnostics.isChecked():
+            self.log_panel.append_text(entry)
+
+    def _refresh_activity_display(self) -> None:
+        show_details = self.log_diagnostics.isChecked()
+        self.log_panel.set_text('\n'.join(
+            entry for entry, technical in self._activity_entries if show_details or not technical
+        ))
+        self.log_panel.text_edit.verticalScrollBar().setValue(self.log_panel.text_edit.verticalScrollBar().maximum())
 
     def _refresh_results_columns(self) -> None:
         widths = [

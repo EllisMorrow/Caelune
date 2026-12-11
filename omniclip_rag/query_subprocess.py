@@ -149,13 +149,13 @@ def _selected_vaults(config: AppConfig) -> list[str]:
 
 def _decorate_hits(hits: list[SearchHit], *, vault_path: str, multi_vault: bool) -> list[SearchHit]:
     if not multi_vault:
-        return list(hits)
+        return [replace(hit, source_vault_path=vault_path) for hit in hits]
     vault_name = Path(vault_path).name or vault_path
     decorated: list[SearchHit] = []
     for hit in hits:
         source_label = str(getattr(hit, 'source_label', '') or '').strip()
         source_label = f'{vault_name} · {source_label}' if source_label else vault_name
-        decorated.append(replace(hit, source_label=source_label))
+        decorated.append(replace(hit, source_label=source_label, source_vault_path=vault_path))
     return decorated
 
 

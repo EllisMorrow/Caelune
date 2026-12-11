@@ -51,6 +51,7 @@ class SearchHit:
     source_kind: str = "markdown"
     source_label: str = ""
     page_no: int = 0
+    source_vault_path: str = ""
 
 
 @dataclass(slots=True)
