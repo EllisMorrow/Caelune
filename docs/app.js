@@ -76,6 +76,10 @@
       mcp_config_hint: "Claude Desktop / Cursor / OpenClaw",
       mcp_copy: "Copy JSON",
       mcp_copied: "Copied ✓",
+      desktop_shots: "Desktop screenshots",
+      shot_hint: "Sample notes · Select the image to open it at full resolution.",
+      shot_query: "Query console",
+      shot_results: "Results and details",
       interface_kicker: "DESKTOP INTERFACE",
       interface_title: "See the work behind every result.",
       interface_intro: "Stage status, source paths, and match reasons stay visible.",
@@ -238,6 +242,10 @@
       mcp_config_hint: "Claude Desktop / Cursor / OpenClaw",
       mcp_copy: "复制 JSON",
       mcp_copied: "已复制 ✓",
+      desktop_shots: "客户端实机截图",
+      shot_hint: "使用虚构笔记演示 · 点击图片查看高清原图。",
+      shot_query: "查询台",
+      shot_results: "结果与详情",
       interface_kicker: "桌面端界面",
       interface_title: "查询做到哪一步，为什么命中，都摆在明面上。",
       interface_intro: "阶段状态、来源路径和命中原因始终清楚可查。",
@@ -579,6 +587,27 @@
     return translations[state.lang] || translations.en;
   }
 
+  const shotButtons = document.querySelectorAll("[data-shot]");
+  const shotLink = document.querySelector(".desktop-preview a");
+  const shotImage = shotLink.querySelector("img");
+
+  function showShot(active) {
+    const lang = document.documentElement.lang;
+    const results = active.dataset.shot === "results-details";
+    const path = `./assets/readme-${active.dataset.shot}-${lang}.png`;
+    shotButtons.forEach((button) => {
+      button.classList.toggle("is-active", button === active);
+      button.setAttribute("aria-pressed", String(button === active));
+    });
+    shotImage.width = results ? 4140 : 4062;
+    shotImage.height = results ? 2760 : (lang === "en" ? 882 : 831);
+    shotImage.alt = active.textContent;
+    shotImage.src = path;
+    shotLink.href = path;
+  }
+
+  shotButtons.forEach((button) => button.addEventListener("click", () => showShot(button)));
+
   function applyLanguage(language) {
     const nextLanguage = language === "zh" ? "zh" : "en";
     state.lang = nextLanguage;
@@ -598,6 +627,8 @@
         node.textContent = value;
       }
     });
+
+    showShot(document.querySelector("[data-shot].is-active"));
 
     ariaNodes.forEach((node) => {
       if (!node.dataset.ariaEn) {

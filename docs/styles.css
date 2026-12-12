@@ -1097,6 +1097,31 @@ html.js-ready .reveal:not(.is-visible) {
   box-shadow: var(--shadow-sm);
 }
 
+.desktop-preview {
+  overflow: hidden;
+  margin-bottom: 32px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+.desktop-preview a {
+  display: block;
+  cursor: zoom-in;
+}
+
+.desktop-preview a:focus-visible {
+  outline: 4px solid var(--gold);
+  outline-offset: -4px;
+}
+
+.desktop-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
 .workbench-header {
   display: flex;
   flex-wrap: wrap;
