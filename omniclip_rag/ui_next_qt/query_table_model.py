@@ -71,11 +71,11 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
             if column == self.COLUMN_TITLE:
                 source_label = str(getattr(hit, 'source_label', '') or '').strip()
                 title = str(getattr(hit, 'title', '') or '').strip()
-                if source_label and title:
-                    if source_label.endswith(title):
-                        return source_label
-                    return f'{source_label} · {title}'
-                return source_label or title
+                display_title = title or source_label
+                source = source_label.removesuffix(f' · {title}') if title else ''
+                if source and source != display_title:
+                    return f'{display_title} · {source}'
+                return display_title
             if column == self.COLUMN_REASON:
                 return getattr(hit, 'reason', '') or self._tr('reason_fallback')
             if column == self.COLUMN_ANCHOR:
@@ -84,6 +84,8 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
                 return f"{float(getattr(hit, 'score', 0.0) or 0.0):.1f}"
         if role == QtCore.Qt.ItemDataRole.TextAlignmentRole and column in {self.COLUMN_INDEX, self.COLUMN_INCLUDE, self.COLUMN_SCORE}:
             return int(QtCore.Qt.AlignmentFlag.AlignCenter)
+        if role == QtCore.Qt.ItemDataRole.ToolTipRole and column in {self.COLUMN_TITLE, self.COLUMN_REASON, self.COLUMN_ANCHOR}:
+            return self.data(index, QtCore.Qt.ItemDataRole.DisplayRole)
         if role == QtCore.Qt.ItemDataRole.UserRole:
             return getattr(hit, 'chunk_id', '')
         return None

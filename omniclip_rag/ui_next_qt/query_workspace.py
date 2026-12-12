@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import json
 import time
 import logging
 from collections.abc import Callable
@@ -79,6 +80,9 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._context_sections: list[dict[str, object]] = []
         self._log_lines: list[str] = []
         self._activity_entries: list[tuple[str, bool]] = []
+        self._runtime_details_open = False
+        self._query_started_monotonic: float | None = None
+        self._query_scoped_warnings: tuple[tuple[str, str], ...] = ()
         self._query_limit_recommendation: dict[str, object] | None = None
         self._worker: QtCore.QObject | None = None
         self._pending_query_splitter_state: bytes | None = None
@@ -140,6 +144,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             self._tr('search_subtitle'),
         )
         self.search_card.setObjectName('SearchCard')
+        self.search_card_layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self._search_card_default_margins = self.search_card_layout.getContentsMargins()
         self._search_card_default_spacing = self.search_card_layout.spacing()
 
@@ -191,6 +196,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_status_button.setObjectName('QueryStatusButton')
         self.query_status_button.setProperty('mode', 'idle')
         self.query_status_button.setEnabled(False)
+        self.query_status_button.clicked.connect(self.resultsRequested.emit)
         self.query_status_button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
         self.query_status_button.setMinimumWidth(scaled(self._theme, 92, minimum=84))
         self._set_button_variant(self.query_status_button, 'secondary')
@@ -390,7 +396,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         )
         self.activity_log_page.setObjectName('ActivityLogCard')
         self.log_panel = SearchableTextPanel(
-            empty_text=self._tr('log_empty'),
+            empty_text=self._tr('log_empty'), log=True,
             theme=self._theme,
             tr=self._tr,
             parent=self.activity_log_page,
@@ -404,6 +410,12 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.log_diagnostics = QtWidgets.QCheckBox(self._tr('activity_show_diagnostics'), self.log_panel)
         self.log_diagnostics.toggled.connect(self._refresh_activity_display)
         self.log_panel.header_layout.addWidget(self.log_diagnostics)
+        self.log_copy_raw = QtWidgets.QPushButton(self._tr('activity_copy_raw'), self.log_panel)
+        self.log_copy_raw.hide()
+        self.log_copy_raw.setEnabled(False)
+        self.log_copy_raw.clicked.connect(self._copy_raw_diagnostics)
+        self.log_diagnostics.toggled.connect(self.log_copy_raw.setVisible)
+        self.log_panel.header_layout.addWidget(self.log_copy_raw)
         self.log_panel.header_layout.addStretch(1)
         activity_layout.addWidget(self.log_panel, 1)
         for panel in (self.preview_panel, self.context_panel):
@@ -415,10 +427,19 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.context_panel.add_footer_action(self._tr('reader_next'), lambda: self._step_context(1))
         self.context_panel.set_header_visible(True)
         self.context_jump_combo = QtWidgets.QComboBox(self.context_panel.header_widget)
+        self.context_jump_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.context_jump_combo.setMinimumContentsLength(16)
+        self.context_jump_combo.setEditable(True)
+        self.context_jump_combo.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        completer = self.context_jump_combo.completer()
+        completer.setCompletionMode(QtWidgets.QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+        self.context_jump_combo.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
         self.context_jump_combo.setToolTip(self._tip('context_jump'))
         self.context_jump_combo.currentIndexChanged.connect(self._jump_to_context_index)
         self.context_jump_combo.activated.connect(self._jump_to_context_index)
-        self.context_panel.header_layout.addWidget(self.context_jump_combo)
+        self.context_panel.header_layout.addWidget(self.context_jump_combo, 2)
         self.context_panel.header_layout.addStretch(1)
         self.context_jump_summary_label = QtWidgets.QLabel(self._tr('context_jump_summary_empty'), self.context_panel.header_widget)
         self.context_jump_summary_label.setProperty('role', 'muted')
@@ -504,6 +525,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.source_pdf_check.setChecked(True)
         self.source_tika_check.setChecked(True)
         self._query_runtime_warnings = ()
+        self._query_scoped_warnings = ()
         self._query_runtime_requirements = ()
         self._search_controls_collapsed = bool(getattr(self._config, 'qt_query_controls_collapsed', False))
         self._refresh_query_runtime_hint()
@@ -572,6 +594,7 @@ class QueryWorkspace(QtWidgets.QWidget):
 
     def clear_runtime_feedback(self) -> None:
         self._query_runtime_warnings = ()
+        self._query_scoped_warnings = ()
         self._query_runtime_requirements = ()
         self._refresh_query_runtime_hint()
 
@@ -609,6 +632,8 @@ class QueryWorkspace(QtWidgets.QWidget):
             'query_runtime_warnings': list(self._query_runtime_warnings),
             'query_runtime_requirements': [dict(item) for item in self._query_runtime_requirements],
             'log_lines': list(self._log_lines),
+            'activity_entries': list(self._activity_entries),
+            'query_scoped_warnings': self._query_scoped_warnings,
             'external_blocked': self._external_blocked,
             'external_block_title': self._external_block_title,
             'external_block_detail': self._external_block_detail,
@@ -637,6 +662,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             for item in (payload.get('query_runtime_requirements') or [])
             if isinstance(item, dict)
         )
+        self._query_scoped_warnings = tuple(tuple(item) for item in payload.get('query_scoped_warnings', ()))
         self._refresh_query_runtime_hint()
         if hits:
             self.results_model.set_results(hits)
@@ -650,7 +676,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             self.preview_panel.set_text(self._tr('preview_empty'))
             self.context_panel.set_text(self._tr('context_empty'))
         self._log_lines = [str(item) for item in (payload.get('log_lines') or []) if str(item).strip()]
-        self._activity_entries = [
+        self._activity_entries = [tuple(item) for item in payload.get('activity_entries', ())] or [
             (entry, any(marker in entry[:32] for marker in ('QUERY_PLAN ', 'QUERY_FINGERPRINT ', 'QUERY_STAGE ', 'QUERY_WARNING ')))
             for entry in self._log_lines
         ]
@@ -770,7 +796,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.activityLogRequested.emit()
 
     def append_external_log(self, message: str) -> None:
-        self._append_log(message, persist=False)
+        self._append_log(message, persist=False, category='activity_background')
 
     def search(self) -> None:
         self._start_query(copy_result=False)
@@ -865,7 +891,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             return
         none_value = self._tr('none_value')
         preview_text = (
-            f"{self._tr('col_page')}：{getattr(hit, 'title', none_value)}\n"
+            f"[{row + 1} / {self.results_model.rowCount()}]  {self._tr('col_page')}：{getattr(hit, 'title', none_value)}\n"
             f"{self._tr('col_anchor')}：{getattr(hit, 'anchor', none_value)}\n"
             f"{self._tr('col_source')}：{getattr(hit, 'source_path', none_value)}\n"
             f"{self._tr('col_score')}：{float(getattr(hit, 'score', 0.0) or 0.0):.1f}/100\n"
@@ -908,7 +934,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.context_jump_combo.clear()
         self.context_jump_combo.addItems(values)
         if current_text in values:
-            self.context_jump_combo.setCurrentText(current_text)
+            self.context_jump_combo.setCurrentIndex(values.index(current_text))
         elif values:
             self.context_jump_combo.setCurrentIndex(0)
         self.context_jump_combo.blockSignals(False)
@@ -1058,9 +1084,10 @@ class QueryWorkspace(QtWidgets.QWidget):
         elif mode == 'error':
             chip_text = self._tr('query_status_chip_failed')
         elif mode == 'done':
-            chip_text = self._tr('query_status_chip_done', count=self._query_last_result_count)
+            chip_text = self._tr('query_status_view_results', count=self._query_last_result_count)
         else:
             chip_text = self._tr('query_status_chip_idle')
+        self.query_status_button.setEnabled(mode == 'done')
         self.query_status_button.setText(chip_text)
         self.query_status_button.update()
 
@@ -1105,19 +1132,23 @@ class QueryWorkspace(QtWidgets.QWidget):
         )
 
     def _refresh_query_runtime_hint(self) -> None:
-        warnings = list(self._query_runtime_warnings)
+        warnings = self._query_source_messages()
         requirement_messages = self._query_runtime_requirement_messages()
         if not warnings and not requirement_messages:
             self.query_runtime_hint_label.clear()
             self.query_runtime_hint_label.setVisible(False)
             return
         lines = []
-        for item in warnings:
-            message = html.escape(self._query_warning_text(item)).replace('\n', '<br/>')
+        for item, warning_text in warnings:
+            message = html.escape(warning_text).replace('\n', '<br/>')
             if item == 'markdown_vector_runtime_unavailable':
                 message = f"{message} <a href=\"runtime-repair\">{html.escape(self._tr('query_runtime_repair_link'))}</a>"
             lines.append(message)
-        lines.extend(html.escape(message).replace('\n', '<br/>') for message in requirement_messages)
+        if requirement_messages:
+            if self._runtime_details_open:
+                lines.extend(html.escape(message).replace('\n', '<br/>') for message in requirement_messages)
+            label = self._tr('search_controls_collapse' if self._runtime_details_open else 'activity_view_details')
+            lines.append(f'<a href="query-details">{html.escape(label)}</a>')
         self.query_runtime_hint_label.setText('<br/>'.join(lines))
         self.query_runtime_hint_label.setVisible(not self._search_controls_collapsed)
 
@@ -1214,7 +1245,10 @@ class QueryWorkspace(QtWidgets.QWidget):
         return tuple(dict.fromkeys(message for message in messages if message.strip()))
 
     def _handle_runtime_hint_link(self, href: str) -> None:
-        if str(href).strip().lower() == 'runtime-repair':
+        if href == 'query-details':
+            self._runtime_details_open = not self._runtime_details_open
+            self._refresh_query_runtime_hint()
+        elif str(href).strip().lower() == 'runtime-repair':
             self.runtimeRepairRequested.emit()
 
     def _backend_enabled(self, config) -> bool:
@@ -1307,7 +1341,9 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.page_blocklist_button.setEnabled(False)
         self.sensitive_filter_button.setEnabled(False)
         self.statusMessageChanged.emit(f"{self._tr('search_button')}…")
-        self._append_log(f"{self._tr('search_button')}：{query_text}")
+        self._runtime_details_open = False
+        self._query_started_monotonic = time.monotonic()
+        self._append_log(query_text, category='activity_query_start')
         self._refresh_query_scope_label(config)
         self._refresh_query_status_banner()
         if len(selected_vaults) > 1:
@@ -1351,6 +1387,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._query_last_error = ''
         insights = getattr(result, 'insights', None)
         self._query_runtime_warnings = tuple(getattr(insights, 'runtime_warnings', ()) or ())
+        self._query_scoped_warnings = tuple(getattr(insights, 'scoped_warnings', ()) or ())
         self._query_runtime_requirements = tuple(
             dict(item)
             for item in (getattr(insights, 'runtime_requirements', ()) or ())
@@ -1367,36 +1404,62 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._rebuild_context_view()
         self.resultSummaryChanged.emit(self._tr('query_hits', count=len(hits)))
         self.statusMessageChanged.emit(self._tr('status_query_copied') if payload.copied else self._tr('status_query_done'))
-        self._append_log(self._tr('log_query_done', query=payload.query_text, count=len(hits)))
-        persist_trace = bool(getattr(self._config, 'query_trace_logging_enabled', False))
-        for trace_line in tuple(getattr(insights, 'trace_lines', ()) or ()):
-            self._append_log(trace_line, persist=persist_trace)
-        for warning in self._query_runtime_warnings:
-            self._append_log(self._query_warning_text(warning))
-            key = f'query_runtime_warning_{warning}'
-            if self._tr(key) == key:
-                self._append_log(f'QUERY_WARNING {warning}')
-        for requirement_message in self._query_runtime_requirement_messages():
-            self._append_log(requirement_message)
+        started = self._query_started_monotonic
+        self._query_started_monotonic = None
+        completion = self._tr('activity_query_complete', count=len(hits)) if started is None else self._tr(
+            'activity_query_complete_timed', count=len(hits), elapsed=time.monotonic() - started,
+        )
+        sections = [completion, f'  {payload.query_text}']
+        if payload.copied:
+            sections.append(f"  {self._tr('status_query_copied')}")
+        source_lines = self._query_source_messages()
+        if source_lines:
+            sections.append(self._tr('activity_query_sources'))
+            sections.extend(f'  • {message}' for _, message in source_lines)
+        requirements = self._query_runtime_requirement_messages()
         reranker = getattr(insights, 'reranker', None)
         if reranker is not None and getattr(reranker, 'enabled', False):
             if getattr(reranker, 'applied', False):
-                self._append_log(self._tr('log_reranker_applied', device=reranker.resolved_device, count=reranker.reranked_count))
-            else:
-                self._append_log(self._tr('log_reranker_skipped', reason=reranker.skipped_reason or self._tr('none_value')))
+                sections.append(self._tr('log_reranker_applied', device=reranker.resolved_device, count=reranker.reranked_count))
+            elif not requirements:
+                sections.append(self._tr('log_reranker_skipped', reason=reranker.skipped_reason or self._tr('none_value')))
+        if requirements and not source_lines:
+            sections.append(self._tr('activity_query_attention'))
+        self._append_log('\n'.join(sections), category='activity_query_result')
+        if requirements:
+            self._append_log('\n\n'.join(requirements), category='activity_query_resources', technical=True)
+        persist_trace = bool(getattr(self._config, 'query_trace_logging_enabled', False))
+        diagnostic_scope = ''
+        traces = tuple(getattr(insights, 'trace_lines', ()) or ())
+        for index, trace_line in enumerate(traces):
+            if trace_line.startswith('QUERY_PLAN '):
+                diagnostic_scope = ''
+                if index + 1 < len(traces) and traces[index + 1].startswith('QUERY_FINGERPRINT '):
+                    fields = self._diagnostic_fields(traces[index + 1].partition(' ')[2])
+                    diagnostic_scope = Path(str(fields.get('workspace_realpath') or '')).name
+            if trace_line.startswith('QUERY_FINGERPRINT '):
+                fields = self._diagnostic_fields(trace_line.partition(' ')[2])
+                diagnostic_scope = Path(str(fields.get('workspace_realpath') or '')).name
+            self._append_log(trace_line, persist=persist_trace, technical=True, scope=diagnostic_scope)
+        for code, _ in source_lines:
+            if self._tr(f'query_runtime_warning_{code}') == f'query_runtime_warning_{code}':
+                self._append_log(f'QUERY_WARNING {code}')
         self.detail_tabs.setCurrentIndex(1)
         self._refresh_query_status_banner()
         self.resultsRequested.emit()
 
     def _on_query_failure(self, message: str, traceback_text: str) -> None:
         self._query_runtime_warnings = ()
+        self._query_scoped_warnings = ()
         self._query_runtime_requirements = ()
         self._refresh_query_runtime_hint()
         error_body = message.strip() or traceback_text.strip() or self._tr('cannot_start_title')
         self._query_last_error = error_body
+        self._query_started_monotonic = None
+        self._append_log(error_body, category='activity_query_failure')
         self.statusMessageChanged.emit(f"{self._tr('search_button')}：{error_body}")
-        if traceback_text.strip():
-            self._append_log(traceback_text.strip())
+        if traceback_text.strip() and traceback_text.strip() != error_body:
+            self._append_log(traceback_text.strip(), technical=True)
         QtWidgets.QMessageBox.critical(self, self._tr('search_button'), error_body)
         self.show_log_tab()
 
@@ -1415,28 +1478,129 @@ class QueryWorkspace(QtWidgets.QWidget):
         message = self._tr(key)
         return self._tr('query_runtime_warning_unknown') if message == key else message
 
-    def _append_log(self, message: str, *, persist: bool = True) -> None:
+    def _query_source_messages(self) -> list[tuple[str, str]]:
+        scoped_codes = {code for _, code in self._query_scoped_warnings}
+        messages = [
+            (code, self._query_warning_text(code))
+            for code in self._query_runtime_warnings if code not in scoped_codes
+        ]
+        for path, code in self._query_scoped_warnings:
+            scope = self._tr('query_runtime_requirement_scope', vault=Path(path).name or path)
+            messages.append((code, f'{scope}{self._query_warning_text(code)}'))
+        return messages
+
+    def _append_log(
+        self, message: str, *, persist: bool = True, category: str = '', technical: bool = False, scope: str = '',
+    ) -> None:
         text_value = str(message or '').strip()
         if not text_value:
             return
+        if text_value.startswith('Traceback (most recent call last):'):
+            if not technical:
+                self._append_log(text_value.splitlines()[-1], category=category, persist=False)
+            technical = True
         if persist:
             LOGGER.info('%s', text_value)
-        technical = text_value.startswith(('QUERY_PLAN ', 'QUERY_FINGERPRINT ', 'QUERY_STAGE ', 'QUERY_WARNING '))
+        marker, _, raw = text_value.partition(' ')
+        diagnostic_titles = {
+            'QUERY_PLAN': 'activity_plan',
+            'QUERY_FINGERPRINT': 'activity_environment',
+            'QUERY_STAGE': 'activity_stages',
+            'QUERY_WARNING': 'activity_diagnostics',
+        }
+        technical = technical or marker in diagnostic_titles
+        if technical:
+            self.log_copy_raw.setEnabled(True)
+            category = category or diagnostic_titles.get(marker, 'activity_diagnostics')
+        display = text_value
+        if marker in ('QUERY_PLAN', 'QUERY_FINGERPRINT', 'QUERY_STAGE'):
+            fields = self._diagnostic_fields(raw)
+            if fields:
+                display = self._render_diagnostic(marker, fields)
+        if scope:
+            display = f'{scope} · {display}'
         stamp = time.strftime('%H:%M:%S')
-        entry = '\n'.join(f'{stamp}  {line}' for line in text_value.splitlines())
+        prefix = f"{self._tr(category)}\n" if category else ''
+        heading = f'{stamp}  {prefix}'
+        if technical and self._activity_entries and self._activity_entries[-1][1]:
+            heading = '    ' + prefix
+        entry = heading + '\n'.join(
+            ('    ' if category or index else '') + line
+            for index, line in enumerate(display.splitlines())
+        )
         self._activity_entries.append((entry, technical))
         del self._activity_entries[:-1000]
-        self._log_lines.append(entry)
+        self._log_lines.append(f'{stamp}  {text_value}' if technical else entry)
         del self._log_lines[:-1000]
         if not technical or self.log_diagnostics.isChecked():
-            self.log_panel.append_text(entry)
+            separator = '\n' if self.log_panel.text_edit.document().blockCount() > 1 else ''
+            self.log_panel.append_text(separator + entry)
+
+    @staticmethod
+    def _diagnostic_fields(raw: str) -> dict:
+        try:
+            fields = json.loads(raw)
+        except ValueError:
+            return {}
+        return fields if isinstance(fields, dict) else {}
+
+    def _render_diagnostic(self, marker: str, fields: dict) -> str:
+        field_order = {
+            'QUERY_PLAN': (
+                ('query_text', 'query'), ('query_mode', 'mode'), ('allowed_families', 'scope'),
+                ('planned_device', 'device'), ('expected_steps', 'steps'),
+            ),
+            'QUERY_FINGERPRINT': (
+                ('exe_version', 'version'), ('resolved_device', 'device'),
+                ('cuda_is_available', 'cuda'), ('gpu_execution_state', 'verified'),
+            ),
+            'QUERY_STAGE': (
+                ('vector_actual_device', 'device'), ('reranker_actual_device', 'reranker'),
+                ('lexical_candidates_raw', 'lexical'), ('vector_candidates_raw', 'vector'),
+                ('fusion_candidates_raw', 'fusion'), ('final_after_filters', 'hits'),
+                ('reranker_skip_reason', 'skip'), ('extension_issues', 'issues'), ('stage_ms', 'timing'),
+            ),
+        }
+        lines = [f'[{marker}]']
+        for key, label in field_order[marker]:
+            value = fields.get(key)
+            if value is None or value == '' or value == {}:
+                continue
+            if key == 'stage_ms' and isinstance(value, dict):
+                stages = {'lexical': '字面检索', 'vector': '语义检索', 'fusion': '合并', 'rerank': '重排', 'finalize': '整理'}
+                value = ' · '.join(
+                    f"{stages.get(name, name) if self._language_code.startswith('zh') else name} {duration}"
+                    for name, duration in value.items()
+                )
+            elif isinstance(value, dict):
+                value = ' · '.join(
+                    f"{name}={item.get('reason', item) if isinstance(item, dict) else item}"
+                    for name, item in value.items()
+                )
+            elif isinstance(value, list):
+                value = ' → '.join(str(item) for item in value)
+            lines.append(f"  {self._tr(f'activity_field_{label}')} · {value}")
+        if len(lines) == 1:
+            lines.extend(f'  {key} · {value}' for key, value in fields.items())
+        return '\n'.join(lines)
+
+    def _copy_raw_diagnostics(self) -> None:
+        raw = [
+            line for line, (_, technical) in zip(self._log_lines, self._activity_entries)
+            if technical
+        ]
+        if raw:
+            QtWidgets.QApplication.clipboard().setText('\n\n'.join(raw))
+            self.statusMessageChanged.emit(self._tr('activity_raw_copied'))
 
     def _refresh_activity_display(self) -> None:
+        self.log_copy_raw.setEnabled(any(flag for _, flag in self._activity_entries))
         show_details = self.log_diagnostics.isChecked()
-        self.log_panel.set_text('\n'.join(
+        self.log_panel.set_text('\n\n'.join(
             entry for entry, technical in self._activity_entries if show_details or not technical
         ))
-        self.log_panel.text_edit.verticalScrollBar().setValue(self.log_panel.text_edit.verticalScrollBar().maximum())
+        if not self.log_panel.search_edit.text().strip():
+            self.log_panel.text_edit.verticalScrollBar().setValue(self.log_panel.text_edit.verticalScrollBar().maximum())
 
     def _refresh_results_columns(self) -> None:
         widths = [

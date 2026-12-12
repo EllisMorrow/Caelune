@@ -105,6 +105,7 @@ class QueryInsights:
     query_fingerprint: dict[str, object] = field(default_factory=dict)
     query_stage: dict[str, object] = field(default_factory=dict)
     trace_lines: tuple[str, ...] = ()
+    scoped_warnings: tuple[tuple[str, str], ...] = ()
     recommendation: QueryLimitRecommendation | None = None
     reranker: RerankOutcome | None = None
 

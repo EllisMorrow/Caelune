@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .theme import ThemeState
 
 
-class _ReadingEditor(QtWidgets.QPlainTextEdit):
+class _ReadingEditor(QtWidgets.QTextEdit):
     reading_width = None
 
     def resizeEvent(self, event):
@@ -13,16 +15,41 @@ class _ReadingEditor(QtWidgets.QPlainTextEdit):
             self.setViewportMargins(0, 0, max(0, self.width() - self.reading_width), 0)
         super().resizeEvent(event)
 
+        self.update_scroll_margin()
+
+    def update_scroll_margin(self):
+        # Leave enough scroll range to put even the final heading at the top.
+        frame = self.document().rootFrame()
+        fmt = frame.frameFormat()
+        fmt.setBottomMargin(max(0, self.viewport().height()))
+        frame.setFrameFormat(fmt)
+
+    def firstVisibleBlock(self):
+        return self.cursorForPosition(QtCore.QPoint(1, 1)).block()
+
     def align_block_to_top(self, block: QtGui.QTextBlock) -> None:
-        # QPlainTextEdit lays out off-screen blocks lazily. Measure wrapped
-        # blocks first so the scrollbar can reach the exact heading line.
-        current = self.document().firstBlock()
-        while current.isValid():
-            self.blockBoundingRect(current)
-            current = current.next()
         self.setTextCursor(QtGui.QTextCursor(block))
-        self.centerCursor()
-        self.verticalScrollBar().setValue(block.firstLineNumber())
+        rect = self.document().documentLayout().blockBoundingRect(block)
+        self.verticalScrollBar().setValue(round(rect.top()))
+
+    def indent_lists(self):
+        self.update_scroll_margin()
+        document = self.document()
+        metrics = QtGui.QFontMetricsF(document.defaultFont())
+        cursor = QtGui.QTextCursor(document)
+        cursor.beginEditBlock()
+        block = document.firstBlock()
+        while block.isValid():
+            match = re.match(r'^[ \t]*[-+*•][ \t]+', block.text())
+            if match:
+                width = metrics.horizontalAdvance(match.group(), document.defaultTextOption())
+                fmt = block.blockFormat()
+                fmt.setLeftMargin(width)
+                fmt.setTextIndent(-width)
+                cursor.setPosition(block.position())
+                cursor.setBlockFormat(fmt)
+            block = block.next()
+        cursor.endEditBlock()
 
 
 class _ReadingHighlighter(QtGui.QSyntaxHighlighter):
@@ -49,13 +76,17 @@ class _TimestampHighlighter(QtGui.QSyntaxHighlighter):
             fmt = QtGui.QTextCharFormat()
             fmt.setForeground(QtGui.QColor(self.color))
             self.setFormat(0, 8, fmt)
+            fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
+            fmt.clearForeground()
+            self.setFormat(10, self.currentBlock().length() - 1, fmt)
 
 
 class SearchableTextPanel(QtWidgets.QWidget):
-    def __init__(self, *, empty_text: str, theme: ThemeState, tr, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(self, *, empty_text: str, theme: ThemeState, tr, log: bool = False, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = theme
         self._tr = tr
+        self._active_search = ''
         self._matches: list[tuple[int, int]] = []
         self._current_match_index = -1
         self._empty_text = empty_text
@@ -76,13 +107,13 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.header_widget.setVisible(False)
         root_layout.addWidget(self.header_widget)
 
-        self.text_edit = _ReadingEditor(self)
+        self.text_edit = QtWidgets.QPlainTextEdit(self) if log else _ReadingEditor(self)
         self.text_edit.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.text_edit.customContextMenuRequested.connect(self._show_menu)
         self.text_edit.setObjectName('SearchableTextBody')
         self.text_edit.setReadOnly(True)
         self.text_edit.setPlainText(empty_text)
-        self.text_edit.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.text_edit.setLineWrapMode(self.text_edit.LineWrapMode.WidgetWidth)
         root_layout.addWidget(self.text_edit, 1)
 
         footer = QtWidgets.QWidget(self)
@@ -102,6 +133,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.search_edit.setObjectName('InlineSearchInput')
         self.search_edit.setMinimumWidth(220)
         self.search_edit.returnPressed.connect(self.find_text)
+        self.search_edit.textEdited.connect(lambda _: self._reset_search_state(reapply=False))
         footer_layout.addWidget(self.search_edit)
 
         self.search_button = QtWidgets.QPushButton(self._tr('text_search_button'), footer)
@@ -123,7 +155,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self._timestamps = _TimestampHighlighter(self.text_edit.document(), self._theme.colors['muted'])
 
     def enable_reading_tools(self):
-        self.text_edit.setCenterOnScroll(True)
+        self.text_edit.setAcceptRichText(False)
         self._highlighter = _ReadingHighlighter(self.text_edit.document(), self._theme.colors['ink'])
         self._highlighter.headings = (self._tr('preview_excerpt_label'), self._tr('preview_full_label'))
         self.add_footer_action(self._tr('reader_smaller'), lambda: self._adjust_zoom(-1))
@@ -142,6 +174,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.text_edit.setFont(font)
         self.text_edit.setStyleSheet(f'font-size: {font.pointSize()}pt;')
         if self._highlighter is not None:
+            self.text_edit.indent_lists()
             self.text_edit.reading_width = int(font.pointSize() * 78)
             self.text_edit.setViewportMargins(
                 0, 0, max(0, self.text_edit.width() - self.text_edit.reading_width), 0,
@@ -160,7 +193,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         menu.exec(self.text_edit.viewport().mapToGlobal(point))
 
     def _toggle_wrap(self):
-        mode = QtWidgets.QPlainTextEdit.LineWrapMode
+        mode = self.text_edit.LineWrapMode
         self.text_edit.setLineWrapMode(mode.NoWrap if self.text_edit.lineWrapMode() == mode.WidgetWidth else mode.WidgetWidth)
 
     def set_theme(self, theme: ThemeState) -> None:
@@ -179,14 +212,24 @@ class SearchableTextPanel(QtWidgets.QWidget):
 
     def set_text(self, text_value: str) -> None:
         self.text_edit.setPlainText(text_value or self._empty_text)
-        self._reset_search_state(reapply=False)
+        if self._highlighter:
+            self.text_edit.indent_lists()
+        self._reset_search_state(reapply=bool(self._active_search))
 
     def append_text(self, text_value: str) -> None:
         if self.text_edit.document().isEmpty() or (self.text_edit.blockCount() == 1 and self.text_edit.toPlainText() == self._empty_text):
             self.set_text(text_value)
             return
+        scrollbar = self.text_edit.verticalScrollBar()
+        position = scrollbar.value()
+        follow = position == scrollbar.maximum() and not self._active_search
+        match_index = self._current_match_index
         self.text_edit.appendPlainText(text_value)
-        self._reset_search_state(reapply=False)
+        if self._active_search:
+            self._matches = self._match_offsets(self._active_search)
+            self._current_match_index = min(max(match_index, 0), len(self._matches) - 1)
+            self._apply_highlights(navigate=False)
+        scrollbar.setValue(scrollbar.maximum() if follow else position)
 
     def plain_text(self) -> str:
         text_value = self.text_edit.toPlainText()
@@ -201,7 +244,8 @@ class SearchableTextPanel(QtWidgets.QWidget):
             self._reset_search_state(reapply=False)
             self.search_status_label.setText(self._tr('text_search_empty'))
             return
-        self._matches = self._match_offsets(self.text_edit.toPlainText(), query)
+        self._active_search = query
+        self._matches = self._match_offsets(query)
         self._current_match_index = 0 if self._matches else -1
         self._apply_highlights()
 
@@ -210,7 +254,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         if not query:
             self.search_status_label.setText(self._tr('text_search_empty'))
             return
-        if not self._matches:
+        if not self._matches or query != self._active_search:
             self.find_text()
             return
         self._current_match_index = (self._current_match_index + 1) % len(self._matches)
@@ -223,6 +267,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.text_edit.align_block_to_top(block)
 
     def _reset_search_state(self, *, reapply: bool) -> None:
+        self._active_search = ''
         self._matches = []
         self._current_match_index = -1
         self.search_status_label.setText(self._tr('text_search_empty'))
@@ -231,20 +276,13 @@ class SearchableTextPanel(QtWidgets.QWidget):
         else:
             self.text_edit.setExtraSelections([])
 
-    def _match_offsets(self, haystack: str, needle: str) -> list[tuple[int, int]]:
-        haystack_folded = haystack.casefold()
-        needle_folded = needle.casefold()
-        if not needle_folded:
-            return []
+    def _match_offsets(self, needle: str) -> list[tuple[int, int]]:
+        document = self.text_edit.document()
         matches: list[tuple[int, int]] = []
-        start = 0
-        while True:
-            found = haystack_folded.find(needle_folded, start)
-            if found < 0:
-                break
-            end = found + len(needle)
-            matches.append((found, end))
-            start = end
+        cursor = document.find(needle)
+        while not cursor.isNull():
+            matches.append((cursor.selectionStart(), cursor.selectionEnd()))
+            cursor = document.find(needle, cursor)
         return matches
 
     def _selection(self, start: int, end: int, *, background: str) -> QtWidgets.QTextEdit.ExtraSelection:
@@ -259,7 +297,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         selection.format = fmt
         return selection
 
-    def _apply_highlights(self) -> None:
+    def _apply_highlights(self, *, navigate: bool = True) -> None:
         if not self._matches:
             self.text_edit.setExtraSelections([])
             if self.search_edit.text().strip():
@@ -274,9 +312,10 @@ class SearchableTextPanel(QtWidgets.QWidget):
         current_start, current_end = self._matches[current_index]
         selections.append(self._selection(current_start, current_end, background=self._theme.colors['search_current_bg']))
         self.text_edit.setExtraSelections(selections)
-        cursor = self.text_edit.textCursor()
-        cursor.setPosition(current_start)
-        cursor.setPosition(current_end, QtGui.QTextCursor.MoveMode.KeepAnchor)
-        self.text_edit.setTextCursor(cursor)
-        self.text_edit.centerCursor()
+        if navigate:
+            cursor = self.text_edit.textCursor()
+            cursor.setPosition(current_start)
+            cursor.setPosition(current_end, QtGui.QTextCursor.MoveMode.KeepAnchor)
+            self.text_edit.setTextCursor(cursor)
+            self.text_edit.ensureCursorVisible()
         self.search_status_label.setText(self._tr('text_search_status', index=current_index + 1, total=len(self._matches)))

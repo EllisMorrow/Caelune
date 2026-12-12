@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## V0.5.17 - 2026-12-12
+
+- Show note titles first, search the context picker and reopen completed results from the query page.
+- Keep wrapped list items aligned in both readers and fix search highlighting after emoji.
+- Scope multi-vault warnings, group query summaries and show structured diagnostics with a raw copy action.
+- Improve configuration action sizing and record Tika runtime failures in Activity.
+
 ## V0.5.16 - 2026-12-12
 
 - Open source files and folders from the results menu. Adjust reading size and move between passages from the detail and context panes.

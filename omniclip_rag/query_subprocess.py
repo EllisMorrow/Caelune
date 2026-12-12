@@ -108,6 +108,7 @@ def query_result_from_payload(payload: dict[str, object]) -> QueryResult:
         for item in (insights_payload.get('runtime_requirements') or ())
         if isinstance(item, dict)
     )
+    insights_payload['scoped_warnings'] = tuple(tuple(item) for item in (insights_payload.get('scoped_warnings') or ()))
     insights_payload['trace_lines'] = tuple(insights_payload.get('trace_lines') or ())
     insights_payload['recommendation'] = (
         QueryLimitRecommendation(**dict(recommendation_payload))
@@ -185,6 +186,7 @@ def execute_query_request(
     total = len(selected_vaults)
     merged_hits: list[SearchHit] = []
     runtime_warnings: list[str] = []
+    scoped_warnings: list[tuple[str, str]] = []
     runtime_requirements: list[dict[str, object]] = []
     trace_lines: list[str] = []
     snapshots: dict[str, dict[str, object]] = {}
@@ -220,7 +222,7 @@ def execute_query_request(
                             'vault_path': vault_path,
                             'current_path': vault_path,
                         })
-                    trace_lines.append(f'已跳过未就绪来源目录：{vault_path}')
+                    scoped_warnings.append((vault_path, 'vault_sources_unavailable'))
                     continue
 
                 def emit_inner(payload: dict[str, object]) -> None:
@@ -254,7 +256,9 @@ def execute_query_request(
                 )
                 insights = getattr(result, 'insights', None)
                 if insights is not None:
-                    runtime_warnings.extend(tuple(getattr(insights, 'runtime_warnings', ()) or ()))
+                    warnings = tuple(getattr(insights, 'runtime_warnings', ()) or ())
+                    runtime_warnings.extend(warnings)
+                    scoped_warnings.extend((vault_path, warning) for warning in warnings)
                     for requirement in tuple(getattr(insights, 'runtime_requirements', ()) or ()):
                         if not isinstance(requirement, dict):
                             continue
@@ -285,7 +289,8 @@ def execute_query_request(
                 selected_hits=len(final_hits),
                 runtime_warnings=tuple(dict.fromkeys(runtime_warnings)),
                 runtime_requirements=tuple(unique_requirements),
-                trace_lines=tuple(dict.fromkeys(trace_lines)),
+                trace_lines=tuple(trace_lines),
+                scoped_warnings=tuple(dict.fromkeys(scoped_warnings)),
                 query_plan={
                     'mode': 'multi_vault_fanout' if total > 1 else query_mode,
                     'vaults': list(selected_vaults),

@@ -707,12 +707,12 @@ def build_stylesheet(theme: ThemeState) -> str:
         background: {colors['select']};
         color: {colors['ink']};
     }}
-    QPlainTextEdit {{
+    QPlainTextEdit, QTextEdit#SearchableTextBody {{
         padding: {scaled(theme, 6, minimum=4)}px;
         selection-background-color: {colors['select']};
         selection-color: {colors['ink']};
     }}
-    QPlainTextEdit#SearchableTextBody {{
+    QPlainTextEdit#SearchableTextBody, QTextEdit#SearchableTextBody {{
         padding: {scaled(theme, 10, minimum=8)}px;
     }}
     QScrollArea {{

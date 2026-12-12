@@ -1983,6 +1983,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
             refs=int(stats.get('refs', 0) or 0),
         )
 
+    @staticmethod
+    def _size_row_actions(container: QtWidgets.QWidget) -> None:
+        for button in container.findChildren(QtWidgets.QPushButton):
+            button.ensurePolished()
+            button.setMinimumWidth(button.sizeHint().width() + button.fontMetrics().horizontalAdvance('M'))
+        container.setMinimumSize(container.layout().sizeHint())
+
     def _build_md_vault_actions_widget(self, vault: str, parent: QtWidgets.QWidget) -> QtWidgets.QWidget:
         container = QtWidgets.QWidget(parent)
         layout = QtWidgets.QHBoxLayout(container)
@@ -2028,6 +2035,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             tooltip_key='remove_saved_vault',
         )
         layout.addStretch(1)
+        self._size_row_actions(container)
         return container
 
     def _refresh_md_vault_table(self) -> None:
@@ -3015,6 +3023,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             refresh_button.clicked.connect(self._request_runtime_management_refresh)
             refresh_button.setEnabled(not busy)
             action_layout.addWidget(refresh_button, 1, 0, 1, 2)
+        self._size_row_actions(container)
         return container
 
     def _fit_table_to_contents(self, table: QtWidgets.QTableWidget, *, minimum_height: int = 180, extra_padding: int = 8) -> None:
@@ -3564,6 +3573,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         _add_button(1, 0, 'extensions_row_rebuild', 'primary', lambda _checked=False, p=pipeline, s=source_path: self._run_extension_source_rebuild(p, s), enabled=source_ready)
         _add_button(1, 1, 'extensions_row_delete', 'danger', lambda _checked=False, p=pipeline, s=source_path: self._run_extension_source_delete(p, s), enabled=True)
         self._extension_source_buttons[(pipeline, source_path)] = buttons
+        self._size_row_actions(container)
         return container
 
     def _populate_extension_source_table(self, table: QtWidgets.QTableWidget, pipeline: str, sources: list[ExtensionSourceDirectory]) -> None:
@@ -5206,6 +5216,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self._tika_runtime_install_progress = {'stage': 'failed', 'detail': message}
         self._update_tika_runtime_snapshot(runtime, persist=True, sync_tika_sidecar=False)
         self.statusMessageChanged.emit(self._tr(message_key, error=message))
+        self._append_log(self._tr(message_key, error=message))
 
     def _handle_tika_runtime_install_progress(self, payload: object) -> None:
         if not isinstance(payload, dict):
@@ -5476,6 +5487,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._request_extension_source_summaries_refresh(self._config, self._paths)
         if announce_key:
             self.statusMessageChanged.emit(self._tr(announce_key))
+            self._append_log(self._tr(announce_key))
         if sync_tika_sidecar:
             self._sync_tika_sidecar_desired_state()
 

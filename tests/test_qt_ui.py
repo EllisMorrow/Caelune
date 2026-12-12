@@ -393,7 +393,8 @@ class QtUiTests(unittest.TestCase):
             workspace._query_last_completed_at = time.time()
             workspace._query_last_result_count = 15
             workspace._refresh_query_status_banner()
-            self.assertEqual(workspace.query_status_button.text(), '完成 · 15')
+            self.assertEqual(workspace.query_status_button.text(), '查看 15 条结果')
+            self.assertTrue(workspace.query_status_button.isEnabled())
 
             workspace._query_last_error = '子进程异常退出'
             workspace._refresh_query_status_banner()
@@ -411,7 +412,7 @@ class QtUiTests(unittest.TestCase):
         workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=theme)
         calls: list[str] = []
 
-        def capture(message: str, *, persist: bool = True) -> None:
+        def capture(message: str, *, persist: bool = True, **metadata) -> None:
             del persist
             calls.append(str(message))
 
@@ -452,6 +453,8 @@ class QtUiTests(unittest.TestCase):
                 QueryTaskResult(query_text='查询', copied=False, result=result)
             )
 
+            self.assertIn('查看本次查询详情', workspace.query_runtime_hint_label.text())
+            workspace._handle_runtime_hint_link('query-details')
             hint = workspace.query_runtime_hint_label.text()
             self.assertIn('Commit 余量为 4.00 GiB', hint)
             self.assertIn('至少 2.00 GiB', hint)
@@ -493,6 +496,8 @@ class QtUiTests(unittest.TestCase):
             },)
             workspace._refresh_query_runtime_hint()
 
+            self.assertIn('查看本次查询详情', workspace.query_runtime_hint_label.text())
+            workspace._handle_runtime_hint_link('query-details')
             hint = workspace.query_runtime_hint_label.text()
             self.assertIn('Commit 余量 3.59 GiB', hint)
             self.assertIn('CUDA 可用显存 7.50 GiB', hint)
@@ -1373,6 +1378,59 @@ class QtUiTests(unittest.TestCase):
             self.assertEqual(panel.text_edit.font().pointSize(), size + 1)
         finally:
             panel.deleteLater()
+            app.processEvents()
+
+    def test_nested_list_wrap_and_unicode_find(self) -> None:
+        from omniclip_rag.ui_next_qt.searchable_text_panel import SearchableTextPanel
+
+        app = get_app()
+        panel = SearchableTextPanel(empty_text='', theme=build_theme('graphite', 120), tr=lambda key, **kw: key)
+        try:
+            panel.enable_reading_tools()
+            panel.resize(920, 400)
+            panel.show()
+            content = '🚀🚀 查找\n    - ' + 'https://example.org/中文路径/' * 30
+            panel.set_text(content)
+            for zoom in (0, 2):
+                panel._adjust_zoom(zoom)
+                app.processEvents()
+                layout = panel.text_edit.document().lastBlock().layout()
+                self.assertGreater(layout.lineCount(), 1)
+                self.assertAlmostEqual(layout.lineAt(1).x(), layout.lineAt(0).cursorToX(6)[0], delta=1)
+                self.assertEqual(panel.plain_text(), content)
+            panel.search_edit.setText('查找')
+            panel.find_text()
+            self.assertEqual(panel.text_edit.textCursor().selectedText(), '查找')
+        finally:
+            panel.deleteLater()
+            app.processEvents()
+
+    def test_activity_log_scopes_sources_and_preserves_search(self) -> None:
+        app = get_app()
+        paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root))
+        workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=build_theme('dark', 120))
+        try:
+            insights = QueryInsights(
+                runtime_warnings=('pdf_extension_disabled',),
+                scoped_warnings=(('vault-B', 'pdf_extension_disabled'),),
+                trace_lines=('QUERY_STAGE {"vector_candidates_raw": 600, "stage_ms": {"vector": 25}}',),
+            )
+            result = QueryResult(hits=[], context_text='', insights=insights)
+            workspace._on_query_success(QueryTaskResult(query_text='示例', copied=False, result=result))
+            panel = workspace.log_panel
+            self.assertIn('知识库“vault-B”：PDF', panel.plain_text())
+            self.assertEqual(panel.plain_text().count('PDF 尚未启用'), 1)
+            self.assertNotIn('QUERY_STAGE', panel.plain_text())
+            workspace.log_diagnostics.setChecked(True)
+            self.assertIn('向量候选 · 600', panel.plain_text())
+            self.assertNotIn('vector_candidates_raw', panel.plain_text())
+            panel.search_edit.setText('示例')
+            panel.find_text()
+            workspace.append_external_log('后台任务完成')
+            self.assertEqual(panel.text_edit.textCursor().selectedText(), '示例')
+        finally:
+            workspace.deleteLater()
             app.processEvents()
 
     def test_activity_log_timestamps_and_hides_raw_query_diagnostics_by_default(self) -> None:
@@ -3206,7 +3264,7 @@ class QtUiTests(unittest.TestCase):
         workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=theme)
         calls: list[tuple[str, bool]] = []
 
-        def capture(message: str, *, persist: bool = True) -> None:
+        def capture(message: str, *, persist: bool = True, **metadata) -> None:
             calls.append((str(message), bool(persist)))
 
         workspace._append_log = capture  # type: ignore[method-assign]
