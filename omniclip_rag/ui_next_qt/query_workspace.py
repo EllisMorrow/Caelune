@@ -4,6 +4,7 @@ import html
 import json
 import time
 import logging
+import subprocess
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -15,14 +16,17 @@ from ..config import ensure_data_paths, normalize_vault_path
 from ..service import OmniClipService
 from ..ui_i18n import text, tooltip
 from ..ui_shared import (
-    collect_context_sections,
     count_enabled_page_filter_rules,
     query_progress_detail,
     query_progress_stage_label,
     render_query_limit_hint,
 )
 from ..vector_index import get_local_model_dir, is_local_model_ready
-from .query_table_model import QueryResultsTableModel
+from ..ui_shared.query_helpers import label_context_sections
+from . import local_history
+from .reading_outline import ReadingOutline
+from .result_views import ResultViews
+from .query_table_model import QueryResultsTableModel, result_key
 from .searchable_text_panel import SearchableTextPanel
 from .theme import ThemeState, scaled
 from ..query_subprocess import (
@@ -64,6 +68,14 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._language_code = language_code
         self._theme = theme
         self._runtime_snapshot_provider = runtime_snapshot_provider
+        self._shutting_down = False
+        self._cancelling = False
+        self._history_path = None
+        self._en = language_code.startswith('en')
+        self._clock = QtCore.QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self._refresh_query_status_banner)
+        self._copy_on_success = False
         self._busy = False
         self._external_blocked = False
         self._external_block_title = ''
@@ -79,6 +91,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._current_context = ''
         self._context_sections: list[dict[str, object]] = []
         self._log_lines: list[str] = []
+        self._log_groups = []
+        self._task_number = 0
         self._activity_entries: list[tuple[str, bool]] = []
         self._runtime_details_open = False
         self._query_started_monotonic: float | None = None
@@ -122,6 +136,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._refresh_splitter_handles()
         root_layout.addStretch(1)
 
+        self._compact_results()
         self._apply_initial_values()
         self._refresh_page_blocklist_summary()
         self._refresh_query_limit_hint()
@@ -169,6 +184,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_hint_label = QtWidgets.QLabel(self._tr('query_hint'), self.search_card)
         self.query_hint_label.setProperty('role', 'guide')
         self.query_hint_label.setWordWrap(True)
+        self.query_hint_label.setText('Enter · Search    Ctrl+Enter · Search and copy    Ctrl+K · Focus' if self._en
+                                      else 'Enter 查询    Ctrl+Enter 查询并复制    Ctrl+K 聚焦输入框')
         self.search_card_layout.addWidget(self.query_hint_label)
 
         self.query_row_host = QtWidgets.QWidget(self.search_card)
@@ -177,13 +194,15 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_row_layout = query_row
         query_row.setContentsMargins(0, 0, 0, 0)
         query_row.setSpacing(10)
-        self.search_card_layout.addWidget(self.query_row_host)
+        self.search_card_layout.insertWidget(1, self.query_row_host)
 
         self.query_edit = QtWidgets.QLineEdit(self.search_card)
         self.query_edit.setObjectName('QueryInput')
         self.query_edit.setClearButtonEnabled(True)
         self.query_edit.setToolTip(self._tip('query'))
         self.query_edit.returnPressed.connect(self.search)
+        self.query_edit.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.query_edit.customContextMenuRequested.connect(self._query_menu)
         query_row.addWidget(self.query_edit, 1)
 
         self.search_button = QtWidgets.QPushButton(self._tr('search_button'), self.search_card)
@@ -201,6 +220,13 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_status_button.setMinimumWidth(scaled(self._theme, 92, minimum=84))
         self._set_button_variant(self.query_status_button, 'secondary')
         query_row.addWidget(self.query_status_button)
+        self.cancel_query_button = QtWidgets.QPushButton('Cancel' if self._en else '取消查询')
+        self.cancel_query_button.hide()
+        self.cancel_query_button.clicked.connect(self.cancel_query)
+        query_row.addWidget(self.cancel_query_button)
+        self.history_button = QtWidgets.QPushButton('History' if self._en else '历史')
+        self.history_button.clicked.connect(lambda: local_history.show_history(self))
+        query_row.addWidget(self.history_button)
 
         self.search_controls_toggle_button = QtWidgets.QPushButton(self._tr('search_controls_collapse'), self.search_card)
         self.search_controls_toggle_button.setToolTip(self._tip('search'))
@@ -214,12 +240,15 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._set_button_variant(self.search_copy_button, 'primary')
         self.search_copy_button.clicked.connect(self.search_and_copy)
         self.search_copy_button.hide()
+        self.query_edit.setPlaceholderText(self._tr('query_hint'))
+        self.query_edit.setToolTip(self.query_edit.toolTip() + ('\nCtrl+Enter · ' + self.search_copy_button.text()))
+
 
         self.copy_context_button = QtWidgets.QPushButton(self._tr('copy_context_button'), self.search_card)
         self.copy_context_button.setToolTip(self._tip('copy_context'))
         self._set_button_variant(self.copy_context_button, 'secondary')
         self.copy_context_button.clicked.connect(self.copy_current_context)
-        self.copy_context_button.hide()
+        self.copy_context_button.setEnabled(False)
 
         self.search_details_widget = QtWidgets.QWidget(self.search_card)
         search_details_layout = QtWidgets.QVBoxLayout(self.search_details_widget)
@@ -259,6 +288,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_scope_label = QtWidgets.QLabel(self.search_card)
         self.query_scope_label.setProperty('role', 'muted')
         self.query_scope_label.setWordWrap(True)
+        self.query_scope_label.setWordWrap(True)
         search_details_layout.addWidget(self.query_scope_label)
 
         self.source_widget = QtWidgets.QWidget(self.search_details_widget)
@@ -297,6 +327,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             self._tr('results_subtitle'),
         )
         self.results_card.setObjectName('ResultsCard')
+        self.results_header_widget = _results_header_widget
 
         results_actions = QtWidgets.QHBoxLayout()
         results_actions.setSpacing(8)
@@ -313,10 +344,19 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._set_button_variant(self.sensitive_filter_button, 'secondary')
         self.sensitive_filter_button.clicked.connect(self.sensitiveFilterRequested.emit)
         results_actions.addWidget(self.sensitive_filter_button)
+        self.last_question = QtWidgets.QLabel()
+        self.last_question.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.last_question.setProperty('role', 'guide')
+        self.last_question.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.last_question.hide()
+        results_layout.addWidget(self.last_question)
 
         toolbar = QtWidgets.QHBoxLayout()
         toolbar.setSpacing(10)
-        results_layout.addLayout(toolbar)
+        self.results_toolbar = QtWidgets.QWidget()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        self.results_toolbar.setLayout(toolbar)
+        results_layout.addWidget(self.results_toolbar)
 
         self.context_toggle_button = QtWidgets.QPushButton(self._tr('context_select_all'), self.results_card)
         self.context_toggle_button.setToolTip(self._tip('context_select_toggle'))
@@ -370,6 +410,11 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.table_view.customContextMenuRequested.connect(self._show_result_menu)
         self.table_view.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
         self.table_view.setMinimumHeight(0)
+        self.views = ResultViews(self)
+        self.more_results = QtWidgets.QPushButton('More' if self._en else '更多')
+        self.more_results.clicked.connect(self._show_more_results)
+        self.views.layout().addWidget(self.more_results)
+        table_layout.addWidget(self.views)
         table_layout.addWidget(self.table_view)
 
         details_host = QtWidgets.QWidget(self.results_card)
@@ -381,6 +426,15 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.detail_tabs.tabBar().setObjectName('SecondaryTabBar')
         self.detail_tabs.setMinimumHeight(0)
         details_layout.addWidget(self.detail_tabs)
+        self.focus_reader = QtWidgets.QPushButton(self._tr('focus_reader'), self.detail_tabs)
+        self.focus_reader.setCheckable(True)
+        self._reader_layout: bytes | None = None
+        self.focus_reader.toggled.connect(self._toggle_reader_focus)
+        self.detail_tabs.setCornerWidget(self.focus_reader)
+        self.exit_focus = QtGui.QShortcut(QtGui.QKeySequence('Esc'), self.detail_tabs)
+        self.exit_focus.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.exit_focus.setEnabled(False)
+        self.exit_focus.activated.connect(lambda: self.focus_reader.setChecked(False))
 
         self.preview_panel = SearchableTextPanel(empty_text=self._tr('preview_empty'), theme=self._theme, tr=self._tr, parent=details_host)
         self.preview_panel.search_edit.setToolTip(self._tip('text_search_entry'))
@@ -416,6 +470,18 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.log_copy_raw.clicked.connect(self._copy_raw_diagnostics)
         self.log_diagnostics.toggled.connect(self.log_copy_raw.setVisible)
         self.log_panel.header_layout.addWidget(self.log_copy_raw)
+        self.log_filter = QtWidgets.QComboBox()
+        self.log_filter.addItems(['All', 'Queries', 'Background', 'Warnings / errors'] if self._en else
+                                 ['全部活动', '查询', '后台任务', '警告与错误'])
+        self.log_filter.currentIndexChanged.connect(self._refresh_activity_display)
+        self.log_panel.header_layout.addWidget(self.log_filter)
+        self.follow = QtWidgets.QCheckBox('Follow' if self._en else '自动跟随')
+        self.follow.setChecked(True)
+        self.log_panel.header_layout.addWidget(self.follow)
+        self.follow.toggled.connect(self._refresh_activity_display)
+        self.copy_event = QtWidgets.QPushButton('Copy task' if self._en else '复制所在任务')
+        self.copy_event.clicked.connect(self._copy_activity_task)
+        self.log_panel.header_layout.addWidget(self.copy_event)
         self.log_panel.header_layout.addStretch(1)
         activity_layout.addWidget(self.log_panel, 1)
         for panel in (self.preview_panel, self.context_panel):
@@ -445,6 +511,11 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.context_jump_summary_label.setProperty('role', 'muted')
         self.context_panel.header_layout.addWidget(self.context_jump_summary_label)
 
+        self.outline = ReadingOutline(self.context_panel, self._en)
+        self.context_panel.header_layout.addWidget(self.copy_context_button)
+        self.copy_context_button.show()
+        for panel in (self.context_panel, self.preview_panel):
+            panel.add_reading_switch(self._en)
         self.detail_tabs.addTab(self.preview_panel, self._tr('tab_preview'))
         self.detail_tabs.addTab(self.context_panel, self._tr('tab_context'))
 
@@ -458,6 +529,26 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._configure_splitter_child(details_host)
         self._refresh_results_columns()
         self._refresh_splitter_handles()
+
+    def _show_more_results(self):
+        menu = QtWidgets.QMenu(self.more_results)
+        menu.addSection(self.context_selection_label.text())
+        for button in (self.context_toggle_button, self.page_sort_button, self.page_blocklist_button, self.sensitive_filter_button):
+            action = menu.addAction(button.text())
+            action.setEnabled(button.isEnabled())
+            action.triggered.connect(button.click)
+        menu.addSection(self.page_blocklist_summary_label.text())
+        menu.exec(self.more_results.mapToGlobal(self.more_results.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def _compact_results(self):
+        large = self._theme.scale_percent >= 150
+        focused = self.focus_reader.isChecked()
+        self.results_header_widget.setVisible(not large and not focused)
+        self.results_toolbar.setVisible(not large and not focused)
+        self.more_results.setVisible(large)
+        for panel in (self.preview_panel, self.context_panel):
+            panel.compact_footer(large, self._en)
 
     def _create_card(
         self,
@@ -581,9 +672,12 @@ class QueryWorkspace(QtWidgets.QWidget):
         return bytes(self.query_splitter.saveState())
 
     def results_splitter_state(self) -> bytes:
-        return bytes(self.results_splitter.saveState())
+        return self._reader_layout or bytes(self.results_splitter.saveState())
 
     def update_runtime(self, *, config, paths) -> None:
+        if self._paths.root != paths.root:
+            label = 'Active workspace' if self._en else '已切换工作区'
+            self.append_external_log(f'{label} · {config.vault_path}')
         self._config = config
         self._paths = paths
         get_resident_query_worker_manager().invalidate_for_config(config)
@@ -606,6 +700,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.preview_panel.set_theme(theme)
         self.context_panel.set_theme(theme)
         self.log_panel.set_theme(theme)
+        self._compact_results()
+        self.views.apply_mode()
         self._refresh_results_columns()
         self._refresh_splitter_handles()
         self._apply_search_controls_collapsed()
@@ -626,12 +722,15 @@ class QueryWorkspace(QtWidgets.QWidget):
             'query_splitter_state': self.query_splitter_state(),
             'results_splitter_state': self.results_splitter_state(),
             'hits': self.results_model.hits(),
-            'selected_chunk_ids': [getattr(hit, 'chunk_id', '') for hit in self.results_model.selected_hits()],
+            'selected_chunk_ids': [result_key(hit) for hit in self.results_model.selected_hits()],
             'selected_chunk_id': self._selected_chunk_id(),
+            'completed_at': self._query_last_completed_at,
             'current_query_text': self._current_query_text,
             'query_runtime_warnings': list(self._query_runtime_warnings),
             'query_runtime_requirements': [dict(item) for item in self._query_runtime_requirements],
             'log_lines': list(self._log_lines),
+            'log_groups': list(self._log_groups),
+            'task_number': self._task_number,
             'activity_entries': list(self._activity_entries),
             'query_scoped_warnings': self._query_scoped_warnings,
             'external_blocked': self._external_blocked,
@@ -664,6 +763,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         )
         self._query_scoped_warnings = tuple(tuple(item) for item in payload.get('query_scoped_warnings', ()))
         self._refresh_query_runtime_hint()
+        self._query_last_completed_at = float(payload.get('completed_at') or 0)
+        self._query_last_result_count = len(hits)
         if hits:
             self.results_model.set_results(hits)
             self.results_model.set_selected_chunk_ids(payload.get('selected_chunk_ids') or [])
@@ -676,10 +777,14 @@ class QueryWorkspace(QtWidgets.QWidget):
             self.preview_panel.set_text(self._tr('preview_empty'))
             self.context_panel.set_text(self._tr('context_empty'))
         self._log_lines = [str(item) for item in (payload.get('log_lines') or []) if str(item).strip()]
+        self._log_groups = list(payload.get('log_groups') or [])
+        self._task_number = int(payload.get('task_number') or 0)
         self._activity_entries = [tuple(item) for item in payload.get('activity_entries', ())] or [
             (entry, any(marker in entry[:32] for marker in ('QUERY_PLAN ', 'QUERY_FINGERPRINT ', 'QUERY_STAGE ', 'QUERY_WARNING ')))
             for entry in self._log_lines
         ]
+        if len(self._log_groups) != len(self._activity_entries):
+            self._log_groups = [(0, '', False)] * len(self._activity_entries)
         self._refresh_activity_display()
         self.set_external_block_state(
             blocked=bool(payload.get('external_blocked')),
@@ -801,10 +906,22 @@ class QueryWorkspace(QtWidgets.QWidget):
     def search(self) -> None:
         self._start_query(copy_result=False)
 
+    def _query_menu(self, point):
+        menu = self.query_edit.createStandardContextMenu()
+        menu.addSeparator()
+        action = menu.addAction(self.search_copy_button.text() + '\tCtrl+Enter')
+        action.setEnabled(self.search_copy_button.isEnabled())
+        action.triggered.connect(self.search_and_copy)
+        menu.exec(self.query_edit.mapToGlobal(point))
+        menu.deleteLater()
+
     def search_and_copy(self) -> None:
         self._start_query(copy_result=True)
 
     def shutdown(self) -> None:
+        self._shutting_down = True
+        self._clock.stop()
+        self._copy_on_success = False
         worker = self._worker
         cancel = getattr(worker, 'cancel', None)
         if callable(cancel):
@@ -813,10 +930,16 @@ class QueryWorkspace(QtWidgets.QWidget):
 
     def copy_current_context(self) -> None:
         self._rebuild_context_view()
-        if not self._current_context.strip():
+        if not self.results_model.selected_count() or not self._current_context.strip():
             QtWidgets.QMessageBox.information(self, self._tr('copy_empty_title'), self._tr('copy_empty_body'))
             return
-        copy_text(self._current_context)
+        try:
+            copy_text(self._current_context)
+        except (OSError, subprocess.SubprocessError) as exc:
+            message = self._tr('query_copy_failed', error=str(exc))
+            self.statusMessageChanged.emit(message)
+            self._append_log(message)
+            return
         self.statusMessageChanged.emit(self._tr('status_context_copied'))
         self._append_log(self._tr('log_context_copied'))
 
@@ -870,7 +993,7 @@ class QueryWorkspace(QtWidgets.QWidget):
     def _selected_chunk_id(self) -> str | None:
         row = self._selected_row()
         hit = self.results_model.hit_at(row) if row is not None else None
-        return getattr(hit, 'chunk_id', None) if hit is not None else None
+        return result_key(hit) if hit is not None else None
 
     def _restore_selection_by_chunk_id(self, chunk_id: str | None) -> None:
         row = self.results_model.row_for_chunk_id(chunk_id)
@@ -907,20 +1030,37 @@ class QueryWorkspace(QtWidgets.QWidget):
     def _rebuild_context_view(self) -> None:
         if not self._current_query_text and not self.results_model.total_count():
             self._current_context = ''
+            self.last_question.hide()
+            self._context_sections.clear()
             self.context_panel.set_text(self._tr('context_empty'))
             self._refresh_context_jump_controls()
             return
+        old_line = self.context_panel.text_edit.firstVisibleBlock().blockNumber() + 1
+        anchor = next((s for s in reversed(self._context_sections) if s['line'] <= old_line), None)
+        self.last_question.setVisible(bool(self._current_query_text))
+        self.last_question.setToolTip(html.escape(self._current_query_text))
+        self.last_question.setText(('Results for · ' if self._en else '结果对应 · ') + self._current_query_text)
+        previous = self._current_context
         self._current_context = OmniClipService.compose_context_pack_text(
             self._current_query_text,
             self._selected_hits(),
             export_mode=getattr(self._config, 'context_export_mode', 'standard'),
             language=self._language_code,
+            sections=self._context_sections,
         )
-        self.context_panel.set_text(self._current_context or self._tr('context_empty'))
+        self.copy_context_button.setEnabled(bool(self.results_model.selected_count()) and not self._busy)
+        if previous != self._current_context:
+            self.context_panel.set_text(self._current_context if self.results_model.selected_count() else self._tr('context_empty'))
         self._refresh_context_jump_controls()
+        if anchor and previous != self._current_context:
+            for section in self._context_sections:
+                if all(section[k] == anchor[k] for k in ('vault', 'source_path', 'title')):
+                    self.context_panel.scroll_to_line(section['line'] + old_line - anchor['line'])
+                    break
 
     def _refresh_context_jump_controls(self) -> None:
-        self._context_sections = collect_context_sections(self._current_context, translate=self._tr)
+        label_context_sections(self._context_sections, translate=self._tr)
+        self.outline.rebuild(self._context_sections)
         total_notes = len(self._context_sections)
         total_fragments = sum(int(section.get('fragments') or 0) for section in self._context_sections)
         self.context_jump_summary_label.setText(
@@ -928,6 +1068,11 @@ class QueryWorkspace(QtWidgets.QWidget):
             if total_notes
             else self._tr('context_jump_summary_empty')
         )
+        chars = len(self._current_context)
+        sources = len({(h.source_vault_path, h.source_family) for h in self._selected_hits()})
+        estimate = sum(1 if ord(c) > 127 else .25 for c in self._current_context)
+        stats = f'{chars:,} chars · {sources} sources' if self._en else f'{chars:,} 字符 · {sources} 个来源'
+        self.context_jump_summary_label.setToolTip(f'{stats} · ≈ {round(estimate):,} tokens')
         current_text = self.context_jump_combo.currentText().strip()
         values = [str(section.get('display') or '') for section in self._context_sections]
         self.context_jump_combo.blockSignals(True)
@@ -939,9 +1084,23 @@ class QueryWorkspace(QtWidgets.QWidget):
             self.context_jump_combo.setCurrentIndex(0)
         self.context_jump_combo.blockSignals(False)
 
+    def _toggle_reader_focus(self, enabled: bool) -> None:
+        if enabled:
+            self._reader_layout = self.results_splitter_state()
+        self._compact_results()
+        self.results_splitter.widget(0).setVisible(not enabled)
+        if not enabled and self._reader_layout:
+            self.results_splitter.restoreState(QtCore.QByteArray(self._reader_layout))
+            self._reader_layout = None
+        self.focus_reader.setText(self._tr('exit_reader' if enabled else 'focus_reader'))
+        self.exit_focus.setEnabled(enabled)
+        self.detail_tabs.currentWidget().text_edit.setFocus()
+
     def _step_preview(self, direction: int) -> None:
         row = self._selected_row()
         row = (row + direction) if row is not None else 0
+        while 0 <= row < self.results_model.rowCount() and self.table_view.isRowHidden(row):
+            row += direction
         if 0 <= row < self.results_model.rowCount():
             self.table_view.selectRow(row)
             self.table_view.scrollTo(self.results_model.index(row, 0))
@@ -949,10 +1108,7 @@ class QueryWorkspace(QtWidgets.QWidget):
     def _step_context(self, direction: int) -> None:
         editor = self.context_panel.text_edit
         current_line = editor.firstVisibleBlock().blockNumber() + 1
-        markers = [
-            line for line, value in enumerate(self._current_context.splitlines(), 1)
-            if value.startswith('笔记片段') and value.removeprefix('笔记片段').removesuffix('：').isdigit()
-        ]
+        markers = [line for section in self._context_sections for line in section['fragment_lines']]
         if direction > 0:
             target = next((line for line in markers if line > current_line), None)
         else:
@@ -1078,13 +1234,23 @@ class QueryWorkspace(QtWidgets.QWidget):
                 translate=self._tr,
                 compact=True,
             )
-            chip_text = self._tr('query_status_chip_running', stage=stage, percent=percent)
+            elapsed = int(time.monotonic() - (self._query_started_monotonic or time.monotonic()))
+            if self._cancelling:
+                stage = 'Cancelling' if self._en else '正在取消'
+            progress = self._query_progress_payload or {}
+            prefix = f"{progress['vault_index']}/{progress['vault_total']} · " if progress.get('vault_total', 0) > 1 else ''
+            chip_text = f'{prefix}{stage}'
+            if not self._cancelling and percent > 0:
+                chip_text += f' · {percent:.0f}%'
+            if self._query_started_monotonic is not None:
+                chip_text += f' · {elapsed}s'
         elif mode == 'blocked':
             chip_text = self._tr('query_status_chip_blocked')
         elif mode == 'error':
             chip_text = self._tr('query_status_chip_failed')
         elif mode == 'done':
             chip_text = self._tr('query_status_view_results', count=self._query_last_result_count)
+            self.query_status_button.setToolTip(html.escape(self._current_query_text) + '\n' + self.query_status_button.toolTip())
         else:
             chip_text = self._tr('query_status_chip_idle')
         self.query_status_button.setEnabled(mode == 'done')
@@ -1316,7 +1482,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             md_selected_vault_paths=list(selected_vaults),
         )
         paths = ensure_data_paths(getattr(config, 'data_root', None), vault_path)
-        if self._backend_enabled(config) and not is_local_model_ready(config, paths):
+        if 'markdown' in allowed_families and self._backend_enabled(config) and not is_local_model_ready(config, paths):
             model_dir = get_local_model_dir(config, paths)
             QtWidgets.QMessageBox.warning(
                 self,
@@ -1332,7 +1498,15 @@ class QueryWorkspace(QtWidgets.QWidget):
             return
         query_text, score_threshold, config, paths, copy_result, allowed_families = prepared
         selected_vaults = self._selected_markdown_vaults_from_config(config)
+        self._history_path = local_history.scope(paths, selected_vaults, config.vault_path)
         self._busy = True
+        self._cancelling = False
+        self.cancel_query_button.show()
+        self.cancel_query_button.setEnabled(True)
+        self.history_button.setEnabled(False)
+        self._clock.start()
+        self._query_started_monotonic = time.monotonic()
+        self._copy_on_success = copy_result
         self._query_last_error = ''
         self._query_progress_payload = {'overall_percent': 0.0, 'stage_status': 'prepare'}
         self.search_button.setEnabled(False)
@@ -1342,7 +1516,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.sensitive_filter_button.setEnabled(False)
         self.statusMessageChanged.emit(f"{self._tr('search_button')}…")
         self._runtime_details_open = False
-        self._query_started_monotonic = time.monotonic()
+        self._task_number += 1
         self._append_log(query_text, category='activity_query_start')
         self._refresh_query_scope_label(config)
         self._refresh_query_status_banner()
@@ -1350,7 +1524,7 @@ class QueryWorkspace(QtWidgets.QWidget):
             worker = MultiVaultQueryWorker(
                 config=replace(config, md_selected_vault_paths=list(selected_vaults)),
                 query_text=query_text,
-                copy_result=copy_result,
+                copy_result=False,
                 score_threshold=score_threshold,
                 allowed_families=allowed_families,
             )
@@ -1359,7 +1533,7 @@ class QueryWorkspace(QtWidgets.QWidget):
                 config=config,
                 paths=paths,
                 query_text=query_text,
-                copy_result=copy_result,
+                copy_result=False,
                 score_threshold=score_threshold,
                 allowed_families=allowed_families,
             )
@@ -1370,20 +1544,48 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._worker = worker
         worker.start()
 
+    def cancel_query(self):
+        if not self._busy or self._cancelling or not self._query_started_monotonic:
+            return
+        self._cancelling = True
+        self._copy_on_success = False
+        self.cancel_query_button.setEnabled(False)
+        self._worker.request_cancel()
+        self._refresh_query_status_banner()
+
+    def _ignore_query_signal(self) -> bool:
+        sender = self.sender()
+        return self._shutting_down or (sender is not None and sender is not self._worker)
+
     def _on_query_progress(self, payload: object) -> None:
+        if self._ignore_query_signal():
+            return
         if isinstance(payload, dict):
             self._query_progress_payload = payload
             self._refresh_query_status_banner()
 
     def _on_query_success(self, payload: object) -> None:
-        if not isinstance(payload, QueryTaskResult):
+        if self._ignore_query_signal():
+            return
+        if self._cancelling or not isinstance(payload, QueryTaskResult):
             return
         result = payload.result
         hits = list(getattr(result, 'hits', []))
+        if self._history_path:
+            try:
+                local_history.record(self._history_path, payload.query_text)
+            except (OSError, ValueError):
+                self._append_log('History unavailable' if self._en else '历史未写入，请检查历史文件或目录权限')
+        self._context_sections.clear()
         self._current_query_text = payload.query_text
+        self.views.search.clear()
+        self.views.minimum.setValue(0)
+        self.views.selected.setCurrentIndex(0)
+        self.views.search.setToolTip(html.escape(payload.query_text))
         self._query_last_completed_at = time.time()
+        self.query_status_button.setAccessibleDescription(payload.query_text)
         self._query_last_result_count = len(hits)
-        self._query_last_copied = payload.copied
+        self._query_last_copied = False
         self._query_last_error = ''
         insights = getattr(result, 'insights', None)
         self._query_runtime_warnings = tuple(getattr(insights, 'runtime_warnings', ()) or ())
@@ -1398,20 +1600,32 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._refresh_query_limit_hint()
         self.results_model.set_results(hits)
         if hits:
-            self._restore_selection_by_chunk_id(getattr(hits[0], 'chunk_id', None))
+            self._restore_selection_by_chunk_id(result_key(hits[0]))
         else:
             self.preview_panel.set_text(self._tr('no_results'))
         self._rebuild_context_view()
         self.resultSummaryChanged.emit(self._tr('query_hits', count=len(hits)))
-        self.statusMessageChanged.emit(self._tr('status_query_copied') if payload.copied else self._tr('status_query_done'))
+        # Commit only the merged, filtered desktop context, never per-vault intermediates.
+        copy_requested = self._copy_on_success
+        self._copy_on_success = False
+        status = self._tr('status_query_done')
+        if copy_requested and hits and self._current_context.strip():
+            try:
+                copy_text(self._current_context)
+            except (OSError, subprocess.SubprocessError) as exc:
+                status = self._tr('query_copy_failed', error=str(exc))
+            else:
+                self._query_last_copied = True
+                status = self._tr('status_query_copied')
+        self.statusMessageChanged.emit(status)
         started = self._query_started_monotonic
         self._query_started_monotonic = None
         completion = self._tr('activity_query_complete', count=len(hits)) if started is None else self._tr(
             'activity_query_complete_timed', count=len(hits), elapsed=time.monotonic() - started,
         )
         sections = [completion, f'  {payload.query_text}']
-        if payload.copied:
-            sections.append(f"  {self._tr('status_query_copied')}")
+        if copy_requested and hits:
+            sections.append(status)
         source_lines = self._query_source_messages()
         if source_lines:
             sections.append(self._tr('activity_query_sources'))
@@ -1449,6 +1663,10 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.resultsRequested.emit()
 
     def _on_query_failure(self, message: str, traceback_text: str) -> None:
+        if self._cancelling:
+            return
+        if self._ignore_query_signal():
+            return
         self._query_runtime_warnings = ()
         self._query_scoped_warnings = ()
         self._query_runtime_requirements = ()
@@ -1464,10 +1682,23 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.show_log_tab()
 
     def _on_query_finished(self) -> None:
+        if self._ignore_query_signal():
+            return
+        self._copy_on_success = False
         self._busy = False
+        self._clock.stop()
+        self._history_path = None
+        self.cancel_query_button.hide()
+        self.history_button.setEnabled(True)
+        if self._cancelling:
+            self._query_started_monotonic = None
+            message = 'Cancelled · results unchanged' if self._en else '查询已取消 · 保留原结果'
+            self.statusMessageChanged.emit(message)
+            self._append_log(message, category='activity_query_result')
+            self._cancelling = False
         self.search_button.setEnabled(not self._external_blocked)
         self.search_copy_button.setEnabled(not self._external_blocked)
-        self.copy_context_button.setEnabled(True)
+        self.copy_context_button.setEnabled(bool(self.results_model.selected_count()))
         self.page_blocklist_button.setEnabled(True)
         self.sensitive_filter_button.setEnabled(True)
         self._worker = None
@@ -1521,18 +1752,31 @@ class QueryWorkspace(QtWidgets.QWidget):
             display = f'{scope} · {display}'
         stamp = time.strftime('%H:%M:%S')
         prefix = f"{self._tr(category)}\n" if category else ''
+        query = category.startswith('activity_query') or (technical and category != 'activity_background' and self._busy)
+        group = self._task_number if query else 0
+        warning = category == 'activity_query_failure' or marker == 'QUERY_WARNING' or any(
+            key in text_value.casefold() for key in ('失败', '错误', '异常', '跳过', '未启用', '降级', 'warning', 'failed', 'error:', 'disabled', 'skipped'))
         heading = f'{stamp}  {prefix}'
-        if technical and self._activity_entries and self._activity_entries[-1][1]:
+        if technical and self._log_groups and self._log_groups[-1][0] == group and self._activity_entries[-1][1]:
             heading = '    ' + prefix
         entry = heading + '\n'.join(
             ('    ' if category or index else '') + line
             for index, line in enumerate(display.splitlines())
         )
+        if group:
+            entry = f'#{group}  ' + entry
+        if category == 'activity_query_result' and self._query_runtime_requirements:
+            warning = True
+        self._log_groups.append((group, category, warning))
+        del self._log_groups[:-1000]
         self._activity_entries.append((entry, technical))
         del self._activity_entries[:-1000]
         self._log_lines.append(f'{stamp}  {text_value}' if technical else entry)
         del self._log_lines[:-1000]
-        if not technical or self.log_diagnostics.isChecked():
+        if not self.follow.isChecked():
+            self.copy_event.setEnabled(False)
+            return
+        if self._activity_visible(len(self._activity_entries) - 1, technical):
             separator = '\n' if self.log_panel.text_edit.document().blockCount() > 1 else ''
             self.log_panel.append_text(separator + entry)
 
@@ -1593,13 +1837,48 @@ class QueryWorkspace(QtWidgets.QWidget):
             QtWidgets.QApplication.clipboard().setText('\n\n'.join(raw))
             self.statusMessageChanged.emit(self._tr('activity_raw_copied'))
 
+    def _activity_visible(self, i, technical):
+        if technical and not self.log_diagnostics.isChecked():
+            return False
+        group, category, warning = self._log_groups[i] if i < len(self._log_groups) else (0, '', False)
+        return (True, bool(group), category == 'activity_background', warning)[self.log_filter.currentIndex()]
+
+    def _copy_activity_task(self):
+        editor = self.log_panel.text_edit
+        offset = editor.textCursor().position()
+        # Match against the displayed tail, since the log widget caps blocks.
+        remaining = editor.document().characterCount() - 1 - offset
+        for i in reversed(range(len(self._activity_entries))):
+            entry, technical = self._activity_entries[i]
+            if not self._activity_visible(i, technical):
+                continue
+            remaining -= len(entry.encode('utf-16-le')) // 2 + 2
+            if remaining <= 0:
+                group = self._log_groups[i][0] if i < len(self._log_groups) else 0
+                entries = [text for j, (text, flag) in enumerate(self._activity_entries)
+                           if j == i or (group and j < len(self._log_groups) and self._log_groups[j][0] == group
+                                         and (not flag or self.log_diagnostics.isChecked()))]
+                QtWidgets.QApplication.clipboard().setText('\n\n'.join(entries))
+                self.statusMessageChanged.emit('Copied' if self._en else '已复制活动记录')
+                break
+
     def _refresh_activity_display(self) -> None:
         self.log_copy_raw.setEnabled(any(flag for _, flag in self._activity_entries))
-        show_details = self.log_diagnostics.isChecked()
+        if not self.follow.isChecked() and self.sender() is self.follow:
+            return
+        self.copy_event.setEnabled(True)
+        editor = self.log_panel.text_edit
+        scroll = editor.verticalScrollBar().value()
+        match = self.log_panel._current_match_index
         self.log_panel.set_text('\n\n'.join(
-            entry for entry, technical in self._activity_entries if show_details or not technical
+            entry for i, (entry, technical) in enumerate(self._activity_entries) if self._activity_visible(i, technical)
         ))
-        if not self.log_panel.search_edit.text().strip():
+        if self.log_panel._matches and match >= 0:
+            self.log_panel._current_match_index = min(match, len(self.log_panel._matches) - 1)
+            self.log_panel._apply_highlights()
+        elif not self.follow.isChecked():
+            editor.verticalScrollBar().setValue(scroll)
+        elif not self.log_panel.search_edit.text().strip():
             self.log_panel.text_edit.verticalScrollBar().setValue(self.log_panel.text_edit.verticalScrollBar().maximum())
 
     def _refresh_results_columns(self) -> None:

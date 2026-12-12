@@ -10,6 +10,13 @@ from .theme import ThemeState
 class _ReadingEditor(QtWidgets.QTextEdit):
     reading_width = None
 
+    def wheelEvent(self, event):
+        if event.modifiers() == QtCore.Qt.KeyboardModifier.ControlModifier and hasattr(self, 'zoom_reader'):
+            self.zoom_reader(1 if event.angleDelta().y() > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
     def resizeEvent(self, event):
         if self.reading_width is not None:
             self.setViewportMargins(0, 0, max(0, self.width() - self.reading_width), 0)
@@ -57,9 +64,32 @@ class _ReadingHighlighter(QtGui.QSyntaxHighlighter):
         super().__init__(document)
         self.color = color
         self.headings = ()
+        self.reading = False
 
     def highlightBlock(self, text):
-        if text.startswith(('# ', '笔记片段', 'Note fragment ')) or text in self.headings:
+        if self.reading:
+            fence = text.lstrip().startswith(('~~~', chr(96) * 3))
+            code = self.previousBlockState() == 1
+            self.setCurrentBlockState(int(code != fence))
+            if code or fence:
+                fmt = QtGui.QTextCharFormat()
+                fmt.setFontFamilies([QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont).family()])
+                self.setFormat(0, self.currentBlock().length() - 1, fmt)
+                return
+            if text.startswith('>'):
+                fmt = QtGui.QTextCharFormat()
+                fmt.setFontItalic(True)
+                self.setFormat(0, self.currentBlock().length() - 1, fmt)
+            if len(text) < 8192:
+                for match in re.finditer(r'\*\*[^*]+\*\*|\[[^\]]+\](?:\([^)]+\))?', text):
+                    fmt = QtGui.QTextCharFormat()
+                    if match.group().startswith('*'):
+                        fmt.setFontWeight(QtGui.QFont.Weight.Bold)
+                    else:
+                        fmt.setFontUnderline(True)
+                    start = len(text[:match.start()].encode('utf-16-le')) // 2
+                    self.setFormat(start, len(match.group().encode('utf-16-le')) // 2, fmt)
+        if re.match(r'^#{2,6}\s', text) or text.startswith(('# ', '笔记片段', 'Note fragment ')) or text in self.headings:
             fmt = QtGui.QTextCharFormat()
             fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
             fmt.setForeground(QtGui.QColor(self.color))
@@ -72,13 +102,14 @@ class _TimestampHighlighter(QtGui.QSyntaxHighlighter):
         self.color = color
 
     def highlightBlock(self, text):
-        if len(text) >= 10 and text[2] == ':' and text[5] == ':' and text[8:10] == '  ':
+        prefix = re.match(r'^(?:#\d+  )?\d{2}:\d{2}:\d{2}  ', text)
+        if prefix:
             fmt = QtGui.QTextCharFormat()
             fmt.setForeground(QtGui.QColor(self.color))
-            self.setFormat(0, 8, fmt)
+            self.setFormat(0, prefix.end(), fmt)
             fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
             fmt.clearForeground()
-            self.setFormat(10, self.currentBlock().length() - 1, fmt)
+            self.setFormat(prefix.end(), self.currentBlock().length() - 1 - prefix.end(), fmt)
 
 
 class SearchableTextPanel(QtWidgets.QWidget):
@@ -92,6 +123,9 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self._empty_text = empty_text
         self._zoom = 0
         self._reading_actions = []
+        self._reading_buttons = []
+        self._original = ''
+        self._reading = False
         self.populate_context_menu = None
         self._highlighter = None
         self._timestamps = None
@@ -149,7 +183,21 @@ class SearchableTextPanel(QtWidgets.QWidget):
         button.clicked.connect(callback)
         self.footer_layout.insertWidget(len(self._reading_actions), button)
         self._reading_actions.append((label, callback))
+        self._reading_buttons.append(button)
         return button
+
+    def compact_footer(self, compact, en):
+        if not hasattr(self, 'zoom_menu'):
+            self.zoom_menu = QtWidgets.QPushButton('Zoom' if en else '字号')
+            menu = QtWidgets.QMenu(self.zoom_menu)
+            for label, callback in self._reading_actions[:3]:
+                menu.addAction(label, callback)
+            self.zoom_menu.setMenu(menu)
+            self.footer_layout.insertWidget(0, self.zoom_menu)
+        self.zoom_menu.setVisible(compact)
+        for button in self._reading_buttons[:3]:
+            button.setVisible(not compact)
+        self.search_edit.setMinimumWidth(90 if compact else 180)
 
     def enable_timestamps(self):
         self._timestamps = _TimestampHighlighter(self.text_edit.document(), self._theme.colors['muted'])
@@ -163,9 +211,26 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.add_footer_action(self._tr('reader_reset'), lambda: self._adjust_zoom(0))
         self._apply_reading_font()
 
+    def add_reading_switch(self, en):
+        self._en = en
+        self.text_edit.zoom_reader = self._adjust_zoom
+        self.read_button = QtWidgets.QPushButton('Reading view' if en else '阅读视图')
+        self.read_button.setCheckable(True)
+        self.header_layout.addWidget(self.read_button)
+        self.set_header_visible(True)
+
+        def switch(enabled):
+            line = self.text_edit.firstVisibleBlock().blockNumber() + 1
+            self._reading = enabled
+            self.set_text(self._original or self.text_edit.toPlainText())
+            self.scroll_to_line(line)
+        self.read_button.toggled.connect(switch)
+
     def _adjust_zoom(self, delta):
+        line = self.text_edit.firstVisibleBlock().blockNumber() + 1
         self._zoom = max(-3, min(12, self._zoom + delta)) if delta else 0
         self._apply_reading_font()
+        self.scroll_to_line(line)
 
     def _apply_reading_font(self):
         font = QtWidgets.QApplication.font()
@@ -183,7 +248,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
     def _show_menu(self, point):
         menu = self.text_edit.createStandardContextMenu()
         menu.addSeparator()
-        menu.addAction(self._tr('reader_copy_all'), lambda: QtWidgets.QApplication.clipboard().setText(self.plain_text()))
+        menu.addAction(self._tr('reader_copy_all'), lambda: QtWidgets.QApplication.clipboard().setText(self._original if self._reading else self.plain_text()))
         menu.addAction(self._tr('reader_wrap'), self._toggle_wrap)
         menu.addAction(self._tr('reader_find'), self.search_edit.setFocus)
         for label, callback in self._reading_actions:
@@ -211,6 +276,28 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.header_widget.setVisible(visible)
 
     def set_text(self, text_value: str) -> None:
+        if self._highlighter:
+            self._original = text_value
+            if hasattr(self, 'read_button'):
+                too_large = len(text_value) > 500_000
+                self.read_button.setEnabled(not too_large)
+                if too_large:
+                    self.read_button.setText('Large text · source' if self._en else '大文本 · 原文')
+                else:
+                    self.read_button.setText(('Source' if self._en else '查看原文') if self._reading else ('Reading view' if self._en else '阅读视图'))
+            # Plain text only. Never interpret HTML or fetch a link/image.
+            self._highlighter.reading = self._reading and len(text_value) <= 500_000
+            if self._highlighter.reading:
+                lines = text_value.split('\n')
+                code = False
+                for i, line in enumerate(lines):
+                    if line.lstrip().startswith((chr(96) * 3, '~~~')):
+                        code = not code
+                    elif not code and len(line) < 8192:
+                        line = re.sub(r'!\[([^\]]*)\]\([^)]+\)', r'[Image · \1]', line)
+                        line = re.sub(r'(?<!\!)\[([^\]]+)\]\([^)]+\)', r'[\1]', line)
+                        lines[i] = '────────────' if line == '---' else line
+                text_value = '\n'.join(lines)
         self.text_edit.setPlainText(text_value or self._empty_text)
         if self._highlighter:
             self.text_edit.indent_lists()
@@ -248,6 +335,13 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self._matches = self._match_offsets(query)
         self._current_match_index = 0 if self._matches else -1
         self._apply_highlights()
+
+    def find_previous(self):
+        if not self._matches or self.search_edit.text().strip() != self._active_search:
+            self.find_text()
+        if self._matches:
+            self._current_match_index = (self._current_match_index - 1) % len(self._matches)
+            self._apply_highlights()
 
     def find_next(self) -> None:
         query = self.search_edit.text().strip()

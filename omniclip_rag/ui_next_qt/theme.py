@@ -660,12 +660,13 @@ def build_stylesheet(theme: ThemeState) -> str:
         border-color: {colors['focus']};
     }}
     QPushButton[variant='danger'] {{
-        background: {colors['danger']};
+        background: transparent;
         border-color: {colors['danger']};
-        color: #FFFFFF;
+        color: {colors['danger']};
         font-weight: 600;
     }}
     QPushButton[variant='danger']:hover {{
+        color: {colors['input_bg']};
         background: {colors['danger_dark']};
         border-color: {colors['danger_dark']};
     }}
@@ -721,6 +722,13 @@ def build_stylesheet(theme: ThemeState) -> str:
     }}
     QScrollArea > QWidget > QWidget {{
         background: transparent;
+    }}
+    QCheckBox::indicator, QRadioButton::indicator {{
+        width: {scaled(theme, 17, minimum=15)}px;
+        height: {scaled(theme, 17, minimum=15)}px;
+    }}
+    QCheckBox:focus, QRadioButton:focus {{
+        color: {colors['accent']};
     }}
     QCheckBox, QRadioButton {{
         spacing: {scaled(theme, 7, minimum=5)}px;

@@ -16,13 +16,14 @@ def sort_text_value(value: str) -> str:
         return raw
 
 
-def _page_group_key(hit) -> tuple[str, str]:
-    return (str(getattr(hit, 'title', '') or ''), str(getattr(hit, 'source_path', '') or ''))
+def _page_group_key(hit) -> tuple[str, str, str, str]:
+    return tuple(str(getattr(hit, name, '') or '') for name in (
+        'title', 'source_path', 'source_vault_path', 'source_family',
+    ))
 
 
 def sort_hits_by_page_average(hits: list[object]) -> list[object]:
-    page_stats: dict[tuple[str, str], tuple[float, int, int]] = {}
-    original_order = {getattr(hit, 'chunk_id', f'row-{index}'): index for index, hit in enumerate(hits)}
+    page_stats: dict[tuple[str, str, str, str], tuple[float, int, int]] = {}
     for index, hit in enumerate(hits):
         key = _page_group_key(hit)
         total, count, first_index = page_stats.get(key, (0.0, 0, index))
@@ -37,13 +38,8 @@ def sort_hits_by_page_average(hits: list[object]) -> list[object]:
         ),
     )
     page_order = {page_key: index for index, (page_key, _stats) in enumerate(ordered_pages)}
-    return sorted(
-        list(hits),
-        key=lambda hit: (
-            page_order.get(_page_group_key(hit), len(page_order)),
-            original_order.get(getattr(hit, 'chunk_id', ''), 0),
-        ),
-    )
+    # Stable sort preserves the original order within each page.
+    return sorted(hits, key=lambda hit: page_order[_page_group_key(hit)])
 
 
 def collect_context_sections(
@@ -65,6 +61,12 @@ def collect_context_sections(
     if current is not None:
         sections.append(current)
 
+    return label_context_sections(sections, translate=translate)
+
+
+def label_context_sections(
+    sections: list[dict[str, object]], *, translate: Callable[..., str],
+) -> list[dict[str, object]]:
     seen_counts: dict[str, int] = {}
     for section in sections:
         title = str(section.get('title') or translate('none_value'))

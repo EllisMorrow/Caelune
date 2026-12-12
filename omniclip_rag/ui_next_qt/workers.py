@@ -135,6 +135,10 @@ class _IsolatedQueryWorker(QtCore.QObject):
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def request_cancel(self) -> None:
+        # The resident loop checks this event under its own generation.
+        self._cancel_event.set()
+
     def cancel(self) -> None:
         self._cancel_event.set()
         if self._using_resident:
@@ -311,6 +315,8 @@ class _IsolatedQueryWorker(QtCore.QObject):
                 'stage_status': 'semantic_cpu_fallback',
                 'overall_percent': 10.0,
             })
+            if self._cancel_event.is_set():
+                return
             semantic_payload, semantic_crash = self._run_child(
                 self._request_payload(
                     query_mode='hybrid_no_rerank',
@@ -335,6 +341,8 @@ class _IsolatedQueryWorker(QtCore.QObject):
                 'stage_status': 'lexical_fallback',
                 'overall_percent': 10.0,
             })
+            if self._cancel_event.is_set():
+                return
             fallback_payload, fallback_crash = self._run_child(
                 self._request_payload(query_mode='lexical-only')
             )

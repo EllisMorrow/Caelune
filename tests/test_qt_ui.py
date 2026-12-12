@@ -213,6 +213,126 @@ class QtUiTests(unittest.TestCase):
         model.toggle_all_selection()
         self.assertEqual(model.selected_count(), 3)
 
+    def test_cross_vault_selection_and_sort_restore(self):
+        model = QueryResultsTableModel(lambda key: key)
+        hits = [SearchHit(score, 'Note', '', 'pages/n.md', vault, 'same-id', source_vault_path=vault)
+                for vault, score in [('A', 60), ('B', 90)]]
+        model.set_results(hits)
+        self.assertEqual(model.selected_count(), 2)
+        self.assertTrue(model.setData(model.index(0, model.COLUMN_INCLUDE), QtCore.Qt.CheckState.Unchecked, QtCore.Qt.ItemDataRole.CheckStateRole))
+        self.assertEqual(model.selected_hits(), hits[1:])
+        model.toggle_page_sort()
+        self.assertEqual(model.hits(), hits[::-1])
+        model.toggle_page_sort()
+        self.assertEqual(model.hits(), hits)
+        self.assertEqual(model.selected_hits(), hits[1:])
+
+    def test_desktop_copy_commits_final_context_once(self):
+        app = get_app()
+        paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root), vector_backend='disabled')
+        workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=build_theme('dark', 100))
+        hits = [SearchHit(85, name, '', name + '.md', name, 'id', source_vault_path=name) for name in ('A', 'B')]
+        payload = QueryTaskResult(query_text='test', copied=False, result=QueryResult(hits=hits, context_text='partial'))
+        try:
+            workspace.query_edit.setText('test')
+            with patch.object(workspace, '_selected_markdown_vaults_from_config', return_value=('A', 'B')), patch(
+                'omniclip_rag.ui_next_qt.query_workspace.MultiVaultQueryWorker',
+            ) as worker, patch('omniclip_rag.ui_next_qt.query_workspace.copy_text') as copy:
+                workspace.search_and_copy()
+                self.assertFalse(worker.call_args.kwargs['copy_result'])
+                copy.assert_not_called()
+                workspace._on_query_success(payload)
+                copy.assert_called_once_with(workspace._current_context)
+                self.assertIn('A', workspace._current_context)
+                self.assertIn('B', workspace._current_context)
+                workspace._on_query_finished()
+                workspace.search_and_copy()
+                workspace.cancel_query()
+                workspace.cancel_query()
+                worker.return_value.request_cancel.assert_called_once()
+                workspace._on_query_success(payload)
+                workspace._on_query_finished()
+                self.assertEqual(copy.call_count, 1)
+                self.assertTrue(workspace.search_button.isEnabled())
+                workspace.search_and_copy()
+                with patch('omniclip_rag.ui_next_qt.query_workspace.shutdown_resident_query_worker'):
+                    workspace.shutdown()
+                workspace._on_query_success(payload)
+                self.assertEqual(copy.call_count, 1)
+        finally:
+            workspace.deleteLater()
+            app.processEvents()
+
+    def test_reading_card_filter_and_log_controls(self):
+        from PySide6.QtTest import QTest
+        app = get_app()
+        paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root), vector_backend='disabled')
+        w = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=build_theme('dark', 120))
+        try:
+            w.results_card.setParent(None)
+            w.results_card.resize(1400, 900)
+            w.results_card.show()
+            hits = [SearchHit(85, name, '', name+'.md', '  - **body** ![pic](file:///never.png)', 'id',
+                              source_vault_path=name, preview_text='safe') for name in ('Alpha', 'Beta')]
+            w._current_query_text = 'sample'
+            w.results_model.set_results(hits)
+            w._rebuild_context_view()
+            original = w._current_context
+            w.views.mode.setCurrentIndex(2)
+            w.views.search.setText('Alpha')
+            app.processEvents()
+            self.assertTrue(w.table_view.isRowHidden(1))
+            self.assertEqual(w._current_context, original)
+            w.views.visible_button.click()
+            self.assertEqual(w.results_model.selected_hits(), hits[1:])
+            rect = w.table_view.visualRect(w.results_model.index(0, 1))
+            QTest.mouseClick(w.table_view.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=rect.center())
+            self.assertEqual(w.results_model.selected_hits(), hits)
+            w.views.mode.setCurrentIndex(0)
+            w.detail_tabs.setCurrentWidget(w.context_panel)
+            w.outline.toggle.click()
+            w.context_panel.read_button.click()
+            app.processEvents()
+            self.assertNotIn('file://', w.context_panel.plain_text())
+            self.assertEqual(len(w.outline.lines), 6)
+            w.outline.tree.setCurrentItem(w.outline.nodes[-1])
+            app.processEvents()
+            self.assertEqual(w.context_panel.text_edit.firstVisibleBlock().blockNumber()+1, w.outline.lines[-1])
+            with patch('omniclip_rag.ui_next_qt.query_workspace.copy_text') as copy:
+                w.copy_current_context()
+                copy.assert_called_once_with(original)
+            w.follow.click()
+            w.append_external_log('任务失败')
+            self.assertNotIn('任务失败', w.log_panel.plain_text())
+            w.follow.click()
+            w.log_filter.setCurrentIndex(3)
+            self.assertIn('任务失败', w.log_panel.plain_text())
+        finally:
+            w.results_card.setParent(w)
+            w.deleteLater()
+            app.processEvents()
+
+    def test_private_history_scope_and_corruption(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from omniclip_rag.ui_next_qt import local_history as history
+        with TemporaryDirectory() as tmp:
+            paths = SimpleNamespace(global_root=Path(tmp))
+            path = history.scope(paths, ('a', 'b'))
+            history.record(path, 'private')
+            self.assertFalse(path.exists())
+            history.write(path, dict(enabled=True, stars=['favorite'], items=[]))
+            history.record(path, 'test')
+            history.record(path, 'test')
+            self.assertEqual(history.read(path)['items'], ['test'])
+            self.assertFalse(history.scope(paths, ('a',)).exists())
+            path.write_text('{', encoding='utf8')
+            with self.assertRaises(ValueError):
+                history.record(path, 'private')
+            self.assertEqual(path.read_text(encoding='utf8'), '{')
+
     def test_page_blocklist_model_serializes_rules(self) -> None:
         model = PageBlocklistTableModel(lambda key, **kwargs: text('zh-CN', key, **kwargs))
         model.set_rules_from_serialized('1\t^foo$\n0\t^bar$')
@@ -231,7 +351,8 @@ class QtUiTests(unittest.TestCase):
         workspace = QueryWorkspace(config=config, paths=paths, language_code='zh-CN', theme=theme)
         try:
             self.assertTrue(workspace.search_copy_button.isHidden())
-            self.assertTrue(workspace.copy_context_button.isHidden())
+            self.assertTrue(workspace.context_panel.isAncestorOf(workspace.copy_context_button))
+            self.assertFalse(workspace.copy_context_button.isHidden())
         finally:
             workspace.deleteLater()
             app.processEvents()
@@ -628,9 +749,38 @@ class QtUiTests(unittest.TestCase):
             self.assertIn('# 笔记名：Page A', workspace.context_panel.plain_text())
             self.assertIn('共 2 个笔记', workspace.context_jump_summary_label.text())
             self.assertIn('已勾选 2/2', workspace.context_selection_label.text())
+            workspace.resize(1300, 900)
+            workspace.show()
+            workspace.detail_tabs.setCurrentWidget(workspace.context_panel)
+            app.processEvents()
+            before = workspace.results_splitter.sizes()
+            workspace.focus_reader.click()
+            app.processEvents()
+            self.assertTrue(workspace.results_splitter.widget(0).isHidden())
+            workspace.exit_focus.activated.emit()
+            app.processEvents()
+            self.assertFalse(workspace.results_splitter.widget(0).isHidden())
+            self.assertEqual(workspace.results_splitter.sizes(), before)
+            self.assertEqual(workspace.results_model.selected_count(), 2)
         finally:
             workspace.deleteLater()
             app.processEvents()
+
+    def test_context_heading_in_body_is_not_a_jump_target(self):
+        from omniclip_rag.service import OmniClipService
+        hits = [SearchHit(90, 'A', '', 'a.md', '正文\n# 笔记名：假标题\n笔记片段2：\n末尾', 'a'),
+                SearchHit(80, 'B', '', 'b.md', '第二篇', 'b')]
+        for mode in ('standard', 'ai-collab'):
+            sections = []
+            compose = OmniClipService.compose_context_pack_text
+            text = compose('问题', hits, export_mode=mode, sections=sections)
+            self.assertEqual(text, compose('问题', hits, export_mode=mode))
+            self.assertIn('假标题', text)
+            self.assertEqual([s['title'] for s in sections], ['A', 'B'])
+            lines = text.splitlines()
+            for section in sections:
+                self.assertEqual(lines[section['line'] - 1], '# 笔记名：' + section['title'])
+                self.assertEqual(section['fragment_lines'], [section['line'] + 1])
 
     def test_query_workspace_splitters_are_draggable_and_persistent_while_visible(self) -> None:
         app = get_app()
@@ -1082,6 +1232,7 @@ class QtUiTests(unittest.TestCase):
             self.assertEqual(workspace._config.rag_filter_custom_rules, 'custom-rule')
             workspace.ui_scale_spin.setValue(120)
             workspace.ui_theme_combo.setCurrentText(workspace._ui_theme_label('dark'))
+            workspace.model_edit.setText('uncommitted-model')
             workspace.ui_tooltips_check.setChecked(False)
             workspace._apply_ui_preferences()
             self.assertEqual(seen_preferences[-1], ('dark', 120))
@@ -1093,6 +1244,8 @@ class QtUiTests(unittest.TestCase):
             self.assertFalse(loaded.rag_filter_core_enabled)
             self.assertTrue(loaded.rag_filter_extended_enabled)
             self.assertEqual(loaded.rag_filter_custom_rules, 'custom-rule')
+            self.assertEqual(workspace.model_edit.text(), 'uncommitted-model')
+            self.assertNotEqual(loaded.vector_model, 'uncommitted-model')
             self.assertEqual(loaded.ui_theme, 'dark')
             self.assertEqual(loaded.ui_scale_percent, 120)
             self.assertFalse(loaded.ui_tooltips_enabled)
@@ -1115,6 +1268,29 @@ class QtUiTests(unittest.TestCase):
             self.assertEqual(window.minimumSize(), QtCore.QSize(1320, 860))
             window.show()
             app.processEvents()
+            from PySide6.QtTest import QTest
+            w = window.query_workspace
+            window.main_tabs.setCurrentWidget(w.results_card)
+            w.focus_reader.click()
+            app.processEvents()
+            QTest.keyClick(w.preview_panel.text_edit, QtCore.Qt.Key.Key_Escape)
+            self.assertFalse(w.focus_reader.isChecked())
+            QTest.keyClick(w.preview_panel.text_edit, QtCore.Qt.Key.Key_K, QtCore.Qt.KeyboardModifier.ControlModifier)
+            self.assertIs(window.main_tabs.currentWidget(), w)
+            with patch.object(w, '_start_query') as search:
+                QTest.keyClick(w.query_edit, QtCore.Qt.Key.Key_Return, QtCore.Qt.KeyboardModifier.ControlModifier)
+                search.assert_called_once_with(copy_result=True)
+            w.views.mode.setCurrentIndex(2)
+            w.context_panel._adjust_zoom(1)
+            window.layout_controls.save()
+            w.views.mode.setCurrentIndex(0)
+            w.context_panel._adjust_zoom(0)
+            window.layout_controls.load()
+            self.assertEqual(w.views.mode.currentIndex(), 2)
+            self.assertEqual(w.context_panel._zoom, 1)
+            window.layout_controls.reset()
+            self.assertEqual(w.views.mode.currentIndex(), 0)
+            self.assertEqual(w.context_panel._zoom, 0)
             window.query_workspace.query_splitter.setSizes([260, 700])
             window.query_workspace.results_splitter.setSizes([320, 380])
             window.query_workspace._toggle_search_controls_collapsed()
@@ -1152,6 +1328,30 @@ class QtUiTests(unittest.TestCase):
         with self.assertRaises(BuildCancelledError):
             estimate_storage_for_vault(config, paths, on_progress=on_progress, cancel_event=cancel_event)
         self.assertIn('preflight', seen_stages)
+
+    def test_clear_task_freezes_confirmed_targets(self):
+        from unittest.mock import Mock
+        app = get_app()
+        paths = ensure_data_paths(str(TEST_ROOT), str(SAMPLE_ROOT))
+        config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root))
+        w = ConfigWorkspace(config=config, paths=paths, language_code='zh-CN', theme=build_theme('light', 100))
+        try:
+            w.clear_exports_check.setChecked(True)
+            with patch.object(QtWidgets.QMessageBox, 'question', return_value=QtWidgets.QMessageBox.StandardButton.Yes), patch.object(
+                    w, '_start_service_task') as start:
+                w._run_clear()
+            runner = start.call_args.args[1]
+            w.clear_index_check.setChecked(True)
+            service = Mock(paths=paths)
+            runner(service, None, None, None)
+            service.clear_data.assert_called_once_with(clear_index=False, clear_logs=False, clear_cache=False, clear_exports=True)
+            other = Mock()
+            with self.assertRaises(RuntimeError):
+                runner(other, None, None, None)
+            other.clear_data.assert_not_called()
+        finally:
+            w.deleteLater()
+            app.processEvents()
 
     def test_task_success_callback_runs_after_busy_is_cleared(self) -> None:
         app = get_app()

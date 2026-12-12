@@ -50,7 +50,7 @@ class UiI18nTests(unittest.TestCase):
         self.assertEqual(text('zh-CN', 'main_tab_results'), '结果与详情')
         self.assertEqual(text('zh-CN', 'main_tab_activity_log'), '活动日志')
         self.assertEqual(text('en', 'main_tab_config'), 'Config')
-        self.assertEqual(text('zh-CN', 'left_tab_ui'), 'UI')
+        self.assertEqual(text('zh-CN', 'left_tab_ui'), '外观与阅读')
         self.assertEqual(text('zh-CN', 'page_sort_button'), '页面排序')
         self.assertEqual(text('en', 'page_sort_restore_button'), 'Restore Order')
         self.assertEqual(text('en', 'ui_theme_dark'), 'Dark mode')

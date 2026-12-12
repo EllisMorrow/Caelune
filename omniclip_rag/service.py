@@ -2070,7 +2070,12 @@ class OmniClipService:
         return selected[:limit], insights
 
     @staticmethod
-    def compose_context_pack_text(query_text: str, hits: list[SearchHit], *, export_mode: str = 'standard', language: str = 'zh-CN') -> str:
+    def compose_context_pack_text(
+        query_text: str, hits: list[SearchHit], *, export_mode: str = 'standard',
+        language: str = 'zh-CN', sections: list[dict[str, object]] | None = None,
+    ) -> str:
+        if sections is not None:
+            sections.clear()
         resolved_language = _resolve_context_language(language, query_text, hits)
         lines = ['# RAG结果']
         if query_text.strip():
@@ -2087,12 +2092,31 @@ class OmniClipService:
             key = (hit.title, hit.source_path)
             grouped.setdefault(key, []).append(hit)
 
+        # Record real boundaries while assembling. Body text can contain identical headings.
+        next_line = 1
+        measured = 0
+
+        def mark_line() -> int:
+            nonlocal next_line, measured
+            for part in lines[measured:]:
+                next_line += 1 + part.replace('\r\n', '\n').replace('\r', '\n').count('\n') + part.count('\u2029')
+            measured = len(lines)
+            return next_line
+
         total_groups = len(grouped)
         for page_index, ((title, _source_path), page_hits) in enumerate(grouped.items()):
-            lines.extend(['', f'# 笔记名：{title}'])
+            lines.append('')
             deduped_fragments = _collect_context_fragments(page_hits)
+            if sections is not None:
+                markers: list[int] = []
+                sections.append({'title': title, 'line': mark_line(), 'fragments': len(deduped_fragments),
+                                 'fragment_lines': markers, 'source_path': _source_path,
+                                 'vault': ' · '.join(dict.fromkeys(getattr(h, 'source_vault_path', '') or '' for h in page_hits))})
+            lines.append(f'# 笔记名：{title}')
 
             for fragment_index, fragment in enumerate(deduped_fragments, start=1):
+                if sections is not None:
+                    markers.append(mark_line())
                 lines.append(f'笔记片段{fragment_index}：')
                 lines.append(fragment)
                 lines.append('')

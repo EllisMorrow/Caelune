@@ -179,7 +179,14 @@ def execute_query_request(
     )
     copy_result = bool(request.get('copy_result'))
     query_mode = str(request.get('query_mode') or 'hybrid').strip() or 'hybrid'
-    selected_vaults = _selected_vaults(config)
+    # MD selection controls only Markdown. The extensions page owns a
+    # separate registry and indexes in the active workspace.
+    md_vaults = _selected_vaults(config) if 'markdown' in allowed_families else []
+    selected_vaults = list(md_vaults)
+    owner = normalize_vault_path(config.vault_path)
+    extensions = tuple(f for f in allowed_families if f in ('pdf', 'tika'))
+    if extensions and owner and owner.lower() not in {v.lower() for v in selected_vaults}:
+        selected_vaults.append(owner)
     if not selected_vaults:
         raise RuntimeError('No markdown vault is enabled for querying.')
 
@@ -194,10 +201,13 @@ def execute_query_request(
     single_result: QueryResult | None = None
     try:
         for index, vault_path in enumerate(selected_vaults, start=1):
+            families = ('markdown',) if vault_path in md_vaults else ()
+            if vault_path.lower() == owner.lower():
+                families += extensions
             vault_config = replace(
                 config,
                 vault_path=vault_path,
-                md_selected_vault_paths=list(selected_vaults),
+                md_selected_vault_paths=list(md_vaults),
             )
             paths = ensure_data_paths(getattr(vault_config, 'data_root', None), vault_path)
             service = OmniClipService(vault_config, paths)
@@ -213,8 +223,8 @@ def execute_query_request(
                     for item in snapshot.get('query_available_families', ())
                     if str(item).strip()
                 }
-                requested = {item for item in allowed_families if item}
-                if not (available & requested):
+                # Let the broker explain disabled/missing extension indexes.
+                if families == ('markdown',) and 'markdown' not in available:
                     if on_progress is not None:
                         on_progress({
                             'stage_status': 'skip_unavailable',
@@ -233,6 +243,7 @@ def execute_query_request(
                     progress['overall_percent'] = (
                         (index - 1) + max(0.0, min(inner_percent, 100.0)) / 100.0
                     ) / max(total, 1) * 100.0
+                    progress.update(vault_index=index, vault_total=total)
                     progress['vault_path'] = vault_path
                     progress.setdefault('current_path', vault_path)
                     progress.setdefault('stage_status', 'query_vault')
@@ -242,7 +253,7 @@ def execute_query_request(
                     query_text,
                     copy_result=copy_result,
                     score_threshold=score_threshold,
-                    allowed_families=allowed_families,
+                    allowed_families=families,
                     on_progress=emit_inner,
                     query_mode=query_mode,
                 )
@@ -258,7 +269,8 @@ def execute_query_request(
                 if insights is not None:
                     warnings = tuple(getattr(insights, 'runtime_warnings', ()) or ())
                     runtime_warnings.extend(warnings)
-                    scoped_warnings.extend((vault_path, warning) for warning in warnings)
+                    scoped_warnings.extend((vault_path, warning) for warning in warnings
+                                           if not warning.startswith(('pdf_', 'tika_')))
                     for requirement in tuple(getattr(insights, 'runtime_requirements', ()) or ()):
                         if not isinstance(requirement, dict):
                             continue

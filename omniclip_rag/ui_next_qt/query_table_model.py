@@ -1,8 +1,20 @@
 from __future__ import annotations
 
+import json
+
 from PySide6 import QtCore
 
 from ..ui_shared.query_helpers import sort_hits_by_page_average, sort_text_value
+
+
+def result_key(hit) -> str:
+    """Preserve the source ID while scoping desktop selections to a vault and file."""
+    chunk = getattr(hit, 'chunk_id', '')
+    vault = getattr(hit, 'source_vault_path', '')
+    if not chunk or not vault:
+        return chunk
+    return json.dumps([vault, getattr(hit, 'source_family', ''), getattr(hit, 'source_path', ''), chunk],
+                      ensure_ascii=False, default=str)
 
 
 class QueryResultsTableModel(QtCore.QAbstractTableModel):
@@ -62,7 +74,7 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
         hit = self._hits[index.row()]
         column = index.column()
         if role == QtCore.Qt.ItemDataRole.CheckStateRole and column == self.COLUMN_INCLUDE:
-            return QtCore.Qt.CheckState.Checked if getattr(hit, 'chunk_id', '') in self._selected_chunk_ids else QtCore.Qt.CheckState.Unchecked
+            return QtCore.Qt.CheckState.Checked if result_key(hit) in self._selected_chunk_ids else QtCore.Qt.CheckState.Unchecked
         if role == QtCore.Qt.ItemDataRole.DisplayRole:
             if column == self.COLUMN_INDEX:
                 return str(index.row() + 1)
@@ -104,7 +116,7 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
         row = index.row()
         if not (0 <= row < len(self._hits)):
             return False
-        chunk_id = getattr(self._hits[row], 'chunk_id', '')
+        chunk_id = result_key(self._hits[row])
         if not chunk_id:
             return False
         if value == QtCore.Qt.CheckState.Checked:
@@ -121,7 +133,7 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
     def set_results(self, hits: list[object]) -> None:
         self.beginResetModel()
         self._hits = list(hits)
-        self._selected_chunk_ids = {getattr(hit, 'chunk_id', '') for hit in self._hits if getattr(hit, 'chunk_id', '')}
+        self._selected_chunk_ids = {result_key(hit) for hit in self._hits if result_key(hit)}
         self._sort_column = None
         self._sort_reverse = False
         self._page_sort_active = False
@@ -147,16 +159,20 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
         if not chunk_id:
             return None
         for index, hit in enumerate(self._hits):
-            if getattr(hit, 'chunk_id', None) == chunk_id:
+            if result_key(hit) == chunk_id or getattr(hit, 'chunk_id', None) == chunk_id:
                 return index
         return None
 
     def selected_hits(self) -> list[object]:
-        return [hit for hit in self._hits if getattr(hit, 'chunk_id', '') in self._selected_chunk_ids]
+        return [hit for hit in self._hits if result_key(hit) in self._selected_chunk_ids]
 
     def set_selected_chunk_ids(self, chunk_ids: set[str] | list[str]) -> None:
         normalized = {str(item).strip() for item in chunk_ids if str(item).strip()}
-        self._selected_chunk_ids = normalized
+        # Older in-memory snapshots contain unscoped IDs.
+        self._selected_chunk_ids = {
+            result_key(hit) for hit in self._hits
+            if result_key(hit) in normalized or getattr(hit, 'chunk_id', '') in normalized
+        }
         if self._hits:
             top_left = self.index(0, self.COLUMN_INCLUDE)
             bottom_right = self.index(len(self._hits) - 1, self.COLUMN_INCLUDE)
@@ -164,20 +180,20 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
         self.selectionChanged.emit()
 
     def selected_count(self) -> int:
-        current_ids = {getattr(hit, 'chunk_id', '') for hit in self._hits if getattr(hit, 'chunk_id', '')}
+        current_ids = {result_key(hit) for hit in self._hits if result_key(hit)}
         return len(current_ids & self._selected_chunk_ids)
 
     def total_count(self) -> int:
         return len(self._hits)
 
     def are_all_selected(self) -> bool:
-        current_ids = {getattr(hit, 'chunk_id', '') for hit in self._hits if getattr(hit, 'chunk_id', '')}
+        current_ids = {result_key(hit) for hit in self._hits if result_key(hit)}
         return bool(current_ids) and current_ids <= self._selected_chunk_ids
 
     def toggle_all_selection(self) -> None:
         if not self._hits:
             return
-        current_ids = {getattr(hit, 'chunk_id', '') for hit in self._hits if getattr(hit, 'chunk_id', '')}
+        current_ids = {result_key(hit) for hit in self._hits if result_key(hit)}
         if current_ids and current_ids <= self._selected_chunk_ids:
             self._selected_chunk_ids.difference_update(current_ids)
         else:
@@ -200,7 +216,7 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
             self._restore_sort_column = None
             self._restore_sort_reverse = False
         else:
-            self._restore_order = [getattr(hit, 'chunk_id', '') for hit in self._hits]
+            self._restore_order = [result_key(hit) for hit in self._hits]
             self._restore_sort_column = self._sort_column
             self._restore_sort_reverse = self._sort_reverse
             self._page_sort_active = True
@@ -246,7 +262,7 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
         fallback = len(order)
         self._hits.sort(
             key=lambda hit: (
-                order.get(getattr(hit, 'chunk_id', ''), fallback),
+                order.get(result_key(hit), fallback),
                 sort_text_value(getattr(hit, 'title', '')),
                 sort_text_value(getattr(hit, 'anchor', '')),
             )
@@ -254,7 +270,7 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
 
     def _sort_value(self, hit, column: int):
         if column == self.COLUMN_INCLUDE:
-            return (1 if getattr(hit, 'chunk_id', '') in self._selected_chunk_ids else 0, sort_text_value(getattr(hit, 'title', '')))
+            return (1 if result_key(hit) in self._selected_chunk_ids else 0, sort_text_value(getattr(hit, 'title', '')))
         if column == self.COLUMN_SCORE:
             return float(getattr(hit, 'score', 0.0) or 0.0)
         if column == self.COLUMN_TITLE:

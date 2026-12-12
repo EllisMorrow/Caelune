@@ -485,6 +485,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         recovery_reason_text: str = '',
     ) -> None:
         super().__init__(parent)
+        self._initial_preferences_base = replace(config)
         self._config = config
         self._paths = paths
         self._language_code = language_code
@@ -629,6 +630,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
         help_button.setProperty('variant', 'secondary')
         help_button.setToolTip(self._tip('help_updates'))
         help_button.clicked.connect(self._open_help_and_updates)
+        if not self._recovery_mode:
+            from .update_check import UpdateCheck
+            self.release_check = UpdateCheck(self._language_code.startswith('en'), self)
+            header_layout.addWidget(self.release_check.badge, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         header_layout.addWidget(help_button, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         self.sub_tabs = QtWidgets.QTabWidget(self)
         self.sub_tabs.setObjectName('ConfigTabs')
@@ -1439,6 +1444,15 @@ class ConfigWorkspace(QtWidgets.QWidget):
         advanced_layout.addWidget(self.force_check)
         advanced_layout.addWidget(self.polling_check)
         layout.addWidget(self.advanced_widget)
+        self.save_state = QtWidgets.QLabel(card)
+        self.save_state.setProperty('role', 'muted')
+        layout.addWidget(self.save_state)
+        for control in (self.model_edit, self.interval_edit):
+            control.textEdited.connect(self._mark_settings_changed)
+        for control in (self.backend_combo, self.runtime_combo, self.device_combo, self.build_profile_combo, self.watch_peak_combo):
+            control.activated.connect(self._mark_settings_changed)
+        for control in (self.local_only_check, self.force_check, self.polling_check):
+            control.clicked.connect(self._mark_settings_changed)
         refresh_button = QtWidgets.QPushButton(self._tr('refresh_button'), card)
         self._set_button_variant(refresh_button, 'secondary')
         refresh_button.clicked.connect(self._run_refresh)
@@ -1495,6 +1509,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._set_button_variant(apply_button, 'primary')
         apply_button.clicked.connect(self._apply_ui_preferences)
         layout.addWidget(apply_button, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
+        self.reset_layout = QtWidgets.QPushButton('Reset layout' if self._language_code.startswith('en') else '重置界面布局', card)
+        layout.addWidget(self.reset_layout, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
+        if not self._recovery_mode:
+            layout.addWidget(self.release_check)
     def _build_retrieval_page(self, parent: QtWidgets.QWidget) -> None:
         card, layout = self._make_card()
         self._insert_card(parent, 0, card)
@@ -2254,6 +2272,12 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self._update_recovery_notice()
         self._emit_query_block_state()
     def _set_chip_style(self, widget: QtWidgets.QLabel, *, ok: bool = False, warn: bool = False) -> None:
+        widget.setProperty('ready', ok)
+        if not getattr(self, '_guide_manually_toggled', False) and hasattr(self, 'runtime_chip'):
+            ready = all(chip.property('ready') for chip in (self.vault_chip, self.model_chip, self.index_chip, self.runtime_chip))
+            if ready and not self.quick_steps_widget.isHidden():
+                self.quick_steps_widget.hide()
+                self.quick_start_button.setText(self._tr('quick_start_show'))
         colors = self._theme.colors
         if ok:
             bg = colors['chip_ok_bg']
@@ -4518,7 +4542,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.statusMessageChanged.emit(self._tr('extensions_task_started', action=self._tr('extensions_row_rebuild'), pipeline=self._extension_pipeline_label(pipeline)))
 
     def _run_extension_source_delete(self, pipeline: str, source_path: str) -> None:
-        answer = QtWidgets.QMessageBox.question(self, self._tr('extensions_source_delete_confirm_title'), self._tr('extensions_source_delete_confirm_body'))
+        answer = QtWidgets.QMessageBox.question(self, self._tr('extensions_source_delete_confirm_title'), f"{pipeline.upper()} · {source_path}\n{self._tr('extensions_source_delete_confirm_body')}",
+                                                defaultButton=QtWidgets.QMessageBox.StandardButton.No)
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
         try:
@@ -6462,7 +6487,9 @@ class ConfigWorkspace(QtWidgets.QWidget):
         else:
             self.watch_button.setToolTip(self._tr('watch_start_blocked_missing_body'))
     def _apply_config_to_controls(self, config: AppConfig, paths, *, activate: bool = True) -> None:
+        self.save_state.clear()
         if activate:
+            self._initial_preferences_base = replace(config)
             self._config = config
             self._paths = paths
         self._device_runtime_prompt_suppressed = True
@@ -6587,7 +6614,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.quick_steps_widget.setVisible(expanded)
         self.quick_start_button.setText(self._tr('quick_start_hide') if expanded else self._tr('quick_start_show'))
     def _toggle_quick_start(self) -> None:
-        self._config.ui_quick_start_expanded = not bool(getattr(self._config, 'ui_quick_start_expanded', True))
+        self._guide_manually_toggled = True
+        self._config.ui_quick_start_expanded = self.quick_steps_widget.isHidden()
         self._refresh_quick_start_visibility()
     def _refresh_advanced_visibility(self) -> None:
         expanded = bool(getattr(self, '_show_advanced', True))
@@ -6982,12 +7010,17 @@ class ConfigWorkspace(QtWidgets.QWidget):
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, self._tr('data_root_switch_confirm_title'), str(exc))
             return
+    def _mark_settings_changed(self):
+        self.save_state.setText('Unsaved · changing the model may require reindexing' if self._language_code.startswith('en')
+                                else '尚未保存 · 更换模型后可能需要重新建库')
+
     def _save_only(self) -> None:
         try:
             pending_switch = self._has_pending_data_root_switch()
             config, paths = self._collect_config(False, use_data_root_input=False)
             save_config(config, paths)
         except Exception as exc:
+            self._append_log(f"{self._tr('save_failed_title')} · {exc}")
             QtWidgets.QMessageBox.critical(self, self._tr('save_failed_title'), str(exc))
             return
         if pending_switch:
@@ -6998,6 +7031,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._append_log(self._tr('log_saved_config', path=paths.config_file))
         self._refresh_status_summary(self._status_snapshot)
     def _load_config_from_current_dir(self) -> None:
+        if self.save_state.text() and QtWidgets.QMessageBox.question(
+            self, self._tr('load_config'), 'Discard unsaved edits?' if self._language_code.startswith('en') else '载入将覆盖未保存的设置，继续吗？',
+            defaultButton=QtWidgets.QMessageBox.StandardButton.No,
+        ) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
         active_vault = self.vault_edit.text().strip() or None
         selected_root = self._selected_data_root()
         try:
@@ -7128,7 +7166,12 @@ class ConfigWorkspace(QtWidgets.QWidget):
         if not self._guard_pending_data_root_switch(title_key='save_failed_title'):
             return
         try:
-            config, paths = self._collect_config(False)
+            # Applying appearance must not commit unrelated form drafts.
+            paths = self._paths
+            config = load_config(paths) if paths.config_file.exists() else replace(self._initial_preferences_base)
+            if config is None or Path(config.data_root).resolve() != paths.global_root.resolve():
+                raise ValueError(self._tr('save_failed_title'))
+            config.ui_font_family = str(self.ui_font_combo.currentData() or '')
             config.ui_theme = self._ui_theme_code(self.ui_theme_combo.currentText())
             config.ui_scale_percent = self.ui_scale_spin.value()
             config.ui_tooltips_enabled = self.ui_tooltips_check.isChecked()
@@ -7136,11 +7179,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, self._tr('save_failed_title'), str(exc))
             return
-        self._apply_config_to_controls(config, paths)
+        for field in ('ui_font_family', 'ui_theme', 'ui_scale_percent', 'ui_tooltips_enabled'):
+            setattr(self._config, field, getattr(config, field))
         self.uiPreferencesChanged.emit(config.ui_theme, config.ui_scale_percent, config.ui_font_family)
         self.tooltipPreferencesChanged.emit(bool(getattr(config, 'ui_tooltips_enabled', True)))
         self.statusMessageChanged.emit(self._tr('status_saved', path=paths.config_file))
         self._append_log(self._tr('log_saved_config', path=paths.config_file))
+
     def _is_model_ready(self) -> bool:
         try:
             config, paths = self._collect_config(False)
@@ -8264,14 +8309,29 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _run_refresh(self) -> None:
         self._start_service_task('refresh_button', lambda service, emit, pause, cancel: service.status_snapshot(), self._after_status, require_vault=False)
     def _run_clear(self) -> None:
-        if not any((self.clear_index_check.isChecked(), self.clear_logs_check.isChecked(), self.clear_cache_check.isChecked(), self.clear_exports_check.isChecked())):
+        controls = {'clear_index': self.clear_index_check, 'clear_logs': self.clear_logs_check,
+                    'clear_cache': self.clear_cache_check, 'clear_exports': self.clear_exports_check}
+        selected = {name: widget.isChecked() for name, widget in controls.items()}
+        if not any(selected.values()):
             QtWidgets.QMessageBox.information(self, self._tr('clear_pick_title'), self._tr('clear_pick_body'))
             return
-        answer = QtWidgets.QMessageBox.question(self, self._tr('clear_confirm_title'), self._tr('clear_confirm_body'))
+        scope = self._paths.root
+        lines = [str(scope)] + ['• ' + controls[name].text() for name, enabled in selected.items() if enabled]
+        en = self._language_code.startswith('en')
+        if selected['clear_index']:
+            lines.append('Index rebuild required.' if en else '清理索引后需要重新建库。')
+        if selected['clear_cache']:
+            lines.append('Models may need downloading again.' if en else '清理缓存后可能需要重新下载模型。')
+        lines.append(self._tr('clear_confirm_body'))
+        answer = QtWidgets.QMessageBox.question(self, self._tr('clear_confirm_title'), '\n'.join(lines),
+                                               defaultButton=QtWidgets.QMessageBox.StandardButton.No)
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
+
         def runner(service, emit, pause, cancel):
-            service.clear_data(clear_index=self.clear_index_check.isChecked(), clear_logs=self.clear_logs_check.isChecked(), clear_cache=self.clear_cache_check.isChecked(), clear_exports=self.clear_exports_check.isChecked())
+            if service.paths.root != scope:
+                raise RuntimeError('Workspace changed' if en else '工作区已变化，已中止清理')
+            service.clear_data(**selected)
             return service.status_snapshot()
         self._start_service_task('clear_button', runner, self._after_clear, require_vault=True)
     def _refresh_markdown_watch_state(self) -> None:

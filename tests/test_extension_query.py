@@ -108,6 +108,45 @@ class ExtensionQueryBrokerTests(unittest.TestCase):
         self.assertTrue(result.hits)
         self.assertTrue(all(hit.source_family == 'pdf' for hit in result.hits))
 
+    def test_two_markdown_vaults_use_one_extension_registry(self):
+        from omniclip_rag.query_subprocess import config_to_payload, execute_query_request
+
+        vaults = [TEST_ROOT / name for name in ('phone', 'primary')]
+        for vault in vaults:
+            vault.mkdir(parents=True, exist_ok=True)
+            (vault / 'note.md').write_text(f'- shared token {vault.name}\n', encoding='utf8')
+            paths = ensure_data_paths(str(TEST_ROOT / 'data'), str(vault))
+            config = AppConfig(vault_path=str(vault), data_root=str(paths.global_root),
+                               md_selected_vault_paths=list(map(str, vaults)), vault_paths=list(map(str, vaults)),
+                               vector_backend='disabled', reranker_enabled=False)
+            service = OmniClipService(config, paths)
+            try:
+                service.rebuild_index()
+            finally:
+                service.close()
+        registry = ExtensionRegistry()
+        state = registry.load(paths)
+        state.pdf_config.enabled = state.tika_config.enabled = True
+        state.snapshot.pdf.index_state = state.snapshot.tika.index_state = ExtensionIndexState.READY
+        registry.save(paths, state)
+        try:
+            with patch('omniclip_rag.extensions.service.PdfExtensionService') as pdf, patch(
+                    'omniclip_rag.extensions.service.TikaExtensionService') as tika:
+                for mock, family in [(pdf, 'pdf'), (tika, 'tika')]:
+                    mock.return_value.query_hits.return_value = [
+                        SearchHit(90, family, '', family, 'shared token ' + family, family, source_family=family)]
+                result, _ = execute_query_request(dict(config=config_to_payload(config), query_text='shared token',
+                    allowed_families=['markdown', 'pdf', 'tika'], query_mode='lexical-only'))
+                for mock in (pdf, tika):
+                    mock.assert_called_once()
+                    self.assertEqual(mock.call_args.args[1].root, paths.root)
+                    mock.return_value.query_hits.assert_called_once()
+            self.assertEqual({h.source_family for h in result.hits}, {'markdown', 'pdf', 'tika'})
+            self.assertEqual({h.source_vault_path for h in result.hits if h.source_family == 'markdown'}, set(map(str, vaults)))
+            self.assertFalse({'pdf_extension_disabled', 'tika_extension_disabled'} & set(result.insights.runtime_warnings))
+        finally:
+            shutdown_logging()
+
     def test_service_query_isolates_extension_init_lock_and_returns_markdown_hits(self) -> None:
         vault = TEST_ROOT / 'vault_init_lock'
         vault.mkdir(parents=True, exist_ok=True)

@@ -487,6 +487,41 @@ class MultiVaultQueryWorkerTests(unittest.TestCase):
         )
         self.assertEqual(run_child.call_args_list[2].args[0]['query_mode'], 'lexical-only')
 
+    def test_extension_scope_uses_active_workspace_once(self):
+        a, b = (str(Path(name).resolve()) for name in ('a', 'b'))
+        for active, selected, kinds, expected in [
+            (a, [b, a], ['markdown', 'pdf', 'tika'], [(b, ('markdown',)), (a, ('markdown', 'pdf', 'tika'))]),
+            (b, [a, b], ['pdf', 'tika'], [(b, ('pdf', 'tika'))]),
+            (a, [b], ['markdown', 'pdf'], [(b, ('markdown',)), (a, ('pdf',))]),
+        ]:
+            config = AppConfig(vault_path=active, data_root=str(Path('data-root').resolve()), md_selected_vault_paths=selected)
+            calls = []
+
+            class Service:
+                reranker = None
+
+                def __init__(self, cfg, paths):
+                    self.path = cfg.vault_path
+
+                def status_snapshot(self):
+                    return {'query_available_families': ['markdown']}
+
+                def query(self, text, *, allowed_families, **kwargs):
+                    calls.append((self.path, allowed_families))
+                    warnings = ('pdf_extension_disabled',) if 'pdf' in allowed_families else ()
+                    return QueryResult(hits=[], context_text='', insights=QueryInsights(runtime_warnings=warnings))
+
+                def close(self, **kwargs):
+                    pass
+
+            with patch('omniclip_rag.query_subprocess.ensure_data_paths'), patch(
+                    'omniclip_rag.query_subprocess.OmniClipService', Service):
+                result, _ = execute_query_request(dict(config=config_to_payload(config),
+                    query_text='test', allowed_families=kinds), release_process_resources=False)
+            self.assertEqual(calls, expected)
+            self.assertEqual(result.insights.runtime_warnings, ('pdf_extension_disabled',))
+            self.assertFalse(result.insights.scoped_warnings)
+
     def test_multi_vault_query_worker_keeps_models_until_process_exit(self) -> None:
         vaults = [str(Path('vault-a').resolve()), str(Path('vault-b').resolve())]
         config = AppConfig(

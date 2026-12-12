@@ -7,12 +7,12 @@
     "url": "https://github.com/EllisMorrow/Caelune",
     "source": "github"
   },
-  "version": "0.5.17",
+  "version": "0.6.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/EllisMorrow/Caelune/releases/download/v0.5.17/caelune-mcp-win-x64-v0.5.17.mcpb",
-      "fileSha256": "2d3d9d054587ed82b9678bfa95c3e2eabcd9ca6d77a9f2849a4c60706c4849fa",
+      "identifier": "https://github.com/EllisMorrow/Caelune/releases/download/v0.6.0/caelune-mcp-win-x64-v0.6.0.mcpb",
+      "fileSha256": "c00ea9694889f2a7bc6b786abc1cd35efd31213abab29c50f480e7d9057f0fe0",
       "transport": {
         "type": "stdio"
       }

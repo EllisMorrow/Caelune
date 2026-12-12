@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## V0.6.0 - 2026-12-12
+
+- Add optional local history, result cards, filters, a reading outline and focus mode.
+- Separate Markdown vault warnings from independently configured PDF and Tika sources.
+- Add opt-in daily GitHub release checks, a manual check and a version manifest.
+- Refresh the English and Chinese interface previews using fictional notes.
+
+- 新增可选本地历史、结果卡片、筛选、阅读目录与专注模式。
+- 修正多库查询时 PDF 和 Tika 扩展状态的误提示。
+- 增加默认关闭的每日更新检查、手动检查和版本清单，使用虚构笔记更新中英文界面预览。
+
 ## V0.5.17 - 2026-12-12
 
 - Show note titles first, search the context picker and reopen completed results from the query page.

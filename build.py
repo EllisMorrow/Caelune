@@ -420,6 +420,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def write_update_manifest() -> None:
+    (DIST_ROOT / 'latest.json').write_text(json.dumps({'version': APP_VERSION}) + '\n', encoding='utf-8')
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     _prepare_import_path()
@@ -433,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.skip_audit:
             _audit_bundle(target)
         _build_release_zip(target)
+    write_update_manifest()
     _summarize()
     return 0
 

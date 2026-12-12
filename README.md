@@ -44,7 +44,7 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 | Diagnose a problem safely | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
 ## Interface preview
-
+These v0.6.0 previews use fictional notes. Search from the console, then filter matches and inspect a passage before copying context.
 The Query Console keeps input, scope, retrieval settings, and live query state together. Results and Details uses a separate page for source-labelled hits, snippet review, full-context selection, and page filtering.
 
 <div align="center">
@@ -80,7 +80,7 @@ Open the [latest release](https://github.com/EllisMorrow/Caelune/releases/latest
 
 ## Highlights
 
-In v0.5.17, result titles come first. Filter the note picker by typing part of a title. Wrapped list items keep their indentation, and activity diagnostics show retrieval stages by vault.
+The v0.6.0 desktop build adds optional local query history, table and card views, a reading outline and optional release checks. The download badge tracks the latest published release.
 
 - **Local-first storage** — indexes, configuration, models, logs, and Runtime payloads stay under the active local data root.
 - **Markdown and Logseq awareness** — understands Markdown content plus common Logseq properties, block references, and embeds.
@@ -98,7 +98,9 @@ In v0.5.17, result titles come first. Filter the note picker by typing part of a
 Caelune is local-first, not a promise that every possible workflow is permanently offline.
 
 - Source files are read for indexing; normal build and source-removal operations do not delete or rewrite the original notes or documents.
-- Network access is needed only for user-initiated downloads such as Runtime components, models, Java, or Tika.
+- Downloads of Runtime components, models, Java or Tika use the network.
+- **Update checks are off by default.** Under **Config → Appearance & reading**, check manually or enable a background check about 30 seconds after startup and at most once per 24 hours while running. A small link in Config opens [GitHub Releases](https://github.com/EllisMorrow/Caelune/releases/latest) for manual download. No automatic installation.
+- Automatic checks request only the latest release’s `latest.json` from GitHub. Manual checks and fallback when the asset is missing use GitHub’s latest release API. No notes, queries, paths or unique device IDs are sent. GitHub and its download infrastructure receive normal network metadata such as IP address, request time and a generic client name. The asset download count can indicate check volume, including repeat or automated downloads. It cannot measure unique users.
 - Retrieved text leaves the app only when you copy it, export it, or explicitly let an MCP client request it.
 - Third-party AI clients and anything you paste into them remain subject to their own privacy policies.
 

@@ -45,6 +45,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setMinimumSize(1320, 860)
 
         self._build_shell()
+        if self.query_workspace is not None:
+            from .layout_controls import LayoutControls
+            self.layout_controls = LayoutControls(self)
         self._refresh_header_collapsed()
         self._on_runtime_config_changed(self._config, self._paths)
         QtCore.QTimer.singleShot(0, self._restore_window_state)
@@ -449,6 +452,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_status_bar()
 
     def _replace_window_for_language(self, language_code: str) -> None:
+        if self.query_workspace is not None:
+            self.layout_controls.save()
         snapshot = self._snapshot_window_state()
         config, paths = self._build_replacement_runtime(language_code)
         self._config = config
@@ -528,6 +533,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._config.query_score_threshold = float(self.query_workspace.threshold_edit.text().strip() or self._config.query_score_threshold)
             except Exception:
                 pass
+            self.layout_controls.save()
             self._config.qt_window_geometry = self._encode_state(bytes(self.saveGeometry()))
             self._config.qt_query_splitter_state = self._encode_state(self.query_workspace.query_splitter_state())
             self._config.qt_results_splitter_state = self._encode_state(self.query_workspace.results_splitter_state())
