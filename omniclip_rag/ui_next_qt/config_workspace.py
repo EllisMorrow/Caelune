@@ -47,7 +47,7 @@ from ..ui_i18n import data_root_probe_summary_text, data_root_reason_text, text,
 from ..ui_shared import merge_page_filter_defaults
 from ..vector_index import build_runtime_install_command, cached_acceleration_snapshot, detect_acceleration, get_local_model_dir, hf_repo_cache_dir, inspect_runtime_environment, is_local_model_ready, model_download_guidance_context, release_process_vector_resources, resolve_vector_device, resolve_vector_device_cached, runtime_component_catalog, runtime_component_status, runtime_component_usage, runtime_dependency_issue, runtime_guidance_context, runtime_install_sources
 from ..startup_prewarm import STARTUP_IDLE_DELAY_MS, decision_log_payload, evaluate_startup_prewarm, evaluate_startup_status_refresh, read_memory_status
-from ..reranker import get_local_reranker_dir, get_local_reranker_repo_cache_dir, is_local_reranker_ready, release_process_reranker_resources, reranker_download_guidance_context
+from ..reranker import rank_runtime, get_local_reranker_dir, get_local_reranker_repo_cache_dir, is_local_reranker_ready, release_process_reranker_resources, reranker_download_guidance_context
 from ..extensions.models import (
     ExtensionDirectoryState,
     ExtensionIndexState,
@@ -462,6 +462,7 @@ class _StartupActivityFilter(QtCore.QObject):
 
 
 class ConfigWorkspace(QtWidgets.QWidget):
+    onnxChecked = QtCore.Signal(str, str)
     statusMessageChanged = QtCore.Signal(str)
     resultSummaryChanged = QtCore.Signal(str)
     runtimeConfigChanged = QtCore.Signal(object, object)
@@ -661,15 +662,19 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._build_ui_page(self.ui_body)
         self._build_data_page(self.data_body)
         self.device_combo.currentTextChanged.connect(self._on_device_selection_changed)
+        self.device_combo.activated.connect(self._commit_device_policy)
         self.backend_combo.currentTextChanged.connect(self._on_runtime_sensitive_setting_changed)
         self.runtime_combo.currentTextChanged.connect(self._on_runtime_sensitive_setting_changed)
         self.model_edit.textChanged.connect(self._on_model_text_changed)
         self.reranker_enabled_check.toggled.connect(self._on_live_runtime_preferences_changed)
+        self.reranker_enabled_check.toggled.connect(lambda: self.device_summary_label.setText(self._device_summary()))
         self.export_ai_check.toggled.connect(self._on_live_runtime_preferences_changed)
         self.reranker_model_edit.textChanged.connect(self._on_reranker_model_text_changed)
         self.reranker_model_edit.textChanged.connect(self._on_live_runtime_preferences_changed)
         self.reranker_batch_cpu_edit.textChanged.connect(self._on_live_runtime_preferences_changed)
         self.reranker_batch_cuda_edit.textChanged.connect(self._on_live_runtime_preferences_changed)
+        self.rank_precision.currentIndexChanged.connect(self._on_live_runtime_preferences_changed)
+        self.rank_precision.currentIndexChanged.connect(lambda: self._refresh_reranker_state() if not self._live_runtime_sync_suppressed else None)
         if self._recovery_mode:
             self._apply_recovery_state_to_controls()
         else:
@@ -1134,6 +1139,14 @@ class ConfigWorkspace(QtWidgets.QWidget):
             step.setWordWrap(True)
             step.setProperty('role', 'guide')
             steps_layout.addWidget(step)
+        links = QtWidgets.QHBoxLayout()
+        for page, key in ((self.settings_page, 'left_tab_settings'), (self.runtime_page, 'left_tab_runtime'),
+                          (self.retrieval_page, 'left_tab_retrieval'), (self.extensions_page, 'left_tab_extensions')):
+            link = QtWidgets.QPushButton(self._tr(key) + ' ↗', self.quick_steps_widget)
+            link.clicked.connect(lambda checked=False, target=page: self.sub_tabs.setCurrentWidget(target))
+            links.addWidget(link)
+        links.addStretch()
+        steps_layout.addLayout(links)
         quick_layout.addWidget(self.quick_steps_widget)
         chips = QtWidgets.QHBoxLayout()
         chips.setSpacing(8)
@@ -1394,9 +1407,9 @@ class ConfigWorkspace(QtWidgets.QWidget):
             (1, 'model_label', self.model_edit),
             (2, 'runtime_label', self.runtime_combo),
             (3, 'device_label', self.device_combo),
-            (5, 'interval_label', self.interval_edit),
-            (6, 'build_resource_profile_label', self.build_profile_combo),
-            (7, 'watch_resource_peak_label', self.watch_peak_combo),
+            (6, 'interval_label', self.interval_edit),
+            (7, 'build_resource_profile_label', self.build_profile_combo),
+            (8, 'watch_resource_peak_label', self.watch_peak_combo),
         ]
         for row_index, label_key, widget in rows:
             label = QtWidgets.QLabel(self._tr(label_key), card)
@@ -1408,6 +1421,30 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.device_runtime_status_label.setProperty('role', 'guide')
         self.device_runtime_status_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addWidget(self.device_runtime_status_label, 4, 1)
+        from ..onnx_encoder import display_adapters
+        self._display_adapters = display_adapters()
+        self.onnx_button = QtWidgets.QPushButton(
+            'Install / verify DirectML' if self._language_code.startswith('en') else '安装 / 验证显卡加速（DirectML）', card)
+        self.onnx_button.clicked.connect(lambda: self._verify_onnx())
+        self.onnx_cpu_button = QtWidgets.QPushButton(
+            'Prepare ONNX CPU' if self._language_code.startswith('en') else '准备 ONNX 基础组件（CPU）', card)
+        self.onnx_cpu_button.clicked.connect(lambda: self._verify_onnx(cpu_only=True))
+        en = self._language_code.startswith('en')
+        self.onnx_cpu_button.setToolTip(
+            'Adds missing tokenizer files and tests the model on the CPU. Skip this step for GPU setup.'
+            if en else '只用处理器运行模型时点这里。程序会补齐将文字转换为模型输入所需的组件，并在 CPU 上试运行。想用显卡可直接点下方按钮。')
+        self.onnx_button.setToolTip(
+            'DirectML lets Windows use compatible AMD, Intel and NVIDIA GPUs. Adds missing components and compares GPU and CPU results. Choose Auto after verification.'
+            if en else 'DirectML 是微软为 Windows 提供的显卡加速技术，支持兼容的 AMD、Intel 和 NVIDIA 显卡。点击后会补齐缺少的组件，并对比显卡和 CPU 的计算结果。验证通过后，设备选 Auto 可优先使用显卡。')
+        self.onnxChecked.connect(self._onnx_checked)
+        onnx_actions = QtWidgets.QVBoxLayout()
+        onnx_actions.addWidget(self.onnx_cpu_button)
+        onnx_actions.addWidget(self.onnx_button)
+        form.addLayout(onnx_actions, 5, 0)
+        self.onnx_hint = QtWidgets.QLabel(card)
+        self.onnx_hint.setWordWrap(True)
+        form.addWidget(self.onnx_hint, 5, 1)
+        self.model_edit.editingFinished.connect(self._refresh_device_options)
         actions = QtWidgets.QHBoxLayout()
         layout.addLayout(actions)
         recommended_button = QtWidgets.QPushButton(self._tr('apply_recommended'), card)
@@ -1544,11 +1581,34 @@ class ConfigWorkspace(QtWidgets.QWidget):
             ('reranker_batch_cpu_label', self.reranker_batch_cpu_edit),
             ('reranker_batch_cuda_label', self.reranker_batch_cuda_edit),
         ]
+        self.rank_precision = QtWidgets.QComboBox(card)
+        en = self._language_code.startswith('en')
+        for value, text in [('auto', 'Auto · reuse installed weights' if en else '自动推荐 · 优先复用已下载权重'),
+                            ('fp32', 'FP32 · Full precision' if en else 'FP32 · 原始精度'),
+                            ('fp16', 'FP16 · Lower memory' if en else 'FP16 · 节省内存和显存')]:
+            self.rank_precision.addItem(text, value)
+        self.precision_label = QtWidgets.QLabel('Reranker precision' if en else '重排模型精度', card)
+        self.precision_note = QtWidgets.QLabel(card)
+        self.precision_note.setProperty('role', 'muted')
+        self.precision_note.setWordWrap(True)
+        self.rank_precision.setToolTip(
+            'Auto reuses available weights. FP16 saves memory and may change close rankings. No index rebuild is needed.'
+            if en else '自动推荐优先复用已有权重。FP32 精度更高，FP16 更省内存和显存，分数接近的结果顺序可能变化。切换重排精度无需重建索引。')
+        form.addWidget(self.precision_label, len(retrieval_rows), 0)
+        form.addWidget(self.rank_precision, len(retrieval_rows), 1)
+        form.addWidget(self.precision_note, len(retrieval_rows), 1)
+        batches = QtWidgets.QCheckBox('Advanced · batch sizes' if en else '高级选项 · 每批处理数量', card)
+        layout.addWidget(batches)
         for row_index, (label_key, widget) in enumerate(retrieval_rows):
             label = QtWidgets.QLabel(self._tr(label_key), card)
             label.setProperty('role', 'muted')
             form.addWidget(label, row_index, 0)
             form.addWidget(widget, row_index, 1)
+            if row_index:
+                widget.setMaximumWidth(140)
+                for control in (label, widget):
+                    control.hide()
+                    batches.toggled.connect(control.setVisible)
         actions = QtWidgets.QHBoxLayout()
         layout.addLayout(actions)
         self.bootstrap_reranker_button = QtWidgets.QPushButton(self._tr('bootstrap_reranker_button'), card)
@@ -1724,7 +1784,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         return normalize_watch_resource_peak_percent(normalized, 15)
     def _normalize_device_code(self, value: str | None) -> str:
         normalized = str(value or '').strip().lower()
-        if normalized in {'auto', 'cpu', 'cuda'}:
+        if normalized in {'auto', 'cpu', 'cuda', 'directml'}:
             return normalized
         return 'auto'
     def _device_option_label(self, code: str) -> str:
@@ -1845,26 +1905,146 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _watch_mode_label(self, mode: str | bool) -> str:
         use_polling = mode if isinstance(mode, bool) else str(mode).strip().lower() == 'polling'
         return self._tr('watch_mode_polling') if use_polling else self._tr('watch_mode_watchdog')
+    def _onnx_selection(self):
+        from ..vector_index import get_local_model_dir
+        config = replace(self._config, vector_model=self.model_edit.text().strip() or 'BAAI/bge-m3')
+        return get_local_model_dir(config, self._paths)
+
+    def _dml_ready(self):
+        from ..onnx_encoder import verified
+        return (self.runtime_combo.currentText() == 'onnx'
+                and self.model_edit.text().strip().lower() in ('', 'baai/bge-m3')
+                and verified(self._paths, self._onnx_selection()))
+
+    def _update_onnx_hint(self):
+        from ..onnx_encoder import verified
+        if not hasattr(self, 'onnx_hint'):
+            return
+        active = self.runtime_combo.currentText() == 'onnx'
+        for widget in (self.onnx_cpu_button, self.onnx_button, self.onnx_hint):
+            widget.setVisible(active)
+        if not active or not self.onnx_button.isEnabled():
+            return
+        from ..onnx_encoder import complete
+        en = self._language_code.startswith('en')
+        model = self._onnx_selection()
+        self.onnx_button.setText(('Verify GPU again (DirectML)' if en else '重新验证显卡加速（DirectML）')
+                                 if self._dml_ready() else ('Install / verify GPU (DirectML)' if en else '安装 / 验证显卡加速（DirectML）'))
+        if (self.model_edit.text().strip() or 'BAAI/bge-m3').lower() != 'baai/bge-m3':
+            message = 'These tools require BAAI/bge-m3.' if en else '这两个按钮仅用于默认向量模型 BAAI/bge-m3。'
+        elif verified(self._paths, model):
+            message = 'GPU verified. Select Auto to use DirectML.' if en else '显卡加速已验证。设备选 Auto 时优先使用 DirectML，无需重复安装。'
+        elif not complete(model):
+            message = ('Check Index and storage support under Settings → Runtime. Download BAAI/bge-m3 under Settings → Libraries, then return here to set up CPU or GPU.'
+                       if en else '先到「配置 → 运行组件」确认「索引与存储支撑」已就绪，再到「配置 → 知识库」下载 ONNX 向量模型。返回本页，按需选择 CPU 或显卡加速，任选其一即可。')
+        else:
+            message = ('Choose GPU setup to test DirectML, or prepare CPU only.' if en else '想用显卡请点「安装 / 验证显卡加速」，程序会测试本机能否使用 DirectML。只用 CPU 时点「准备 ONNX 基础组件」即可。')
+        self.onnx_hint.setText(message)
+
+    def _verify_onnx(self, *, cpu_only=False):
+        from ..onnx_encoder import complete, verify
+        en = self._language_code.startswith('en')
+        paths, model = self._paths, self._onnx_selection()
+        if self._busy or self._recovery_mode or self._has_pending_data_root_switch():
+            self.onnx_hint.setText('Finish pending tasks first.' if en else '请先完成当前任务或数据目录切换。')
+            return
+        if (self.model_edit.text().strip() or 'BAAI/bge-m3').lower() != 'baai/bge-m3' or not complete(model):
+            self.onnx_hint.setText('Download BAAI/bge-m3 (ONNX) in Settings → Libraries first.' if en else '请使用默认模型，并到「配置 → 知识库」下载 BAAI/bge-m3 的 ONNX 版。')
+            return
+        from ..onnx_encoder import package, tokenizer_root, prepare_tokenizer, OnnxEncoder
+        runtime = self._active_runtime_target_dir()
+        if not runtime_component_status('vector-store').get('ready'):
+            self.onnx_hint.setText('Install Index & Storage first.' if en else '请先在「配置 → 运行组件」安装「索引与存储支撑」，重启后再验证。')
+            return
+        source = 'official'
+        tools = tokenizer_root(runtime) is None
+        provider = not cpu_only and not package(paths).is_dir()
+        if tools or provider:
+            size = 3 * tools + 25 * provider
+            source = self._component_source(f'ONNX · ~{size} MB ↓ · ~{size * 4} MB 💾')
+            if not source:
+                return
+        self.onnx_button.setEnabled(False)
+        self.onnx_cpu_button.setEnabled(False)
+        self.onnx_hint.setText('Verifying…' if en else '正在验证，首次加载模型可能需要几分钟…')
+
+        def run():
+            try:
+                prepare_tokenizer(runtime, source)
+                if cpu_only:
+                    encoder = OnnxEncoder(paths, model, 'cpu', probe_dir='cpu')
+                    try:
+                        encoder.encode(['ONNX'])
+                    finally:
+                        encoder.close()
+                else:
+                    verify(paths, model, source)
+                error = ''
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            try:
+                self.onnxChecked.emit(('cpu:' if cpu_only else '') + str(model), error)
+            except RuntimeError:
+                pass  # Window closed.
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _onnx_checked(self, model, error):
+        self.onnx_button.setEnabled(True)
+        self.onnx_cpu_button.setEnabled(True)
+        cpu_only = model.startswith('cpu:')
+        model = model.removeprefix('cpu:')
+        if self.runtime_combo.currentText() != 'onnx' or model != str(self._onnx_selection()):
+            self._update_onnx_hint()
+            return
+        en = self._language_code.startswith('en')
+        self._refresh_device_options()
+        self._refresh_runtime_management_ui()
+        if cpu_only:
+            message = error or ('ONNX CPU verified.' if en else 'ONNX CPU 验证通过。')
+        elif error:
+            message = ('DirectML verification failed. ' if en else 'DirectML 未通过验证，建议保留原设置。') + error
+        else:
+            message = ('DirectML verified. Choose onnx + Auto, save and restart. Rebuild the index after switching runtimes.'
+                       if en else 'DirectML 验证通过。可选 onnx + Auto，保存后重启。切换运行时后请重建索引。')
+        if not cpu_only and not error:
+            from ..onnx_encoder import verified_adapter
+            name, _ = verified_adapter(self._paths.shared_root)
+            message = f'{name} · {message}' if name else message
+            self._refresh_reranker_state()
+        self.onnx_hint.setText(message)
+        self.logMessageAdded.emit(message)
+        self.device_runtime_status_label.setText(self._device_runtime_status_text())
+
     def _device_summary(self) -> str:
-        acceleration = dict(self._acceleration_payload or {})
-        if not acceleration:
-            return self._tr('device_summary_detecting')
-        requested = self._current_device_value() if hasattr(self, 'device_combo') else self._normalize_device_code(getattr(self._config, 'vector_device', 'auto'))
-        resolved = resolve_vector_device_cached(requested)
-        gpu_name = str(acceleration.get('gpu_name') or acceleration.get('cuda_name') or '').strip()
-        nvcc_version = str(acceleration.get('nvcc_version') or '').strip()
-        runtime_complete = bool(acceleration.get('runtime_complete', True))
-        if acceleration.get('cuda_available') and runtime_complete:
-            return self._tr('device_summary_cuda_ready', gpu=gpu_name or 'NVIDIA GPU', resolved=resolved)
-        if acceleration.get('gpu_present'):
-            if not acceleration.get('torch_available'):
-                if nvcc_version:
-                    return self._tr('device_summary_gpu_runtime_missing_with_nvcc', gpu=gpu_name or 'NVIDIA GPU', cuda=nvcc_version)
-                return self._tr('device_summary_gpu_runtime_missing', gpu=gpu_name or 'NVIDIA GPU')
-            if not acceleration.get('sentence_transformers_available') or not runtime_complete:
-                return self._tr('device_summary_gpu_runtime_incomplete', gpu=gpu_name or 'NVIDIA GPU')
-            return self._tr('device_summary_gpu_detected_no_cuda', gpu=gpu_name or 'NVIDIA GPU')
-        return self._tr('device_summary_cpu_only')
+        en = self._language_code.startswith('en')
+        info = self._acceleration_payload or {}
+        adapters = ' / '.join(self._display_adapters) or info.get('gpu_name') or info.get('cuda_name') or ''
+        cuda = info.get('cuda_available')
+        nvidia = cuda or info.get('gpu_present') or 'nvidia' in adapters.lower()
+        onnx = self.runtime_combo.currentText() == 'onnx'
+        if nvidia:
+            advice = ('Prefer torch + Auto. ONNX is optional.' if en else '优先选 torch + Auto，也可选 ONNX。')
+            if not cuda and not onnx:
+                advice += (' Check CUDA under Settings → Runtime.' if en else '尚未确认显卡加速可用，请到「配置 → 运行组件」检查「N 卡 / CUDA 加速」。')
+        elif self._dml_ready():
+            advice = 'DirectML verified. Keep onnx + Auto.' if en else '显卡加速已验证，推荐 onnx + Auto。'
+        elif adapters:
+            advice = ('Try onnx + Auto for a DirectX 12 GPU.' if en else '支持 DirectX 12 的显卡可试用 onnx + Auto，在本页验证显卡加速。')
+        else:
+            advice = ('Keep Auto. No GPU confirmed yet.' if en else '建议保留 Auto，目前尚未确认可用显卡。')
+        lines = [('Runtime and device · ' if en else '运行时与设备推荐 · ') + (adapters + ' · ' if adapters else '') + advice]
+        if not self._vector_backend_enabled():
+            lines.append('Semantic search is off. Select lancedb to enable it.' if en else '当前已关闭语义检索。如需按意思搜索，请将下方「向量后端」改为 lancedb。')
+        elif not onnx and info and not (info.get('torch_available') and info.get('runtime_complete')):
+            lines.append('Settings → Runtime · Check Local semantic core and Index and storage support.' if en else '配置 → 运行组件 · 请检查「本地语义核心」和「索引与存储支撑」是否已就绪。')
+        rank = 'ONNX' if onnx and self.reranker_model_edit.text().strip() == 'BAAI/bge-reranker-v2-m3' else 'Torch'
+        lines.append(f'Settings → Retrieval · Optional {rank} reranker for better ordering.' if en else
+                     f'配置 → 检索增强推荐 · 如需优化结果顺序，可按需下载并启用 {rank} 重排模型。')
+        if self.reranker_enabled_check.isChecked():
+            lines[-1] = ('Settings → Retrieval · Reranking enabled.' if en else
+                         '配置 → 检索增强 · 已开启重排，可在该页查看模型是否就绪。')
+        return '\n'.join(lines)
 
     def _runtime_available_for_device(self, device_name: str) -> bool:
         if not self._backend_enabled_value(getattr(self._config, 'vector_backend', 'disabled')):
@@ -1885,6 +2065,20 @@ class ConfigWorkspace(QtWidgets.QWidget):
         return self._tr('device_status_mode_cpu')
 
     def _device_runtime_status_text(self) -> str:
+        if self.runtime_combo.currentText() == 'onnx':
+            from ..onnx_encoder import verified
+            en = self._language_code.startswith('en')
+            if (self.model_edit.text().strip() or 'BAAI/bge-m3').lower() != 'baai/bge-m3':
+                return 'Custom ONNX model · DirectML unavailable' if en else '自定义 ONNX 模型不使用 DirectML。'
+            if self._current_device_value() == 'cuda':
+                return 'Select Auto or CPU.' if en else '请选择 Auto 或 CPU，CUDA 需使用 torch。'
+            if self._current_device_value() == 'directml':
+                if not self._dml_ready():
+                    return 'Verify DirectML or select Auto.' if en else '显卡验证已失效，请重新验证或改选 Auto。'
+                return 'ONNX · GPU (DirectML) · ' + ('Fixed. No CPU retry.' if en else '已固定显卡，失败时不自动切换到 CPU。')
+            gpu = self._current_device_value() == 'auto' and verified(self._paths, self._onnx_selection())
+            return ('ONNX · DirectML (Auto)' if gpu else 'ONNX · CPU') + (
+                ' · Planned device. See Activity for actual usage.' if en else ' · 预计使用的设备，查询实际使用情况见「活动日志」。')
         acceleration = dict(self._acceleration_payload or {})
         if not acceleration:
             return self._tr('device_summary_detecting')
@@ -1893,7 +2087,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         runtime_exists = bool(acceleration.get('runtime_exists'))
         runtime_complete = bool(acceleration.get('runtime_complete'))
         missing_items = [str(item) for item in (acceleration.get('runtime_missing_items') or []) if str(item).strip()]
-        gpu_value = gpu_name if acceleration.get('gpu_present') else self._tr('device_status_value_not_detected')
+        gpu_value = gpu_name or next((name for name in self._display_adapters if 'nvidia' in name.lower()), self._tr('device_status_value_not_detected'))
         if acceleration.get('cuda_available'):
             cuda_value = self._tr('device_status_value_cuda_ready', version=nvcc_version or str(acceleration.get('torch_version') or '').strip() or self._tr('none_value'))
         elif acceleration.get('nvcc_available'):
@@ -1902,7 +2096,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
             cuda_value = self._tr('device_status_value_not_detected')
         runtime_dir_value = self._tr('device_status_value_yes') if runtime_exists else self._tr('device_status_value_no')
         runtime_integrity_value = self._tr('device_status_value_complete') if runtime_complete else self._tr('device_status_value_incomplete')
-        cpu_value = self._tr('device_status_value_yes') if self._runtime_available_for_device('cpu') else self._tr('device_status_value_cpu_unavailable')
+        cpu_ready = runtime_complete and acceleration.get('torch_available') and acceleration.get('sentence_transformers_available')
+        cpu_value = self._tr('device_status_value_yes') if cpu_ready else self._tr('device_status_value_cpu_unavailable')
         lines = [
             self._tr('device_runtime_status_title'),
             self._tr('device_runtime_status_gpu', value=gpu_value),
@@ -1912,6 +2107,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self._tr('device_runtime_status_cpu', value=cpu_value),
             self._tr('device_runtime_status_mode', value=self._actual_mode_text()),
         ]
+        if not cpu_ready and not acceleration.get('cuda_available'):
+            lines[-1] = self._tr('device_runtime_status_mode', value='Pending verification' if self._language_code.startswith('en') else '运行组件待确认')
         if missing_items:
             lines.append(self._tr('device_runtime_status_runtime_missing_items', items=', '.join(missing_items)))
         return '\n'.join(lines)
@@ -2339,8 +2536,12 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._set_chip_style(self.vault_chip, ok=vault_ready, warn=bool(configured_vault) and not vault_ready)
         model_ready = self._is_model_ready()
         model_name = self._current_model_name()
+        en = self._language_code.startswith('en')
+        self.bootstrap_button.setText(('Check model' if en else '检查向量模型') if model_ready else self._bootstrap_button_text())
         self.model_chip.setText(self._tr('model_ready_named', model=model_name) if model_ready else self._tr('model_missing_named', model=model_name))
-        self._set_chip_style(self.model_chip, ok=model_ready, warn=not model_ready)
+        if not model_ready and not self._vector_backend_enabled():
+            self.model_chip.setText('Keyword search · no model needed' if en else '关键词检索 · 无需向量模型')
+        self._set_chip_style(self.model_chip, ok=model_ready, warn=not model_ready and self._vector_backend_enabled())
         index_state = self._current_index_state()
         vector_table_ready = self._semantic_vector_table_ready()
         if index_state == 'ready' and not self._vector_backend_enabled():
@@ -2357,19 +2558,33 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _refresh_device_options(self, payload: dict[str, object] | None = None) -> None:
         if isinstance(payload, dict):
             self._acceleration_payload = dict(payload)
-        options_source = dict(self._acceleration_payload or {})
-        options = [self._normalize_device_code(item) for item in (options_source.get('device_options') or ['auto', 'cpu'])]
-        if options_source.get('gpu_present') and 'cuda' not in options:
-            options.append('cuda')
-        current = self._current_device_value() if self.device_combo.count() else ''
-        requested = self._normalize_device_code(getattr(self._config, 'vector_device', 'auto'))
+        from ..onnx_encoder import verified_adapter
+        info = self._acceleration_payload or {}
+        en = self._language_code.startswith('en')
+        onnx = self.runtime_combo.currentText() == 'onnx'
+        gpu = 'directml' if onnx else 'cuda'
+        ready = self._dml_ready() if onnx else bool(info.get('cuda_available'))
+        name = verified_adapter(self._paths.shared_root)[0] if onnx else info.get('cuda_name')
+        label = 'GPU · DirectML' if onnx else self._device_option_label('cuda')
+        if ready and name:
+            label += ' · ' + str(name)
+        reason = ('Verify GPU below' if en else '请在下方验证显卡加速') if onnx else (
+            'Check Settings → Runtime → CUDA' if en else '请检查「配置 → 运行组件 → N 卡 / CUDA 加速」')
+        if onnx and self.model_edit.text().strip().lower() not in ('', 'baai/bge-m3'):
+            reason = 'Requires BAAI/bge-m3' if en else '仅支持 BAAI/bge-m3'
+        current = self._current_device_value()
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
-        for code in options:
-            self.device_combo.addItem(self._device_option_label(code), code)
-        preferred = current if current in options else (requested if requested in options else ('auto' if 'auto' in options else options[0]))
-        self._set_device_value(preferred)
+        self.device_combo.addItem(self._device_option_label('auto'), 'auto')
+        self.device_combo.addItem(label + (' · ' + reason if onnx and not ready else ''), gpu)
+        item = self.device_combo.model().item(1)
+        item.setEnabled(ready)
+        item.setToolTip(('GPU only. Choose Auto for CPU recovery.' if en else
+                         '固定显卡。选择 Auto 可在失败时切回 CPU。') if ready else reason)
+        self.device_combo.addItem(self._device_option_label('cpu'), 'cpu')
+        self._set_device_value(current if current in ('cpu', gpu) else 'auto')
         self.device_combo.blockSignals(False)
+        self._update_onnx_hint()
         self.device_summary_label.setText(self._device_summary())
         self.device_runtime_status_label.setText(self._device_runtime_status_text())
     @staticmethod
@@ -3291,6 +3506,21 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 and not bool(semantic_state.get('ready'))
             ):
                 summary = f"{summary}\n{self._tr('runtime_page_summary_extra_failure', detail=str(context.get('sentence_transformers_error') or ''))}"
+            if self.runtime_combo.currentText() == 'onnx' and self.model_edit.text().strip().lower() in ('', 'baai/bge-m3'):
+                from ..onnx_encoder import tokenizer_root, complete
+                en = self._language_code.startswith('en')
+                checks = [('Index' if en else '索引与存储', vector_state.get('ready')),
+                          ('Tokenizer' if en else '分词组件', tokenizer_root(self._active_runtime_target_dir())),
+                          ('Model' if en else '向量模型', complete(self._onnx_selection()))]
+                ok = all(value for _, value in checks)
+                gpu = self._dml_ready()
+                summary = 'ONNX · ' + '   '.join(('✓ ' if value else '○ ') + name for name, value in checks)
+                summary += '   DirectML ' + ('✓' if gpu else ('(optional)' if en else '（可选，尚未验证）'))
+                summary += ('\nSettings → Index & Performance for CPU or GPU setup. Torch and CUDA are optional.' if en else
+                            '\n在「配置 → 索引与性能」准备 CPU 或验证显卡加速。默认 ONNX 模型无需安装 Torch 和 CUDA。')
+                self.runtime_chip.setText(('ONNX ✓' if ok else 'ONNX …') + (' · GPU ✓' if gpu else ''))
+                self._set_chip_style(self.runtime_chip, ok=ok, warn=not ok)
+            self.runtime_chip.setToolTip(summary)
             self.runtime_status_summary_label.setText(summary)
         if hasattr(self, 'runtime_root_label'):
             self.runtime_root_label.setText(self._tr('runtime_active_root_label', path=runtime_dir or self._tr('none_value')))
@@ -3419,7 +3649,9 @@ class ConfigWorkspace(QtWidgets.QWidget):
         if not needs_repair:
             QtWidgets.QMessageBox.information(self, self._tr('runtime_repair_not_needed_title'), self._tr('runtime_repair_not_needed_body', component=component_name))
             return
-        mode = self._ask_runtime_repair_mode(component_name, download_usage)
+        disk = (overall_context if component_id == 'all' else state).get('disk_usage') or self._tr('runtime_missing_unknown')
+        label = 'Disk' if self._language_code.startswith('en') else '预计磁盘占用'
+        mode = self._ask_runtime_repair_mode(component_name, f'{download_usage}\n{label} · {disk}')
         if mode == 'manual':
             self._show_runtime_repair_manual(component=component_id)
             return
@@ -5267,12 +5499,26 @@ class ConfigWorkspace(QtWidgets.QWidget):
         if start_if_desired:
             self._sync_tika_sidecar_desired_state()
 
+    def _component_source(self, title):
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText('Download and disk estimates · Mirrors retry automatically, then use the original source.'
+                    if self._language_code.startswith('en') else '标题为预计下载量和磁盘占用。镜像失败会自动换源，最后尝试官方源。')
+        mirror = box.addButton(self._tr('runtime_source_mirror'), QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        official = box.addButton(self._tr('runtime_source_official'), QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        box.addButton(self._tr('cancel'), QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return 'mirror' if box.clickedButton() is mirror else 'official' if box.clickedButton() is official else None
+
     def _install_tika_runtime_requested(self, _checked: bool = False) -> None:
+        source = self._component_source('Tika + Java · ~120 MB ↓ · ~300 MB 💾')
+        if not source:
+            return
         runtime = replace(self._extension_state.snapshot.tika.runtime, installing=True, starting=False, running=False, healthy=False, last_error='')
         self._tika_runtime_install_progress = {'stage': 'prepare', 'detail': self._tr('extensions_tika_runtime_install_started')}
         self._update_tika_runtime_snapshot(runtime, persist=True, sync_tika_sidecar=False)
         started = self._start_tika_runtime_progress_worker(
-            fn=lambda emit_progress: install_tika_runtime(self._paths, progress_callback=emit_progress),
+            fn=lambda emit_progress: install_tika_runtime(self._paths, progress_callback=emit_progress, download_source=source),
             on_success=self._handle_tika_runtime_install_success,
             on_failure_message_key='extensions_tika_runtime_install_failed',
         )
@@ -5661,6 +5907,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self,
         *,
         kind: str,
+        runtime: str = 'torch',
         repo_id: str,
         target_dir: Path,
         hf_home_dir: Path,
@@ -5673,6 +5920,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         command = [
             '--download-worker',
             '--download-kind', str(kind),
+            '--download-runtime', runtime,
             '--repo-id', str(repo_id),
             '--target-dir', str(target_dir),
             '--hf-home', str(hf_home_dir),
@@ -5938,6 +6186,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._clear_download_sidecar_files(state.pid_path, state.result_path)
         worker_command = self._build_download_worker_command(
             kind=state.kind,
+            runtime=rank_runtime(state.config, state.target_dir) if state.kind == 'reranker' else state.config.vector_runtime,
             repo_id=state.repo_id,
             target_dir=state.target_dir,
             hf_home_dir=state.hf_home_dir,
@@ -6278,9 +6527,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
 
     def _on_reranker_model_text_changed(self, _value: str) -> None:
         self._refresh_reranker_download_text()
+        self.device_summary_label.setText(self._device_summary())
         if self._live_runtime_sync_suppressed:
             return
-        self._refresh_reranker_state(self._status_snapshot)
+        self._refresh_reranker_state()
 
     def _on_live_runtime_preferences_changed(self, *_args) -> None:
         if self._live_runtime_sync_suppressed:
@@ -6293,10 +6543,17 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._paths = paths
         self.runtimeConfigChanged.emit(self._config, self._paths)
 
-    def _on_device_selection_changed(self, _value: str) -> None:
-        self.device_summary_label.setText(self._device_summary())
-        self.device_runtime_status_label.setText(self._device_runtime_status_text())
+    def _commit_device_policy(self, *_args):
+        self._require_gpu = self._current_device_value() in ('cuda', 'directml')
         self._on_live_runtime_preferences_changed()
+
+    def _on_device_selection_changed(self, _value: str) -> None:
+        self._refresh_device_options()
+        self._on_live_runtime_preferences_changed()
+        if not self._live_runtime_sync_suppressed and self.sender() is self.runtime_combo:
+            self._refresh_runtime_management_ui()
+        if not self._live_runtime_sync_suppressed and hasattr(self, 'reranker_state_label'):
+            self._refresh_reranker_state()
         if not self._runtime_guidance_auto_popup_allowed():
             return
         requested = self._current_device_value()
@@ -6307,9 +6564,16 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._show_runtime_install_guidance(requested)
 
     def _on_runtime_sensitive_setting_changed(self, _value: str) -> None:
-        self.device_summary_label.setText(self._device_summary())
-        self.device_runtime_status_label.setText(self._device_runtime_status_text())
+        if (not self._live_runtime_sync_suppressed and self.runtime_combo.currentText() == 'onnx'
+                and self._current_device_value() == 'cuda'
+                and (self.model_edit.text().strip() or 'BAAI/bge-m3').lower() == 'baai/bge-m3'):
+            self._set_device_value('auto')
+        self._refresh_device_options()
         self._on_live_runtime_preferences_changed()
+        if not self._live_runtime_sync_suppressed and self.sender() is self.runtime_combo:
+            self._refresh_runtime_management_ui()
+        if not self._live_runtime_sync_suppressed and hasattr(self, 'reranker_state_label'):
+            self._refresh_reranker_state()
         if not self._runtime_guidance_auto_popup_allowed():
             return
         requested = self._current_device_value() if hasattr(self, 'device_combo') else 'auto'
@@ -6332,7 +6596,25 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 ready = is_local_reranker_ready(config, paths)
             except Exception:
                 ready = False
-        self.reranker_state_label.setText(self._tr('reranker_ready') if ready else self._tr('reranker_missing'))
+        onnx = self.runtime_combo.currentText() == 'onnx' and self.reranker_model_edit.text().strip() == 'BAAI/bge-reranker-v2-m3'
+        self.rank_precision.setEnabled(onnx)
+        self.rank_precision.setVisible(onnx)
+        self.precision_label.setEnabled(onnx)
+        self.precision_note.setVisible(not onnx)
+        en = self._language_code.startswith('en')
+        if self.reranker_model_edit.text().strip() == 'BAAI/bge-reranker-v2-m3':
+            self.precision_note.setText('FP32 · Default Torch precision. No selection needed.' if en else 'FP32 · Torch 默认精度，无需选择。')
+        else:
+            self.precision_note.setText('Precision selection requires the default ONNX reranker.' if en else '仅默认 ONNX 重排模型支持选择精度。')
+        suffix = ''
+        if onnx:
+            cfg = replace(self._config, vector_runtime='onnx', vector_device=self._current_device_value(),
+                          reranker_model='BAAI/bge-reranker-v2-m3', onnx_reranker_precision=self.rank_precision.currentData())
+            ready = is_local_reranker_ready(cfg, self._paths)
+            suffix = ' · ' + rank_runtime(cfg, get_local_reranker_dir(cfg, self._paths)).upper()
+        self.bootstrap_reranker_button.setText(('Check downloaded model' if en else '检查已下载的重排模型') if ready else self._tr('bootstrap_reranker_button'))
+        self.delete_reranker_button.setToolTip('Removes the local model folder including all precision variants.' if en else '删除该重排模型目录中的所有版本，包括已下载的不同精度。')
+        self.reranker_state_label.setText(self._tr('reranker_ready' if ready else 'reranker_missing') + suffix)
         self.reranker_state_label.setProperty('role', 'guide' if ready else 'muted')
     def _merge_status_snapshot(self, snapshot: dict[str, object] | None, *, stats: dict[str, object] | None = None) -> dict[str, object] | None:
         merged = dict(snapshot) if isinstance(snapshot, dict) else {}
@@ -6387,7 +6669,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.preflight_label.setText(summarize_preflight(self._current_report, self._language_code))
         elif self._latest_preflight_snapshot is not None:
             latest = self._latest_preflight_snapshot
-            self.preflight_label.setText(self._tr('recent_preflight', risk=latest.get('risk_level'), required=format_bytes(int(latest.get('required_free_bytes', 0))), available=format_bytes(int(latest.get('available_free_bytes', 0)))))
+            from ..formatting import risk_label
+            self.preflight_label.setText(self._tr('recent_preflight', risk=risk_label(latest.get('risk_level'), self._language_code), required=format_bytes(int(latest.get('required_free_bytes', 0))), available=format_bytes(int(latest.get('available_free_bytes', 0)))))
         else:
             self.preflight_label.setText(self._tr('preflight_empty'))
         self._refresh_preflight_notice()
@@ -6506,9 +6789,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
             )
             self._refresh_md_vault_table()
             self.backend_combo.setCurrentText(config.vector_backend or 'disabled')
+            self._saved_model = (config.vector_runtime, config.vector_model)
             self.model_edit.setText(config.vector_model)
             self.runtime_combo.setCurrentText(config.vector_runtime)
             self._refresh_device_options(self._acceleration_payload)
+            self._require_gpu = config.fixed_gpu
             self._set_device_value(config.vector_device or 'auto')
             self.interval_edit.setText(str(getattr(config, 'watch_debounce_seconds', 10.0)))
             self.build_profile_combo.setCurrentText(self._build_profile_label(getattr(config, 'build_resource_profile', 'balanced')))
@@ -6522,6 +6807,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.ui_theme_combo.setCurrentText(self._ui_theme_label(getattr(config, 'ui_theme', 'system')))
             self.ui_font_combo.setCurrentIndex(max(0, self.ui_font_combo.findData(config.ui_font_family)))
             self.ui_tooltips_check.setChecked(bool(getattr(config, 'ui_tooltips_enabled', True)))
+            self.rank_precision.setCurrentIndex(max(0, self.rank_precision.findData(config.onnx_reranker_precision)))
             self.reranker_enabled_check.setChecked(getattr(config, 'reranker_enabled', False))
             self.export_ai_check.setChecked(getattr(config, 'context_export_mode', 'standard') == 'ai-collab')
             self.reranker_model_edit.setText(getattr(config, 'reranker_model', 'BAAI/bge-reranker-v2-m3'))
@@ -6536,6 +6822,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self._device_runtime_prompt_suppressed = False
             self._live_runtime_sync_suppressed = False
             self._suppress_extension_vault_refresh = False
+        self._update_onnx_hint()
         self.device_summary_label.setText(self._device_summary())
         self.device_runtime_status_label.setText(self._device_runtime_status_text())
         self._load_extension_state(
@@ -6562,6 +6849,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
         paths = build_data_paths(Path(data_root), vault or None)
         if not use_data_root_input or data_root == self._active_data_root():
             paths = materialize_data_directories(paths)
+        if (self.runtime_combo.currentText() == 'onnx' and self._current_device_value() == 'cuda'
+                and (self.model_edit.text().strip() or 'BAAI/bge-m3').lower() == 'baai/bge-m3'):
+            raise ValueError('ONNX requires Auto or CPU.' if self._language_code.startswith('en')
+                             else 'ONNX 请选择 Auto 或 CPU，CUDA 请选择 torch。')
         interval = float(self.interval_edit.text().strip() or '10.0')
         reranker_batch_cpu = int(self.reranker_batch_cpu_edit.text().strip() or '4')
         reranker_batch_cuda = int(self.reranker_batch_cuda_edit.text().strip() or '8')
@@ -6584,8 +6875,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
             vector_model=self.model_edit.text().strip() or 'BAAI/bge-m3',
             vector_runtime=self.runtime_combo.currentText().strip() or 'torch',
             vector_device=self._current_device_value(),
+            require_gpu=(self._current_device_value() == 'directml' or
+                         (self._current_device_value() == 'cuda' and getattr(self, '_require_gpu', False))),
             vector_local_files_only=self.local_only_check.isChecked(),
             reranker_enabled=self.reranker_enabled_check.isChecked(),
+            onnx_reranker_precision=self.rank_precision.currentData(),
             reranker_model=self.reranker_model_edit.text().strip() or 'BAAI/bge-reranker-v2-m3',
             reranker_batch_size_cpu=reranker_batch_cpu,
             reranker_batch_size_cuda=reranker_batch_cuda,
@@ -7011,14 +7305,19 @@ class ConfigWorkspace(QtWidgets.QWidget):
             QtWidgets.QMessageBox.critical(self, self._tr('data_root_switch_confirm_title'), str(exc))
             return
     def _mark_settings_changed(self):
-        self.save_state.setText('Unsaved · changing the model may require reindexing' if self._language_code.startswith('en')
-                                else '尚未保存 · 更换模型后可能需要重新建库')
+        en = self._language_code.startswith('en')
+        changed = (self.runtime_combo.currentText(), self.model_edit.text().strip()) != getattr(self, '_saved_model', None)
+        message = 'Unsaved changes' if en else '配置尚未保存'
+        if changed:
+            message += ' · Check the index after saving' if en else ' · 运行时或向量模型已更改，保存后请检查索引状态'
+        self.save_state.setText(message)
 
     def _save_only(self) -> None:
         try:
             pending_switch = self._has_pending_data_root_switch()
             config, paths = self._collect_config(False, use_data_root_input=False)
             save_config(config, paths)
+            self._saved_model = (config.vector_runtime, config.vector_model)
         except Exception as exc:
             self._append_log(f"{self._tr('save_failed_title')} · {exc}")
             QtWidgets.QMessageBox.critical(self, self._tr('save_failed_title'), str(exc))
@@ -7100,6 +7399,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             'model_text': self.model_edit.text(),
             'runtime': self.runtime_combo.currentText(),
             'device': self._current_device_value(),
+            'require_gpu': getattr(self, '_require_gpu', False),
             'interval_text': self.interval_edit.text(),
             'build_profile': self._build_profile_code(self.build_profile_combo.currentText()),
             'watch_peak': self._watch_peak_value(self.watch_peak_combo.currentText()),
@@ -7136,6 +7436,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.model_edit.setText(str(payload.get('model_text') or self.model_edit.text()))
             self.runtime_combo.setCurrentText(str(payload.get('runtime') or self.runtime_combo.currentText()))
             self._refresh_device_options(self._acceleration_payload)
+            self._require_gpu = bool(payload.get('require_gpu', getattr(self, '_require_gpu', False)))
             self._set_device_value(payload.get('device') or self._current_device_value())
             self.interval_edit.setText(str(payload.get('interval_text') or self.interval_edit.text()))
             self.build_profile_combo.setCurrentText(self._build_profile_label(payload.get('build_profile') or self._build_profile_code(self.build_profile_combo.currentText())))
@@ -7319,7 +7620,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         return QtWidgets.QMessageBox.StandardButton(box.exec())
     def _manual_model_context(self, config: AppConfig, paths) -> dict[str, str]:
         context = model_download_guidance_context(config, paths)
-        context['size'] = format_bytes(estimate_model_cache_bytes(config.vector_model, config.vector_runtime))
+        context['size'] = self._model_cost(config.vector_model, config.vector_runtime, Path(context['model_dir']))
         context['plain_text'] = self._tr(
             'manual_model_hint',
             size=context['size'],
@@ -7338,7 +7639,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
 
     def _manual_reranker_context(self, config: AppConfig, paths) -> dict[str, str]:
         context = reranker_download_guidance_context(config, paths)
-        context['size'] = format_bytes(estimate_model_cache_bytes(config.reranker_model, config.vector_runtime))
+        context['size'] = self._model_cost(config.reranker_model, rank_runtime(config, Path(context['model_dir'])), Path(context['model_dir']))
         context['plain_text'] = self._tr(
             'manual_model_hint',
             size=context['size'],
@@ -7402,10 +7703,20 @@ class ConfigWorkspace(QtWidgets.QWidget):
         if clicked is cancel_button:
             return None
         return None
+    def _model_cost(self, repo, runtime, folder):
+        from ..downloads import RANK, ORT_RANK, REPOS, missing
+        if repo == RANK and runtime.startswith('onnx'):
+            repo = ORT_RANK
+        if repo not in REPOS:
+            return format_bytes(estimate_model_cache_bytes(repo, runtime))
+        size = sum(n for _, n, _ in missing(repo, runtime, folder))
+        label = runtime.upper() + ' · onnx-community' if repo == ORT_RANK else runtime
+        return f'{format_bytes(size)} · {label}'
+
     def _choose_model_download_mode(self, task_label: str, config: AppConfig, paths) -> tuple[str, str | None] | None:
         model_dir = get_local_model_dir(config, paths)
         model_dir.mkdir(parents=True, exist_ok=True)
-        choice = self._ask_yes_no_cancel(self._tr('model_prompt_title'), self._tr('model_download_choice_body', task=task_label, model=config.vector_model, size=format_bytes(estimate_model_cache_bytes(config.vector_model, config.vector_runtime)), model_dir=model_dir))
+        choice = self._ask_yes_no_cancel(self._tr('model_prompt_title'), self._tr('model_download_choice_body', task=task_label, model=config.vector_model, size=self._model_cost(config.vector_model, config.vector_runtime, model_dir), model_dir=model_dir))
         if choice == QtWidgets.QMessageBox.StandardButton.Yes:
             self._append_log(self._tr('log_model_download_prompt'))
             source = self._ask_model_download_source()
@@ -7427,7 +7738,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _choose_reranker_download_mode(self, task_label: str, config: AppConfig, paths) -> tuple[str, str | None] | None:
         model_dir = get_local_reranker_dir(config, paths)
         model_dir.mkdir(parents=True, exist_ok=True)
-        choice = self._ask_yes_no_cancel(self._tr('model_prompt_title'), self._tr('reranker_download_choice_body', task=task_label, model=config.reranker_model, size=format_bytes(estimate_model_cache_bytes(config.reranker_model, config.vector_runtime)), model_dir=model_dir))
+        choice = self._ask_yes_no_cancel(self._tr('model_prompt_title'), self._tr('reranker_download_choice_body', task=task_label, model=config.reranker_model, size=self._model_cost(config.reranker_model, rank_runtime(config, model_dir), model_dir), model_dir=model_dir))
         if choice == QtWidgets.QMessageBox.StandardButton.Yes:
             self._append_log(self._tr('log_reranker_download_prompt'))
             source = self._ask_reranker_download_source()
@@ -7541,7 +7852,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         total = int(payload.get('total', 0) or 0)
         percent = float(payload.get('overall_percent', 0.0) or 0.0)
         if total > 0:
-            if percent <= 0.0 and current > 0:
+            if 'overall_percent' not in payload and current > 0:
                 percent = (current / max(total, 1)) * 100.0
             if stage == 'vectorizing':
                 encoded = max(0, min(int(payload.get('encoded_count', current) or current), total))
@@ -7606,6 +7917,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 metrics = self._tr('none_value')
         return self._tr('task_detail_rebuild_vector_tuning', profile=self._build_profile_label(str(payload.get('build_profile', 'balanced'))), encode_batch=encode_batch, write_batch=write_batch, metrics=metrics, action=self._tr(f"vector_tuning_action_{str(payload.get('tuning_action', 'steady')).strip().lower() or 'steady'}"), reason=self._tr(f"vector_tuning_reason_{str(payload.get('tuning_reason', 'stable')).strip().lower() or 'stable'}"), encoded_count=int(payload.get('encoded_count', 0) or 0), written_count=int(payload.get('written_count', 0) or 0), queue_depth=int(payload.get('write_queue_depth', 0) or 0), queue_capacity=int(payload.get('write_queue_capacity', 0) or 0), flush_count=int(payload.get('write_flush_count', 0) or 0), prepare_seconds=f"{float(payload.get('prepare_elapsed_total_ms', 0.0) or 0.0) / 1000.0:.1f}", write_seconds=f"{float(payload.get('write_elapsed_total_ms', 0.0) or 0.0) / 1000.0:.1f}")
     def _update_task_progress(self, payload: dict[str, object]) -> None:
+        previous = self._latest_task_progress or {}
+        if payload.get('resource_state') and previous.get('resource_state') != payload['resource_state']:
+            from ..resource_pacing import notice_text
+            self._append_log(notice_text(payload, self._language_code.startswith('en')))
         self._latest_task_progress = payload
         stage = str(payload.get('stage') or '').strip().lower()
         current = int(payload.get('current', 0) or 0)
@@ -7614,7 +7929,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         encoded = max(0, min(int(payload.get('encoded_count', current) or current), total)) if total > 0 else max(0, int(payload.get('encoded_count', current) or current))
         written = max(0, min(int(payload.get('written_count', current) or current), total)) if total > 0 else max(0, int(payload.get('written_count', current) or current))
         if total > 0:
-            if percent <= 0.0 and current > 0:
+            if 'overall_percent' not in payload and current > 0:
                 percent = (current / max(total, 1)) * 100.0
             if stage == 'vectorizing':
                 self._set_task_progress_counts(written, total, percent)
@@ -7635,6 +7950,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
             else:
                 self.task_percent_label.setText(self._tr('task_percent_idle'))
         eta_seconds = payload.get('eta_seconds')
+        if (stage == 'vectorizing' and previous.get('stage') == stage
+                and previous.get('written_count') == payload.get('written_count')
+                and previous.get('eta_seconds') is not None):
+            eta_seconds = previous['eta_seconds']
+            self._latest_task_progress = dict(payload, eta_seconds=eta_seconds)
         if eta_seconds is not None and not (self._rebuild_pause_event.is_set() and self._is_rebuild_task(self._active_task_key)):
             self._task_last_eta_text = self._tr('task_eta_label', value=format_duration(int(max(float(eta_seconds), 0.0))))
             self.task_eta_label.setText(self._task_last_eta_text)
@@ -7653,8 +7973,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.task_detail_label.setText(self._tr('task_detail_rebuild_rendering_progress', current=current, total=total) if total > 0 else self._tr('task_detail_rebuild_rendering'))
         elif stage == 'vectorizing':
             stage_status = str(payload.get('stage_status') or '').strip().lower()
-            if stage_status == 'loading_model' and current <= 0:
-                self._set_task_progress_busy()
+            if payload.get('resource_state'):
+                from ..resource_pacing import notice_text
+                detail = self._tr('task_detail_rebuild_vectorizing_counts', encoded=encoded, written=written, total=total)
+                self.task_detail_label.setText(detail + '\n' + notice_text(payload, self._language_code.startswith('en')))
+            elif stage_status == 'loading_model' and current <= 0:
                 self.task_detail_label.setText(self._tr('task_detail_rebuild_vector_loading'))
             else:
                 if stage_status == 'recovering':
@@ -7750,6 +8073,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._task_outcome_traceback = ''
         self._stop_task_feedback()
         if outcome_kind == 'success':
+            if self._is_rebuild_task(label_key):
+                self._set_task_progress_percent(100)
+                self.task_state_label.setText('Index built' if self._language_code.startswith('en') else '建库完成')
+                self.task_detail_label.clear()
+                self.task_percent_label.clear()
+                self.task_eta_label.clear()
+                self.task_elapsed_label.clear()
             if handler is not None:
                 handler(outcome_payload)
             self._handle_markdown_batch_outcome('success')
@@ -8055,12 +8385,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
             model=config.reranker_model,
             source=self._tr(f'model_source_{normalized_download_source}'),
         )
+        from ..reranker import reranker_repository
         self._start_download_task(
             label_key='bootstrap_reranker_button',
             config=config,
             paths=paths,
             download_kind='reranker',
-            repo_id=config.reranker_model,
+            repo_id=reranker_repository(config),
             target_dir=target_dir,
             hf_home_dir=paths.cache_dir / 'models' / '_hf_home',
             download_source=normalized_download_source,
@@ -8264,7 +8595,12 @@ class ConfigWorkspace(QtWidgets.QWidget):
             QtWidgets.QMessageBox.critical(self, self._tr('cannot_start_title'), str(exc))
             return
         backend_enabled = (config.vector_backend or 'disabled').strip().lower() not in {'', 'disabled', 'none', 'off'}
-        resolved_device = resolve_vector_device(config.vector_device)
+        from ..vector_index import planned_vector_device
+        resolved_device = planned_vector_device(config, paths)
+        if backend_enabled and config.fixed_gpu and resolved_device == 'unavailable':
+            self._append_log('GPU unavailable. Verify GPU or choose Auto.' if self._language_code.startswith('en')
+                             else '所选显卡加速不可用，请在「配置 → 索引与性能」重新验证显卡或选择 Auto。', focus_log=True)
+            return
         if backend_enabled and str(config.vector_device or '').strip().lower() == 'cuda' and resolved_device != 'cuda':
             self._append_log(self._tr('log_rebuild_cuda_fell_back_to_cpu'))
         if backend_enabled and not self._ensure_vector_runtime_ready(config):

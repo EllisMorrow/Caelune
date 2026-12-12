@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from .build_control import BuildPerformanceController
+from .resource_pacing import MemoryPacer
 from .canary_backend import CANARY_VECTOR_MODEL_ID, encode_batch_tensors, is_canary_vector_model
 from .config import AppConfig, DataPaths, build_data_paths
 from .data_root_bootstrap import resolve_active_data_root
@@ -236,6 +237,17 @@ def _query_memory_pressure_snapshot() -> dict[str, object]:
     }
 
 
+def _cuda_free():
+    import sys
+    torch = sys.modules.get('torch')
+    if torch is not None:
+        try:
+            return torch.cuda.mem_get_info()[0]
+        except (AttributeError, RuntimeError, AssertionError, OSError):
+            pass
+    return None
+
+
 def query_memory_pressure_snapshot() -> dict[str, object]:
     """Return the privacy-safe memory values used by query resource guards."""
 
@@ -394,6 +406,15 @@ class MissingRuntimeVectorIndex:
 
 
 class LanceDbVectorIndex:
+    def _embedding_device(self):
+        from . import onnx_encoder
+        if onnx_encoder.supported(self.config):
+            return onnx_encoder.device_for(self.config, self.paths, get_local_model_dir(self.config, self.paths))
+        device = resolve_vector_device(self.config.vector_device)
+        if device == 'directml' or (self.config.fixed_gpu and device != 'cuda'):
+            raise RuntimeError('GPU unavailable. 请检查当前模型的显卡加速设置，或选择 Auto。')
+        return device
+
     def __init__(
         self,
         config: AppConfig,
@@ -504,8 +525,6 @@ class LanceDbVectorIndex:
         reset_index: bool = True,
     ) -> None:
         self._ensure_no_active_writer(cancel_event=cancel_event)
-        if reset_index:
-            self.reset()
         if total is None:
             try:
                 total = len(documents)  # type: ignore[arg-type]
@@ -516,6 +535,8 @@ class LanceDbVectorIndex:
             try:
                 first_document = next(iterator)
             except StopIteration:
+                if reset_index:
+                    self.reset()
                 return
             documents = [first_document, *iterator]
             total = len(documents)
@@ -530,8 +551,32 @@ class LanceDbVectorIndex:
         write_flush_count = 0
         pressure_flush_count = 0
         staged_rows_hint = 0
-        resolved_device = resolve_vector_device(self.config.vector_device)
+        resolved_device = self._embedding_device()
         controller = BuildPerformanceController(self.config, resolved_device)
+        pacer = MemoryPacer(lambda notice: emit_vector_progress(
+            controller.snapshot(), stage_status='resource_pacing', extra=notice))
+
+        def available_gpu():
+            if resolved_device == 'directml':
+                return getattr(self._embedder, 'gpu_headroom', None)
+            if resolved_device == 'cuda':
+                sample = controller.monitor.sample(force=False)
+                used = getattr(sample, 'gpu_memory_used_mb', None)
+                total_mb = getattr(sample, 'gpu_memory_total_mb', None)
+                if used is not None and total_mb:
+                    return max(0, int((total_mb - used) * 1024**2))
+            return None
+
+        def wait_for_memory(seconds):
+            nonlocal pressure_wait_elapsed_ms
+            force_flush_event.set()
+            elapsed, _ = _sleep_with_controls(seconds, pause_event, cancel_event)
+            pressure_wait_elapsed_ms += elapsed * 1000
+            if writer_started:
+                check_writer_alive_or_raise()
+                observe_write_feedback(*drain_write_completions())
+
+        writer_started = False
         iterator = iter(documents)
         if resolved_device == 'cuda':
             write_queue_capacity = {'quiet': 2, 'balanced': 4, 'peak': 6}.get(controller.profile, 4)
@@ -591,6 +636,8 @@ class LanceDbVectorIndex:
                 elif encoded > processed:
                     payload['stage_status'] = 'writing' if encoded >= total else 'encoding'
                 payload.update(snapshot.to_progress_payload())
+                if pacer.state and stage_status != 'completed':
+                    payload.update(pacer.notice)
                 if extra:
                     payload.update(extra)
                 _emit_progress(on_progress, payload)
@@ -1037,7 +1084,7 @@ class LanceDbVectorIndex:
                 'truncated_count': truncated_count,
             }
 
-        def encode_batch_with_watchdog(batch_texts: list[str], batch_stats: dict[str, int]):
+        def encode_batch_with_watchdog(batch_texts: list[str], batch_stats: dict[str, int], retry_size: int):
             encode_started_at = time.perf_counter()
             encode_done = threading.Event()
 
@@ -1092,16 +1139,31 @@ class LanceDbVectorIndex:
             try:
                 return self._encode(
                     batch_texts,
-                    batch_size=min(len(batch_texts), controller.current_encode_batch_size),
+                    batch_size=retry_size,
                 )
             finally:
                 encode_done.set()
                 watchdog_thread.join(timeout=0.1)
 
         _wait_for_controls(pause_event, cancel_event)
+        wait_limit = None if cancel_event is not None else 15
+        pacer.check(controller.current_encode_batch_size, available_gpu,
+                    sleep=wait_for_memory, timeout=wait_limit)
         emit_vector_progress(controller.snapshot(), stage_status='loading_model')
         load_started = time.perf_counter()
-        embedder = self._load_embedder()
+        try:
+            embedder = self._load_embedder()
+        except RuntimeError as exc:
+            if resolved_device != 'cuda' or not _is_oom_error(exc):
+                raise
+            free = available_gpu()
+            if free is None or free >= 1024**3:
+                raise
+            # Drop the failed constructor traceback before waiting for capacity.
+            exc.__traceback__ = None
+            _release_vector_memory(clear_cuda=True)
+            pacer.check(1, available_gpu, sleep=wait_for_memory, timeout=wait_limit, after_gpu_oom=True)
+            embedder = self._load_embedder()
         model_load_elapsed_ms = max((time.perf_counter() - load_started) * 1000.0, 0.0)
         vector_text_char_limit = _infer_vector_text_char_limit(embedder, resolved_device=resolved_device)
         vector_batch_char_budget = _infer_vector_batch_char_budget(
@@ -1116,10 +1178,14 @@ class LanceDbVectorIndex:
             resolved_device,
             controller.profile,
         )
+        _wait_for_controls(pause_event, cancel_event)
+        if reset_index:
+            self.reset()
         writer_thread = threading.Thread(target=writer, daemon=True)
         self._register_active_writer(writer_thread, writer_abort)
         try:
             writer_thread.start()
+            writer_started = True
         except Exception:
             self._unregister_active_writer(writer_thread, writer_abort)
             raise
@@ -1132,7 +1198,8 @@ class LanceDbVectorIndex:
                 if guard_resource_pressure():
                     continue
 
-                desired_batch = max(controller.current_encode_batch_size, 1)
+                desired_batch = pacer.check(max(controller.current_encode_batch_size, 1), available_gpu,
+                                            sleep=wait_for_memory, timeout=wait_limit)
                 batch, batch_texts, batch_stats = collect_vector_batch(
                     desired_batch,
                     item_char_limit=vector_text_char_limit,
@@ -1151,14 +1218,18 @@ class LanceDbVectorIndex:
                     )
 
                 encode_elapsed_ms = 0.0
+                retry_size = min(len(batch_texts), controller.current_encode_batch_size)
+                waited_for_gpu = False
                 while True:
                     started = time.perf_counter()
                     try:
-                        vectors = encode_batch_with_watchdog(batch_texts, batch_stats)
+                        vectors = encode_batch_with_watchdog(batch_texts, batch_stats, retry_size)
                         encode_elapsed_ms = max((time.perf_counter() - started) * 1000.0, 0.0)
                         break
                     except RuntimeError as exc:
-                        if _is_oom_error(exc) and controller.current_encode_batch_size > controller.min_encode_batch_size:
+                        if _is_oom_error(exc) and retry_size > 1:
+                            retry_size = max(1, retry_size // 2)
+                            exc.__traceback__ = None
                             _release_vector_memory(clear_cuda=True)
                             tuning = controller.note_oom()
                             emit_vector_progress(tuning, stage_status='recovering')
@@ -1167,6 +1238,14 @@ class LanceDbVectorIndex:
                             if was_paused:
                                 pressure_stall_started_at = None
                             continue
+                        if _is_oom_error(exc) and resolved_device == 'cuda' and not waited_for_gpu:
+                            free = available_gpu()
+                            if free is not None and free < 1024**3:
+                                exc.__traceback__ = None
+                                _release_vector_memory(clear_cuda=True)
+                                pacer.check(1, available_gpu, sleep=wait_for_memory, timeout=wait_limit, after_gpu_oom=True)
+                                waited_for_gpu = True
+                                continue
                         if _is_oom_error(exc):
                             emit_vector_progress(controller.snapshot(action='hold', reason='oom_exhausted'), stage_status='resource_pressure_stalled')
                         raise
@@ -1262,6 +1341,12 @@ class LanceDbVectorIndex:
         self._ensure_no_active_writer(cancel_event=cancel_event)
         chunk_ids = [str(item.get("chunk_id", "")).strip() for item in documents if str(item.get("chunk_id", "")).strip()]
         if chunk_ids:
+            def notify(data):
+                _emit_progress(on_progress, dict(data, stage='vectorizing', current=0, total=len(documents)))
+
+            MemoryPacer(notify).check(1, sleep=lambda delay: _sleep_with_controls(delay, pause_event, cancel_event),
+                                      timeout=None if cancel_event is not None else 15)
+            _wait_for_controls(pause_event, cancel_event)
             self.delete(chunk_ids)
         # Reuse the rebuild pipeline so incremental upserts inherit the same
         # batching, watchdog, and cooperative cancel behavior as full rebuilds.
@@ -1328,7 +1413,7 @@ class LanceDbVectorIndex:
         vector = self._encode(["模型预热"])[0]
         acceleration = detect_acceleration()
         requested_device = (self.config.vector_device or "cpu").lower()
-        resolved_device = resolve_vector_device(self.config.vector_device)
+        resolved_device = self._embedding_device()
         return {
             "backend": "lancedb",
             "model": self.config.vector_model,
@@ -1461,13 +1546,26 @@ class LanceDbVectorIndex:
         if prior_failure:
             raise RuntimeError(f'Semantic vector execution was disabled for this query after an earlier failure: {prior_failure}')
         requested_device = (self.config.vector_device or 'auto').strip().lower() or 'auto'
-        resolved_device = resolve_vector_device(self.config.vector_device)
+        resolved_device = self._embedding_device()
+        if semantic_query_session_active() or batch_size is None:
+            def gpu_free():
+                if resolved_device == 'cuda':
+                    return _cuda_free()
+                return getattr(self._embedder, 'gpu_headroom', None)
+
+            batch_size = MemoryPacer().check(batch_size or self.config.vector_batch_size or 16, gpu_free)
         memory_pressure: dict[str, object] = {}
         memory_pressure_reason = ''
         if semantic_query_session_active() and resolved_device == 'cuda':
             memory_pressure = _query_memory_pressure_snapshot()
             memory_pressure_reason = str(memory_pressure.get('reason') or '')
+            # Moving GPU weights to RAM when only physical RAM is tight
+            # increases host pressure. Keep the separate Windows commit guard.
+            if memory_pressure_reason == 'low-physical-memory':
+                memory_pressure_reason = ''
             if memory_pressure_reason:
+                if self.config.fixed_gpu:
+                    raise MemoryError('GPU · 系统内存不足，请释放资源后重试或选择 Auto。')
                 mark_semantic_query_cuda_memory_failure()
                 resolved_device = 'cpu'
                 LOGGER.warning(
@@ -1489,7 +1587,7 @@ class LanceDbVectorIndex:
                     'memory_pressure': dict(memory_pressure),
                 })
                 self._last_execution_report = report
-            if not semantic_query_session_active() or resolved_device != 'cuda' or not _is_memory_pressure_exception(exc):
+            if self.config.fixed_gpu or not semantic_query_session_active() or resolved_device != 'cuda' or not _is_memory_pressure_exception(exc):
                 mark_semantic_query_vector_failure(exc.__class__.__name__)
                 raise
 
@@ -1563,6 +1661,8 @@ class LanceDbVectorIndex:
             embedder = self._load_embedder()
             report['model_device'] = str(getattr(embedder, 'device', '') or '')
             report['actual_device'] = str(getattr(embedder, 'device', '') or resolved_device)
+            if self.config.fixed_gpu and not report['actual_device'].startswith(resolved_device):
+                raise RuntimeError('The loaded embedding model does not use the selected GPU.')
             if resolved_device == 'cuda':
                 with _runtime_import_environment(component_id='semantic-core'):
                     import torch
@@ -1591,6 +1691,11 @@ class LanceDbVectorIndex:
                     normalize_embeddings=True,
                 )
             report['elapsed_ms'] = max(int((time.perf_counter() - started_at) * 1000), 0)
+            if self.config.vector_runtime == 'onnx':
+                report['actual_device'] = str(getattr(embedder, 'device', resolved_device))
+                report['model_device'] = report['actual_device']
+                if getattr(embedder, 'fallback', False):
+                    report['fallback_reason'] = 'directml_to_cpu'
             self._last_execution_report = report
             return vectors
         except Exception as exc:
@@ -1604,6 +1709,25 @@ class LanceDbVectorIndex:
         if self._embedder is None:
             self._embedder = self._embedder_factory()
         return self._embedder
+
+    def release_idle_encoder_if_needed(self) -> None:
+        # The vector search has completed. Drop only this encoder's references
+        # before loading a second large model, never close another task's handle.
+        if self._embedder is None:
+            return
+        device = str(getattr(self._embedder, 'device', 'cpu'))
+        memory = _query_memory_pressure_snapshot()
+        available = memory.get('available_physical_bytes')
+        gpu = getattr(self._embedder, 'gpu_headroom', None)
+        if device.startswith('cuda'):
+            gpu = _cuda_free()
+        if not any(x is not None and x < 4 * 1024**3 for x in (available, gpu)):
+            return
+        for key in list(_EMBEDDER_CACHE):
+            if _EMBEDDER_CACHE.get(key) is self._embedder:
+                _EMBEDDER_CACHE.pop(key, None)
+        self._embedder = None
+        _release_vector_memory(clear_cuda=device.startswith('cuda'))
 
     def _discard_embedder(self, *, device: str, clear_cuda: bool) -> None:
         embedder = self._embedder
@@ -1627,13 +1751,20 @@ class LanceDbVectorIndex:
 
         prepare_local_model_snapshot(self.config, self.paths, allow_download=True)
         runtime_name = (self.config.vector_runtime or "torch").lower()
-        resolved_device = resolve_vector_device(self.config.vector_device)
-        cache_key = (str(local_model_dir), runtime_name, resolved_device)
+        resolved_device = self._embedding_device()
+        cache_key = (str(local_model_dir), runtime_name + (':fixed' if self.config.fixed_gpu else ''), resolved_device)
         cached = _EMBEDDER_CACHE.get(cache_key)
         if cached is not None:
             return cached
         if is_canary_vector_model(self.config.vector_model):
             embedder = _TorchCanaryEmbedder(device=resolved_device)
+            _EMBEDDER_CACHE[cache_key] = embedder
+            return embedder
+
+        from . import onnx_encoder
+        if onnx_encoder.supported(self.config):
+            embedder = onnx_encoder.OnnxEncoder(self.paths, local_model_dir, resolved_device)
+            embedder.fixed_gpu = self.config.fixed_gpu
             _EMBEDDER_CACHE[cache_key] = embedder
             return embedder
 
@@ -1749,7 +1880,7 @@ _LOCAL_TOKENIZER_MISTRAL_MODEL_TYPES = {
 _LOCAL_TOKENIZER_TRANSFORMERS_BUG_MAX_VERSION = (4, 57, 2)
 
 
-def build_repo_download_guidance_context(repo_id: str, model_dir: Path, hf_home_dir: Path) -> dict[str, str]:
+def build_repo_download_guidance_context(repo_id: str, model_dir: Path, hf_home_dir: Path, runtime: str = 'torch') -> dict[str, str]:
     repo_name = str(repo_id or "BAAI/bge-m3").strip() or "BAAI/bge-m3"
     model_dir.mkdir(parents=True, exist_ok=True)
     hf_home_dir.mkdir(parents=True, exist_ok=True)
@@ -1760,8 +1891,8 @@ def build_repo_download_guidance_context(repo_id: str, model_dir: Path, hf_home_
         "official_url": f"https://huggingface.co/{repo_name}",
         "mirror_url": f"https://hf-mirror.com/{repo_name}",
         "install_cli_command": 'PowerShell -ExecutionPolicy Bypass -NoProfile -Command "irm https://hf.co/cli/install.ps1 | iex"',
-        "official_download_command": _build_model_download_command(repo_name, model_dir, hf_home_dir, use_mirror=False),
-        "mirror_download_command": _build_model_download_command(repo_name, model_dir, hf_home_dir, use_mirror=True),
+        "official_download_command": _build_model_download_command(repo_name, model_dir, hf_home_dir, runtime=runtime, use_mirror=False),
+        "mirror_download_command": _build_model_download_command(repo_name, model_dir, hf_home_dir, runtime=runtime, use_mirror=True),
     }
 
 
@@ -1771,13 +1902,17 @@ def model_download_guidance_context(config: AppConfig, paths: DataPaths) -> dict
     model_dir = get_local_model_dir(config, paths)
     hf_home_dir = model_root / "_hf_home"
     model_root.mkdir(parents=True, exist_ok=True)
-    return build_repo_download_guidance_context(model_name, model_dir, hf_home_dir)
+    return build_repo_download_guidance_context(model_name, model_dir, hf_home_dir, config.vector_runtime)
 
 
 def is_local_model_ready(config: AppConfig, paths: DataPaths) -> bool:
     if is_canary_vector_model(config.vector_model):
         return True
-    return _is_model_dir_ready(get_local_model_dir(config, paths), config.vector_runtime)
+    from . import onnx_encoder
+    model = get_local_model_dir(config, paths)
+    if onnx_encoder.supported(config) and not onnx_encoder.complete(model):
+        return False
+    return _is_model_dir_ready(model, config.vector_runtime)
 
 
 def prepare_local_model_snapshot(
@@ -1811,6 +1946,7 @@ def prepare_local_model_snapshot(
         download_hf_repo_snapshot(
             repo_id=str(config.vector_model or '').strip() or 'BAAI/bge-m3',
             local_dir=local_model_dir,
+            runtime=config.vector_runtime,
             hf_home_dir=hf_home_dir,
             local_files_only=bool(config.vector_local_files_only),
             download_source=download_source,
@@ -1830,6 +1966,9 @@ def prepare_local_model_snapshot(
             "本地模型目录存在，但内容不完整。请先重新运行下载模型，"
             "或清理 cache/models 后重新下载。"
         )
+    from . import onnx_encoder
+    device = (onnx_encoder.device_for(config, paths, local_model_dir)
+              if onnx_encoder.supported(config) else resolve_vector_device(config.vector_device))
     _emit_model_download_log(download_log, f'模型目录校验通过：{local_model_dir}')
 
     return {
@@ -1838,7 +1977,7 @@ def prepare_local_model_snapshot(
         "local_model_dir": str(local_model_dir),
         "model_ready": True,
         "requested_device": (config.vector_device or "auto").strip().lower() or "auto",
-        "resolved_device": resolve_vector_device(config.vector_device),
+        "resolved_device": device,
     }
 
 
@@ -3360,8 +3499,24 @@ def get_device_options() -> list[str]:
     return options
 
 
+def planned_vector_device(config, paths):
+    """Describe the selected runtime without probing CUDA for ONNX."""
+    from . import onnx_encoder
+    if onnx_encoder.supported(config):
+        try:
+            return onnx_encoder.device_for(config, paths, get_local_model_dir(config, paths))
+        except (RuntimeError, ValueError):
+            return 'unavailable'
+    device = resolve_vector_device(config.vector_device)
+    if device == 'directml' or (config.fixed_gpu and device != 'cuda'):
+        return 'unavailable'
+    return device
+
+
 def resolve_vector_device(device_name: str | None) -> str:
     requested = (device_name or "cpu").strip().lower() or "cpu"
+    if requested == 'directml':
+        return requested
     if requested != 'cpu' and semantic_query_cuda_memory_failed():
         return 'cpu'
     acceleration = detect_acceleration()
@@ -3602,6 +3757,13 @@ def runtime_dependency_issue(config: AppConfig, *, force_refresh: bool = False) 
     if backend in {'', 'disabled', 'none', 'off'}:
         return None
     runtime_name = (config.vector_runtime or 'torch').strip().lower() or 'torch'
+    from .onnx_encoder import supported, tokenizer_root
+    if supported(config):
+        if not runtime_component_status('vector-store').get('ready'):
+            return 'ONNX 需要「运行组件 → 索引与存储支撑」。'
+        if not tokenizer_root(_preferred_runtime_dir_path()):
+            return '请在「索引与性能」准备 ONNX 分词组件。'
+        return None
     runtime_state = inspect_runtime_environment()
     acceleration = detect_acceleration(force_refresh=force_refresh)
     failures: list[str] = []
@@ -3860,6 +4022,8 @@ def _download_repo_snapshot_via_huggingface(
     tqdm_class = _build_snapshot_download_tqdm_class(download_log, repo_id)
     if tqdm_class is not None:
         snapshot_kwargs['tqdm_class'] = tqdm_class
+    if endpoint:
+        snapshot_kwargs['token'] = False
     snapshot_download(endpoint=endpoint, **snapshot_kwargs)
     return str(local_dir)
 
@@ -3901,7 +4065,11 @@ def download_hf_repo_snapshot(
     download_source: str = 'official',
     download_log: Callable[[str], None] | None = None,
     missing_dependency_message: str,
+    runtime: str = 'torch',
 ) -> str:
+    from .downloads import REPOS, download_model
+    if not local_files_only and repo_id in REPOS:
+        return download_model(repo_id, runtime, local_dir, download_source, download_log)
     local_dir.parent.mkdir(parents=True, exist_ok=True)
     hf_home_dir.mkdir(parents=True, exist_ok=True)
     _configure_huggingface_environment(hf_home_dir)
@@ -3993,7 +4161,7 @@ def _should_retry_model_download_via_official(
     )
 
 
-def _build_model_download_command(repo_id: str, model_dir: Path, hf_home_dir: Path, *, use_mirror: bool) -> str:
+def _build_model_download_command(repo_id: str, model_dir: Path, hf_home_dir: Path, *, use_mirror: bool, runtime: str = 'torch') -> str:
     command_parts = [
         f"$target = {_powershell_literal(model_dir)}",
         f"$hfHome = {_powershell_literal(hf_home_dir)}",
@@ -4003,7 +4171,14 @@ def _build_model_download_command(repo_id: str, model_dir: Path, hf_home_dir: Pa
     if use_mirror:
         command_parts.append(f"$env:HF_ENDPOINT = {_powershell_literal(_MODEL_DOWNLOAD_MIRROR_ENDPOINT)}")
     exclude_args = " ".join(_powershell_literal(pattern) for pattern in _MODEL_DOWNLOAD_IGNORE_PATTERNS)
-    command_parts.append(f"hf download {_powershell_literal(repo_id)} --local-dir $target --exclude {exclude_args}")
+    from .downloads import REPOS, selected_files
+    if repo_id in REPOS:
+        names = ' '.join(_powershell_literal(name) for name in selected_files(repo_id, runtime))
+        if use_mirror:
+            command_parts.append("$env:HF_HUB_DISABLE_IMPLICIT_TOKEN = '1'")
+        command_parts.append(f"hf download {_powershell_literal(repo_id)} {names} --revision {REPOS[repo_id][0]} --local-dir $target")
+    else:
+        command_parts.append(f"hf download {_powershell_literal(repo_id)} --local-dir $target --exclude {exclude_args}")
     command = "; ".join(command_parts)
     return f'PowerShell -ExecutionPolicy Bypass -NoProfile -Command "{command}"'
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..resource_pacing import notice_text
 from ..clipboard import copy_text
 from ..config import ensure_data_paths, normalize_vault_path
 from ..service import OmniClipService
@@ -469,6 +470,13 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.log_copy_raw.setEnabled(False)
         self.log_copy_raw.clicked.connect(self._copy_raw_diagnostics)
         self.log_diagnostics.toggled.connect(self.log_copy_raw.setVisible)
+        en = self._language_code.startswith('en')
+        self.log_copy_safe = QtWidgets.QPushButton('Copy safe summary' if en else '复制脱敏摘要', self.log_panel)
+        self.log_copy_safe.setToolTip('Counts and devices only' if en else '仅复制查询计数和设备类型，不含原文、路径和查询词。')
+        self.log_copy_safe.clicked.connect(self._copy_safe_diagnostics)
+        self.log_copy_safe.hide()
+        self.log_diagnostics.toggled.connect(self.log_copy_safe.setVisible)
+        self.log_panel.header_layout.addWidget(self.log_copy_safe)
         self.log_panel.header_layout.addWidget(self.log_copy_raw)
         self.log_filter = QtWidgets.QComboBox()
         self.log_filter.addItems(['All', 'Queries', 'Background', 'Warnings / errors'] if self._en else
@@ -1204,7 +1212,13 @@ class QueryWorkspace(QtWidgets.QWidget):
 
     def _refresh_page_blocklist_summary(self) -> None:
         enabled, total = count_enabled_page_filter_rules(getattr(self._config, 'page_blocklist_rules', '') or '')
-        self.page_blocklist_summary_label.setText(self._tr('page_blocklist_summary', enabled=enabled, total=total))
+        en = self._language_code.startswith('en')
+        kinds = [label for attr, label in (('rag_filter_core_enabled', 'Basic' if en else '基础'),
+                                          ('rag_filter_extended_enabled', 'Extended' if en else '扩展'),
+                                          ('rag_filter_custom_rules', 'Custom' if en else '自定义'))
+                 if str(getattr(self._config, attr, '') or '').strip()]
+        privacy = (' · Context filters · ' if en else ' · 上下文隐私保护 · ') + (' / '.join(kinds) or ('Off' if en else '关闭'))
+        self.page_blocklist_summary_label.setText(self._tr('page_blocklist_summary', enabled=enabled, total=total) + privacy)
 
     def _refresh_query_limit_hint(self) -> None:
         self.query_limit_hint_label.setText(
@@ -1238,6 +1252,12 @@ class QueryWorkspace(QtWidgets.QWidget):
             if self._cancelling:
                 stage = 'Cancelling' if self._en else '正在取消'
             progress = self._query_progress_payload or {}
+            if not self._cancelling and progress.get('resource_state'):
+                self.query_status_banner.setVisible(True)
+                if progress['resource_state'] == 'waiting':
+                    stage = 'Waiting for memory' if self._en else '等待资源'
+                elif progress['resource_state'] == 'limited':
+                    stage = 'Low memory' if self._en else '低资源运行'
             prefix = f"{progress['vault_index']}/{progress['vault_total']} · " if progress.get('vault_total', 0) > 1 else ''
             chip_text = f'{prefix}{stage}'
             if not self._cancelling and percent > 0:
@@ -1265,7 +1285,8 @@ class QueryWorkspace(QtWidgets.QWidget):
             self._set_query_status(
                 mode='running',
                 title=self._tr('query_status_running_title', percent=percent),
-                detail=query_progress_detail(payload, translate=self._tr),
+                detail=(notice_text(payload, self._language_code.startswith('en')) if payload.get('resource_state')
+                        else query_progress_detail(payload, translate=self._tr)),
             )
             return
         if self._external_blocked:
@@ -1623,6 +1644,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         completion = self._tr('activity_query_complete', count=len(hits)) if started is None else self._tr(
             'activity_query_complete_timed', count=len(hits), elapsed=time.monotonic() - started,
         )
+        self.query_status_button.setToolTip(completion + (' · See Activity Log' if self._language_code.startswith('en') else ' · 设备与来源详见活动日志'))
         sections = [completion, f'  {payload.query_text}']
         if copy_requested and hits:
             sections.append(status)
@@ -1634,7 +1656,7 @@ class QueryWorkspace(QtWidgets.QWidget):
         reranker = getattr(insights, 'reranker', None)
         if reranker is not None and getattr(reranker, 'enabled', False):
             if getattr(reranker, 'applied', False):
-                sections.append(self._tr('log_reranker_applied', device=reranker.resolved_device, count=reranker.reranked_count))
+                sections.append(self._tr('log_reranker_applied', device=getattr(reranker, 'actual_device', '') or reranker.resolved_device, count=reranker.reranked_count))
             elif not requirements:
                 sections.append(self._tr('log_reranker_skipped', reason=reranker.skipped_reason or self._tr('none_value')))
         if requirements and not source_lines:
@@ -1828,12 +1850,42 @@ class QueryWorkspace(QtWidgets.QWidget):
             lines.extend(f'  {key} · {value}' for key, value in fields.items())
         return '\n'.join(lines)
 
+    def _copy_safe_diagnostics(self):
+        rows = []
+        for line in self._log_lines:
+            stamp, sep, raw = line.partition('  QUERY_STAGE ')
+            if not sep or len(stamp) != 8:
+                continue
+            data = self._diagnostic_fields(raw)
+            row = {key: data[key] for key in ('lexical_candidates_raw', 'vector_candidates_raw',
+                                              'final_after_filters', 'reranker_applied')
+                   if type(data.get(key)) in (int, bool)}
+            for key in ('vector_actual_device', 'reranker_actual_device'):
+                value = data.get(key)
+                if value in ('directml', 'cpu', 'cuda', 'cuda:0'):
+                    row[key] = value
+            if row:
+                rows.append(row)
+        en = self._language_code.startswith('en')
+        if rows:
+            QtWidgets.QApplication.clipboard().setText(json.dumps(rows, indent=2))
+            self.statusMessageChanged.emit('Summary copied' if en else '已复制脱敏摘要')
+        else:
+            self.statusMessageChanged.emit('No diagnostics yet' if en else '尚无查询诊断数据，剪贴板未更改')
+
     def _copy_raw_diagnostics(self) -> None:
         raw = [
             line for line, (_, technical) in zip(self._log_lines, self._activity_entries)
             if technical
         ]
         if raw:
+            en = self._language_code.startswith('en')
+            choice = QtWidgets.QMessageBox.StandardButton
+            if QtWidgets.QMessageBox.question(self, self._tr('activity_copy_raw'),
+                    'Raw logs may contain queries and local paths. Copy anyway?' if en else
+                    '原始诊断可能包含查询词、用户名和本地路径。对外分享建议使用「复制脱敏摘要」。仍要复制原始诊断吗？',
+                    choice.Yes | choice.No, choice.No) != choice.Yes:
+                return
             QtWidgets.QApplication.clipboard().setText('\n\n'.join(raw))
             self.statusMessageChanged.emit(self._tr('activity_raw_copied'))
 

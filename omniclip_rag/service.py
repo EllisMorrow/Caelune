@@ -46,7 +46,8 @@ from .preflight import estimate_storage_for_vault
 from .runtime_recovery import record_runtime_incident
 from .storage import MetadataStore, _build_fts_query
 from .timing import BuildEtaTracker, append_build_history, build_history_file, estimate_remaining_build_seconds, find_matching_history
-from .vector_index import cached_acceleration_snapshot, create_vector_index, detect_acceleration, inspect_runtime_environment, is_local_model_ready, prepare_local_model_snapshot, query_cuda_memory_requirements, query_memory_pressure_snapshot, release_process_vector_resources, resolve_vector_device, resolve_vector_device_cached, runtime_dependency_issue, runtime_trace_metadata, semantic_query_session
+from .resource_pacing import progress_scope
+from .vector_index import cached_acceleration_snapshot, create_vector_index, detect_acceleration, inspect_runtime_environment, is_local_model_ready, prepare_local_model_snapshot, query_cuda_memory_requirements, query_memory_pressure_snapshot, release_process_vector_resources, planned_vector_device, resolve_vector_device_cached, runtime_dependency_issue, runtime_trace_metadata, semantic_query_session
 from .runtime_layout import list_pending_runtime_updates, load_runtime_component_registry, runtime_component_registry_path
 
 try:
@@ -496,7 +497,7 @@ class OmniClipService:
         model_ready = (not vector_enabled) or is_local_model_ready(self.config, self.paths)
         history_entry = find_matching_history(self._build_history_file, self.config)
         eta_tracker = BuildEtaTracker(self.config, history_entry=history_entry, vector_enabled=vector_enabled, model_ready=model_ready)
-        resolved_device = resolve_vector_device(self.config.vector_device)
+        resolved_device = planned_vector_device(self.config, self.paths)
         LOGGER.info(
             'Starting full rebuild: resume=%s requested_device=%s resolved_device=%s build_profile=%s vector_backend=%s files=%s.',
             resume,
@@ -506,6 +507,8 @@ class OmniClipService:
             getattr(self.config, 'vector_backend', 'disabled'),
             total_files,
         )
+        if vector_enabled and self.config.fixed_gpu and resolved_device == 'unavailable':
+            raise RuntimeError('GPU unavailable. 请在「配置 → 索引与性能」重新验证显卡或选择 Auto。')
         if str(getattr(self.config, 'vector_device', '') or '').strip().lower() == 'cuda' and resolved_device != 'cuda':
             LOGGER.warning('CUDA was requested for rebuild, but Caelune fell back to %s.', resolved_device)
 
@@ -595,7 +598,7 @@ class OmniClipService:
                         'last_progress_at': now,
                     }
                 )
-                if previous_signature != signature:
+                if previous_signature != signature or payload.get('resource_state') == 'waiting':
                     watchdog_state['forward_signature'] = signature
                     watchdog_state['last_forward_at'] = now
 
@@ -808,7 +811,7 @@ class OmniClipService:
             vector_metrics: dict[str, object] = {}
 
             def emit_vector_progress(progress: dict[str, object]) -> None:
-                current = max(0, int(progress.get('current', resume_vector_from) or resume_vector_from))
+                current = max(0, int(progress.get('written_count', progress.get('current', resume_vector_from)) or resume_vector_from))
                 total = max(0, int(progress.get('total', total_documents) or total_documents))
                 eta_seconds, overall_percent = eta_tracker.estimate(
                     stage='vectorizing',
@@ -1331,6 +1334,8 @@ class OmniClipService:
         if policy:
             return policy
         configured = str(configured_device or 'auto').strip().lower()
+        if configured == 'directml':
+            return 'require-directml'
         return 'prefer-cuda' if configured in {'auto', 'cuda', 'gpu'} else 'prefer-cpu'
 
     @staticmethod
@@ -1504,7 +1509,7 @@ class OmniClipService:
             'vector_rows_in_scope': int(vector_rows_in_scope),
             'embedding_model_id': self.config.vector_model,
             'reranker_model_id': getattr(self.config, 'reranker_model', ''),
-            'resolved_device': resolve_vector_device(self.config.vector_device),
+            'resolved_device': planned_vector_device(self.config, self.paths),
             'torch_cuda_build': str(acceleration_payload.get('torch_cuda_build') or ''),
             'cuda_is_available': bool(acceleration_payload.get('cuda_available')),
             'gpu_execution_state': str(acceleration_payload.get('gpu_execution_state') or ''),
@@ -1553,7 +1558,7 @@ class OmniClipService:
             'vector_exception_class': vector_exception_class,
             'vector_exception_message': vector_exception_message,
             'vector_requested_device': str(vector_execution.get('requested_device') or (self.config.vector_device or 'auto')),
-            'vector_resolved_device': str(vector_execution.get('resolved_device') or resolve_vector_device(self.config.vector_device)),
+            'vector_resolved_device': str(vector_execution.get('resolved_device') or planned_vector_device(self.config, self.paths)),
             'vector_model_device': str(vector_execution.get('model_device') or ''),
             'vector_actual_device': str(vector_execution.get('actual_device') or ''),
             'vector_cuda_peak_mem_before': int(vector_execution.get('cuda_peak_mem_before') or 0),
@@ -1780,7 +1785,8 @@ class OmniClipService:
                         else:
                             try:
                                 trace_vector_query_executed = True
-                                vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit, **scope_kwargs)}
+                                with progress_scope(lambda data: _emit_query_progress(on_progress, 'vector', percent=28, **data)):
+                                    vector_candidates = {item.chunk_id: item.score for item in self.vector_index.search(query_text, vector_limit, **scope_kwargs)}
                                 last_execution_fn = getattr(self.vector_index, 'last_execution_report', None)
                                 if callable(last_execution_fn):
                                     vector_execution = dict(last_execution_fn() or {})
@@ -1792,9 +1798,16 @@ class OmniClipService:
                                 elif str(vector_execution.get('fallback_reason') or '') == 'cuda_memory_to_cpu':
                                     runtime_warnings.append('markdown_vector_cuda_memory_to_cpu')
                                     fallback_reason = 'vector_cuda_memory_to_cpu'
+                                elif vector_execution.get('actual_device') == 'directml':
+                                    runtime_warnings.append('markdown_vector_directml_ready')
+                                elif vector_execution.get('fallback_reason') == 'directml_to_cpu':
+                                    runtime_warnings.append('markdown_vector_directml_fallback')
+                                    fallback_reason = 'directml_to_cpu'
+                                elif self.config.vector_runtime == 'onnx' and vector_execution.get('actual_device') == 'cpu':
+                                    runtime_warnings.append('markdown_vector_onnx_cpu')
                                 elif str(vector_execution.get('actual_device') or '').startswith('cuda'):
                                     runtime_warnings.append('markdown_vector_cuda_ready')
-                                elif resolve_vector_device(self.config.vector_device) == 'cpu':
+                                elif planned_vector_device(self.config, self.paths) == 'cpu':
                                     runtime_warnings.append('markdown_vector_cpu_ready')
                             except Exception as exc:
                                 trace_vector_error_class = exc.__class__.__name__
@@ -1887,12 +1900,20 @@ class OmniClipService:
         rerank_started_at = time.perf_counter()
         if reranker_enabled:
             _emit_query_progress(on_progress, 'rerank', percent=68, candidates=rerank_limit, limit=limit)
-            reranked_hits, rerank_outcome = self.reranker.rerank(query_text, eligible_hits, rerank_limit)
+            release_idle = getattr(self.vector_index, 'release_idle_encoder_if_needed', None)
+            if rerank_limit > 1 and callable(release_idle):
+                release_idle()
+            with progress_scope(lambda data: _emit_query_progress(on_progress, 'rerank', percent=68, **data)):
+                reranked_hits, rerank_outcome = self.reranker.rerank(query_text, eligible_hits, rerank_limit)
         else:
             reranked_hits = eligible_hits
             rerank_outcome = RerankOutcome(enabled=bool(getattr(self.config, 'reranker_enabled', False)), applied=False, skipped_reason='disabled' if normalized_query_mode != 'hybrid' else 'disabled')
         if bool(getattr(rerank_outcome, 'applied', False)) and str(getattr(rerank_outcome, 'actual_device', '') or '').startswith('cuda'):
             runtime_warnings.append('markdown_reranker_cuda_ready')
+        elif rerank_outcome.applied and getattr(rerank_outcome, 'actual_device', '') == 'directml':
+            runtime_warnings.append('markdown_reranker_dml')
+        elif rerank_outcome.applied and getattr(rerank_outcome, 'resolved_device', '') == 'directml':
+            runtime_warnings.append('markdown_reranker_dml_fallback')
         reranker_fallback_reason = str(getattr(rerank_outcome, 'fallback_reason', '') or '')
         reranker_skip_reason = str(getattr(rerank_outcome, 'skipped_reason', '') or '')
         if reranker_fallback_reason in {
@@ -1927,7 +1948,7 @@ class OmniClipService:
         insights.runtime_warnings = tuple(dict.fromkeys(runtime_warnings))
         insights.reranker = rerank_outcome
         insights.recommendation = self._query_runtime_advisor.record_and_recommend(
-            resolved_device=resolve_vector_device(self.config.vector_device),
+            resolved_device=planned_vector_device(self.config, self.paths),
             query_limit=limit,
             elapsed_ms=insights.elapsed_ms,
             selected_hits=len(finalized_hits),

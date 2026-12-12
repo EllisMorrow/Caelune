@@ -367,9 +367,12 @@ class RerankerTests(unittest.TestCase):
         self.assertIn('https://hf-mirror.com/', result['mirror_url'])
         self.assertIn('hf download', result['official_download_command'])
         self.assertIn('HF_ENDPOINT', result['mirror_download_command'])
-        for pattern in _MODEL_DOWNLOAD_IGNORE_PATTERNS:
-            self.assertIn(pattern, result['official_download_command'])
-            self.assertIn(pattern, result['mirror_download_command'])
+        for key in ('official_download_command', 'mirror_download_command'):
+            self.assertIn('--revision', result[key])
+            self.assertIn('model.safetensors', result[key])
+            self.assertNotIn('onnx/', result[key])
+            for pattern in _MODEL_DOWNLOAD_IGNORE_PATTERNS:
+                self.assertNotIn(pattern, result[key])
 
     def test_cross_encoder_reranker_warmup_forwards_download_source_and_log(self) -> None:
         paths = ensure_data_paths(str(TEST_DATA_ROOT / 'warmup_download_source'))

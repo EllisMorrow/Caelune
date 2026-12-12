@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--download-worker', action='store_true')
     parser.add_argument('--download-kind', default='')
     parser.add_argument('--repo-id', default='')
+    parser.add_argument('--download-runtime', choices=('torch', 'onnx', 'onnx-fp32', 'onnx-fp16'), default='torch')
     parser.add_argument('--target-dir', default='')
     parser.add_argument('--hf-home', default='')
     parser.add_argument('--source', default='official')
@@ -107,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_download_worker(
             download_kind=args.download_kind,
             repo_id=args.repo_id,
+            runtime=args.download_runtime,
             target_dir=args.target_dir,
             hf_home=args.hf_home,
             download_source=args.source,
@@ -479,6 +481,7 @@ def is_download_target_locked(target_dir: Path) -> bool:
 def run_download_worker(
     *,
     download_kind: str,
+    runtime: str = 'torch',
     repo_id: str,
     target_dir: str,
     hf_home: str,
@@ -534,10 +537,15 @@ def run_download_worker(
         emit(f'HF_HOME：{hf_home_dir}')
         emit(f'仓库缓存目录：{repo_cache_dir}')
         emit(f'下载源：{_model_download_source_label(normalized_source)}')
-        attempt_labels = model_download_attempt_labels(normalized_source, repo_id)
+        from ..downloads import REPOS, model_urls
+        if repo_id in REPOS:
+            attempt_labels = [url.split('/')[2] for url in model_urls(repo_id, '', normalized_source)]
+        else:
+            attempt_labels = model_download_attempt_labels(normalized_source, repo_id)
         if attempt_labels:
             emit('自动下载链路：' + ' -> '.join(attempt_labels))
-        _probe_download_repo(repo_id, download_source=normalized_source, emit=emit)
+        if repo_id not in REPOS:
+            _probe_download_repo(repo_id, download_source=normalized_source, emit=emit)
         emit('下载心跳监控已启动：每 5 秒刷新一次目标目录与缓存大小。')
         heartbeat_stop, heartbeat_thread = _start_download_heartbeat(
             emit=emit,
@@ -548,6 +556,7 @@ def run_download_worker(
             download_hf_repo_snapshot(
                 repo_id=repo_id,
                 local_dir=target,
+                runtime=runtime,
                 hf_home_dir=hf_home_dir,
                 local_files_only=bool(local_files_only),
                 download_source=normalized_source,

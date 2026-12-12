@@ -135,6 +135,7 @@ class AppConfig:
     reranker_batch_size_cpu: int = 4
     reranker_batch_size_cuda: int = 8
     reranker_max_chars: int = 1200
+    onnx_reranker_precision: str = "auto"
     context_export_mode: str = "standard"
     rag_filter_core_enabled: bool = True
     rag_filter_extended_enabled: bool = False
@@ -155,6 +156,13 @@ class AppConfig:
     qt_results_splitter_state: str = ''
     qt_header_collapsed: bool = False
     qt_query_controls_collapsed: bool = False
+
+    # Legacy CUDA preferences retain their recovery behaviour.
+    require_gpu: bool = False
+
+    @property
+    def fixed_gpu(self) -> bool:
+        return self.vector_device == 'directml' or (self.vector_device == 'cuda' and self.require_gpu)
 
     @property
     def vault_dir(self) -> Path:

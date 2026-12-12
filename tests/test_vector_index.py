@@ -1452,6 +1452,31 @@ class VectorIndexTests(unittest.TestCase):
         self.assertTrue(any(size <= 8 for size in table.add_batch_sizes))
         self.assertEqual(progress[-1]['written_count'], len(documents))
 
+    def test_rebuild_retries_same_documents_down_to_one(self):
+        paths = ensure_data_paths(str(TEST_DATA_ROOT / "paced_retry"))
+        config = AppConfig(vault_path=str(ROOT), data_root=str(paths.global_root),
+                           vector_backend="lancedb", vector_device="cpu", vector_batch_size=16)
+        docs = [dict(chunk_id=str(i), source_path="file.md", title="T", anchor="a",
+                     rendered_text=f"item {i}") for i in range(16)]
+        attempts = []
+
+        class Limited(FakeEmbedder):
+            def encode(self, texts, **options):
+                attempts.append(options['batch_size'])
+                if options['batch_size'] > 1:
+                    raise RuntimeError('out of memory')
+                return super().encode(texts, **options)
+
+        with patch.dict(sys.modules, _fake_lancedb_modules(_FakeTable)), patch(
+                'omniclip_rag.vector_index._VECTOR_PRESSURE_SLEEP_SECONDS', 0), patch(
+                'omniclip_rag.resource_pacing.read_memory_status', return_value=None):
+            index = LanceDbVectorIndex(config, paths, embedder_factory=Limited)
+            index.rebuild(docs)
+            rows = index._table().rows
+        self.assertGreater(attempts[0], 1)
+        self.assertIn(1, attempts)
+        self.assertCountEqual([r['chunk_id'] for r in rows], [d['chunk_id'] for d in docs])
+
     def test_lancedb_rebuild_trims_oversized_texts_before_encoding(self) -> None:
         data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "oversized_trim"))
         config = AppConfig(
@@ -1933,11 +1958,12 @@ class VectorIndexTests(unittest.TestCase):
         self.assertIn('hf download', result["official_download_command"])
         self.assertIn(result["model_dir"], result["official_download_command"])
         self.assertIn('HF_ENDPOINT', result["mirror_download_command"])
-        self.assertIn('--exclude', result["official_download_command"])
-        self.assertIn('--exclude', result["mirror_download_command"])
-        for pattern in _MODEL_DOWNLOAD_IGNORE_PATTERNS:
-            self.assertIn(pattern, result["official_download_command"])
-            self.assertIn(pattern, result["mirror_download_command"])
+        for key in ('official_download_command', 'mirror_download_command'):
+            self.assertIn('--revision', result[key])
+            self.assertIn('pytorch_model.bin', result[key])
+            self.assertNotIn('onnx/', result[key])
+            for pattern in _MODEL_DOWNLOAD_IGNORE_PATTERNS:
+                self.assertNotIn(pattern, result[key])
 
     def test_prepare_local_model_snapshot_uses_hf_mirror_only_for_unsupported_repo(self) -> None:
         mirror_paths = ensure_data_paths(str(TEST_DATA_ROOT / "mirror_bootstrap"))
@@ -1986,12 +2012,13 @@ class VectorIndexTests(unittest.TestCase):
         self.assertFalse(calls[0]["local_dir_use_symlinks"])
         self.assertFalse(calls[1]["local_dir_use_symlinks"])
 
+    @patch('omniclip_rag.vector_index._MODELSCOPE_SUPPORTED_REPO_IDS', {'Example/legacy'})
     def test_prepare_local_model_snapshot_prefers_modelscope_for_supported_repo(self) -> None:
         data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "modelscope_bootstrap"))
         config = AppConfig(
             vault_path=str(ROOT),
             data_root=str(data_paths.global_root),
-            vector_model="BAAI/bge-m3",
+            vector_model="Example/legacy",
         )
         hf_calls: list[dict[str, object]] = []
         modelscope_calls: list[dict[str, object]] = []
@@ -2038,7 +2065,7 @@ class VectorIndexTests(unittest.TestCase):
 
         self.assertTrue(result["model_ready"])
         self.assertEqual(len(modelscope_calls), 1)
-        self.assertEqual(modelscope_calls[0]["model_id"], "BAAI/bge-m3")
+        self.assertEqual(modelscope_calls[0]["model_id"], "Example/legacy")
         self.assertEqual(tuple(modelscope_calls[0]["ignore_patterns"]), _MODEL_DOWNLOAD_IGNORE_PATTERNS)
         self.assertEqual(hf_calls, [])
 
@@ -2111,7 +2138,7 @@ class VectorIndexTests(unittest.TestCase):
             if len(calls) == 1:
                 raise FakeHfHubHTTPError(
                     '403 Forbidden: Cannot access content at: '
-                    'https://hf-mirror.com/api/resolve-cache/models/BAAI/bge-m3/imgs%2F.DS_Store'
+                    'https://hf-mirror.com/api/resolve-cache/models/Example/legacy/imgs%2F.DS_Store'
                 )
             local_dir = Path(str(kwargs["local_dir"]))
             local_dir.mkdir(parents=True, exist_ok=True)
@@ -2146,12 +2173,13 @@ class VectorIndexTests(unittest.TestCase):
         self.assertFalse(calls[0]["local_dir_use_symlinks"])
         self.assertFalse(calls[1]["local_dir_use_symlinks"])
 
+    @patch('omniclip_rag.vector_index._MODELSCOPE_SUPPORTED_REPO_IDS', {'Example/legacy'})
     def test_prepare_local_model_snapshot_falls_back_from_modelscope_to_hf_mirror_and_official(self) -> None:
         data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "modelscope_fallback_bootstrap"))
         config = AppConfig(
             vault_path=str(ROOT),
             data_root=str(data_paths.global_root),
-            vector_model="BAAI/bge-m3",
+            vector_model="Example/legacy",
         )
         hf_calls: list[dict[str, object]] = []
         modelscope_calls: list[dict[str, object]] = []
@@ -2169,7 +2197,7 @@ class VectorIndexTests(unittest.TestCase):
         def fake_hf_snapshot_download(**kwargs):
             hf_calls.append(dict(kwargs))
             if len(hf_calls) == 1:
-                raise FakeHfHubHTTPError('403 Forbidden: Cannot access content at: https://hf-mirror.com/api/models/BAAI/bge-m3')
+                raise FakeHfHubHTTPError('403 Forbidden: Cannot access content at: https://hf-mirror.com/api/models/Example/legacy')
             local_dir = Path(str(kwargs["local_dir"]))
             local_dir.mkdir(parents=True, exist_ok=True)
             (local_dir / "modules.json").write_text("{}", encoding="utf-8")
@@ -2216,7 +2244,7 @@ class VectorIndexTests(unittest.TestCase):
             vault_path=str(ROOT),
             data_root=str(data_paths.global_root),
             vector_backend="lancedb",
-            vector_model="BAAI/bge-m3",
+            vector_model="Example/legacy",
             vector_runtime="torch",
         )
         calls: dict[str, object] = {}
@@ -2262,7 +2290,7 @@ class VectorIndexTests(unittest.TestCase):
         self.assertIsInstance(embedder, FakeSentenceTransformer)
         snapshot = calls["snapshot"]
         runtime = calls["sentence_transformer"]
-        self.assertEqual(snapshot["repo_id"], "BAAI/bge-m3")
+        self.assertEqual(snapshot["repo_id"], "Example/legacy")
         self.assertFalse(snapshot["local_files_only"])
         self.assertIsNone(snapshot["endpoint"])
         self.assertEqual(tuple(snapshot["ignore_patterns"]), _MODEL_DOWNLOAD_IGNORE_PATTERNS)

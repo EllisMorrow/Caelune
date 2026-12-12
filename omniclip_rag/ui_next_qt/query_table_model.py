@@ -73,6 +73,8 @@ class QueryResultsTableModel(QtCore.QAbstractTableModel):
             return None
         hit = self._hits[index.row()]
         column = index.column()
+        if role == QtCore.Qt.ItemDataRole.ToolTipRole and column == self.COLUMN_SCORE:
+            return self._tr('score_explanation')
         if role == QtCore.Qt.ItemDataRole.CheckStateRole and column == self.COLUMN_INCLUDE:
             return QtCore.Qt.CheckState.Checked if result_key(hit) in self._selected_chunk_ids else QtCore.Qt.CheckState.Unchecked
         if role == QtCore.Qt.ItemDataRole.DisplayRole:

@@ -399,6 +399,8 @@ def query_worker_runtime_signature(request: dict[str, object] | AppConfig) -> tu
         str(cfg.get('vector_model') or '').strip(),
         str(cfg.get('vector_runtime') or 'torch').strip().lower(),
         str(cfg.get('vector_device') or 'auto').strip().lower(),
+        bool(cfg.get('require_gpu', False)),
+        str(cfg.get('onnx_reranker_precision', 'auto')),
         bool(cfg.get('vector_local_files_only', False)),
         bool(cfg.get('reranker_enabled', False)),
         str(cfg.get('reranker_model') or '').strip(),

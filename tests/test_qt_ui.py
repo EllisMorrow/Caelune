@@ -505,10 +505,16 @@ class QtUiTests(unittest.TestCase):
             workspace._query_progress_payload = {'overall_percent': 42.0, 'stage_status': 'vector'}
             workspace._refresh_query_status_banner()
             self.assertEqual(workspace.query_status_button.text(), '语义召回 · 42%')
+            workspace._query_progress_payload.update(resource_state='waiting', ram=256*1024**2, wait_seconds=5)
+            workspace._refresh_query_status_banner()
+            self.assertFalse(workspace.query_status_banner.isHidden())
+            self.assertIn('等待资源', workspace.query_status_button.text())
+            self.assertIn('0.25 GiB', workspace.query_status_detail.text())
 
             workspace._query_progress_payload = {'overall_percent': 68.0, 'stage_status': 'rerank'}
             workspace._refresh_query_status_banner()
             self.assertEqual(workspace.query_status_button.text(), '重排 · 68%')
+            self.assertTrue(workspace.query_status_banner.isHidden())
 
             workspace._busy = False
             workspace._query_last_completed_at = time.time()
@@ -624,7 +630,7 @@ class QtUiTests(unittest.TestCase):
             self.assertIn('CUDA 可用显存 7.50 GiB', hint)
             self.assertIn('4.25 / 3.10 / 3.55 GiB', hint)
             self.assertIn('查询已完成，只跳过二次排序', hint)
-            self.assertIn('不再使用统一的 10 GiB 门槛', hint)
+            self.assertIn('按可用资源和模型大小重新评估', hint)
             self.assertIn('无需重装 Runtime 或模型', hint)
             self.assertNotIn('修复或重装重排模型', hint)
         finally:
@@ -1614,7 +1620,7 @@ class QtUiTests(unittest.TestCase):
             insights = QueryInsights(
                 runtime_warnings=('pdf_extension_disabled',),
                 scoped_warnings=(('vault-B', 'pdf_extension_disabled'),),
-                trace_lines=('QUERY_STAGE {"vector_candidates_raw": 600, "stage_ms": {"vector": 25}}',),
+                trace_lines=('QUERY_STAGE {"query_text":"private", "vector_actual_device":"directml", "vector_candidates_raw": 600, "stage_ms": {"vector": 25}}',),
             )
             result = QueryResult(hits=[], context_text='', insights=insights)
             workspace._on_query_success(QueryTaskResult(query_text='示例', copied=False, result=result))
@@ -1625,6 +1631,12 @@ class QtUiTests(unittest.TestCase):
             workspace.log_diagnostics.setChecked(True)
             self.assertIn('向量候选 · 600', panel.plain_text())
             self.assertNotIn('vector_candidates_raw', panel.plain_text())
+            with patch('omniclip_rag.ui_next_qt.query_workspace.QtWidgets.QApplication.clipboard') as clipboard:
+                workspace._copy_safe_diagnostics()
+                copied = clipboard.return_value.setText.call_args.args[0]
+                self.assertIn('directml', copied)
+                self.assertNotIn('private', copied)
+                self.assertNotIn('query_text', copied)
             panel.search_edit.setText('示例')
             panel.find_text()
             workspace.append_external_log('后台任务完成')
@@ -2589,7 +2601,7 @@ class QtUiTests(unittest.TestCase):
         config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root))
         workspace = ConfigWorkspace(config=config, paths=paths, language_code='zh-CN', theme=theme)
         try:
-            with patch.object(workspace, '_start_tika_runtime_progress_worker', return_value=True) as progress_mock, \
+            with patch.object(workspace, '_component_source', return_value='mirror'), patch.object(workspace, '_start_tika_runtime_progress_worker', return_value=True) as progress_mock, \
                  patch.object(workspace, '_start_tika_runtime_worker') as basic_mock:
                 workspace._install_tika_runtime_requested()
             progress_mock.assert_called_once()
@@ -3074,6 +3086,19 @@ class QtUiTests(unittest.TestCase):
             workspace.deleteLater()
             app.processEvents()
 
+    def test_rebuild_burst_preserves_stage_boundaries_and_alerts(self):
+        from omniclip_rag.ui_next_qt.workers import ServiceTaskWorker
+        import threading
+        get_app()
+        worker = ServiceTaskWorker(config=None, paths=None, runner=None, pause_event=threading.Event())
+        events = []
+        worker.progress.connect(events.append)
+        with patch('omniclip_rag.ui_next_qt.workers.time.monotonic', return_value=2):
+            for stage in ('indexing', 'rendering'):
+                for current in range(1, 1001):
+                    worker._emit_progress(dict(stage=stage, current=current, total=1000, watchdog_stalled=current == 100))
+        self.assertEqual([event['current'] for event in events], [1, 100, 1000] * 2)
+
     def test_config_workspace_vector_progress_uses_written_counts_and_global_percent(self) -> None:
         app = get_app()
         theme = build_theme('light', 100)
@@ -3370,6 +3395,55 @@ class QtUiTests(unittest.TestCase):
             workspace.deleteLater()
             app.processEvents()
 
+    def test_onnx_precision_and_non_cuda_guidance(self):
+        app = get_app()
+        paths = ensure_data_paths(str(TEST_ROOT / 'precision'), str(SAMPLE_ROOT))
+        cfg = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root), vector_backend='lancedb')
+        workspace = ConfigWorkspace(config=cfg, paths=paths, language_code='zh-CN', theme=build_theme('light', 100))
+        try:
+            workspace._display_adapters = ('NVIDIA GeForce RTX 3060',)
+            workspace._acceleration_payload = {}
+            self.assertIn('torch + Auto', workspace._device_summary())
+            self.assertIn('配置 → 运行组件', workspace._device_summary())
+            self.assertIn('配置 → 检索增强', workspace._device_summary())
+            controls = (workspace.onnx_cpu_button, workspace.onnx_button, workspace.onnx_hint)
+            self.assertTrue(all(widget.isHidden() for widget in controls))
+            workspace._display_adapters = ('AMD Radeon', 'Intel Graphics')
+            workspace._acceleration_payload = {'cuda_available': False}
+            self.assertIn('onnx + Auto', workspace._device_summary())
+            self.assertIn('AMD Radeon', workspace._device_summary())
+            workspace.runtime_combo.setCurrentText('onnx')
+            self.assertTrue(workspace.rank_precision.isEnabled())
+            self.assertTrue(all(not widget.isHidden() for widget in controls))
+            self.assertIn('微软', workspace.onnx_button.toolTip())
+            self.assertIn('CPU', workspace.onnx_cpu_button.toolTip())
+            self.assertIn('配置 → 知识库', workspace.onnx_hint.text())
+            idx = workspace.device_combo.findData('directml')
+            self.assertGreaterEqual(idx, 0)
+            self.assertFalse(workspace.device_combo.model().item(idx).isEnabled())
+            with patch('omniclip_rag.onnx_encoder.verified', return_value=True):
+                workspace._refresh_device_options()
+                self.assertTrue(workspace.device_combo.model().item(idx).isEnabled())
+                workspace.device_combo.setCurrentIndex(idx)
+                self.assertEqual(workspace._collect_config(False)[0].vector_device, 'directml')
+                workspace._set_device_value('auto')
+            workspace.rank_precision.setCurrentIndex(workspace.rank_precision.findData('fp32'))
+            config, _ = workspace._collect_config(False)
+            self.assertEqual(config.onnx_reranker_precision, 'fp32')
+            self.assertIn('FP32', workspace.reranker_state_label.text())
+            workspace.runtime_combo.setCurrentText('torch')
+            self.assertFalse(workspace.rank_precision.isEnabled())
+            self.assertIn('FP32', workspace.precision_note.text())
+            workspace._onnx_checked('cpu:' + str(workspace._onnx_selection()), '')
+            self.assertTrue(all(widget.isHidden() for widget in controls))
+            workspace.runtime_combo.setCurrentText('onnx')
+            self.assertEqual(workspace.rank_precision.currentData(), 'fp32')
+            workspace.backend_combo.setCurrentText('disabled')
+            self.assertIn('lancedb', workspace.device_summary_label.text())
+        finally:
+            workspace.deleteLater()
+            app.processEvents()
+
     def test_config_workspace_device_runtime_status_lists_gpu_cuda_runtime_and_mode(self) -> None:
         app = get_app()
         theme = build_theme('light', 100)
@@ -3399,8 +3473,8 @@ class QtUiTests(unittest.TestCase):
             self.assertIn('CUDA环境', status_text)
             self.assertIn('runtime 文件夹', status_text)
             self.assertIn('CPU模式', status_text)
-            self.assertIn('当前实际模式', status_text)
-            self.assertRegex(status_text, r'当前实际模式：(CPU|GPU)')
+            self.assertIn('配置检测模式', status_text)
+            self.assertRegex(status_text, r'配置检测模式：(CPU|GPU)')
             self.assertIn('lancedb, pyarrow', status_text)
         finally:
             workspace.deleteLater()

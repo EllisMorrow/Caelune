@@ -456,7 +456,7 @@ def _download_command(
         '--dest',
         str(target_dir),
         '--only-binary=:all:',
-        '--prefer-binary',
+        '--prefer-binary', '--timeout', '20', '--retries', '1',
         '--no-deps',
     ]
     if find_links and not index_url:
@@ -477,6 +477,43 @@ def _prune_wheelhouse(wheelhouse: Path, expected_filenames: set[str]) -> None:
     for existing in wheelhouse.glob('*.whl'):
         if existing.name not in expected_filenames:
             existing.unlink(missing_ok=True)
+
+
+def _artifact_sources(manifest, requested_source, artifact):
+    profiles = manifest['source_profiles']
+    key = artifact['source_key']
+    official = profiles.get('official', {}).get(key, {}).get('index_url', '')
+    if requested_source == 'mirror' and key == 'pytorch' and official.startswith('https://download.pytorch.org/whl/'):
+        from urllib.parse import quote
+        flavor = official.rstrip('/').split('/')[-1]
+        for base in ('mirrors.aliyun.com/pytorch-wheels', 'mirrors.nju.edu.cn/pytorch/whl',
+                     'mirrors.sjtug.sjtu.edu.cn/pytorch-wheels'):
+            yield base.split('/')[0], {'find_links': []}, f"https://{base}/{flavor}/{quote(artifact['filename'])}"
+    elif requested_source == 'mirror' and key == 'pypi':
+        for base in ('pypi.tuna.tsinghua.edu.cn', 'mirrors.aliyun.com/pypi', 'mirrors.ustc.edu.cn/pypi'):
+            yield base.split('/')[0], {'index_url': f'https://{base}/simple'}, artifact['requirement']
+    for source in _source_sequence(manifest, requested_source):
+        if source == 'mirror' and official.startswith(('https://pypi.org/', 'https://download.pytorch.org/')):
+            continue
+        yield source, profiles[source].get(key), artifact['requirement']
+    if official.startswith('https://download.pytorch.org/whl/'):
+        from urllib.parse import quote
+        yield 'torch-direct', {'find_links': []}, official.rstrip('/') + '/' + quote(artifact['filename'])
+    elif official == 'https://pypi.org/simple':
+        # Bypass the simple index if it is inaccessible. Only accept the locked
+        # wheel from the PyPI file host. Installation also checks its SHA256.
+        import urllib.request
+        import http.client
+        try:
+            name, version = artifact['filename'].split('-')[:2]
+            with urllib.request.urlopen(f'https://pypi.org/pypi/{name}/{version}/json', timeout=12) as response:
+                files = json.load(response)['urls']
+            for item in files:
+                if item['filename'] == artifact['filename'] and item['url'].startswith('https://files.pythonhosted.org/'):
+                    yield 'pypi-direct', {'find_links': []}, item['url']
+                    break
+        except (OSError, ValueError, KeyError, http.client.HTTPException) as exc:
+            _print(f'PyPI lookup failed: {exc}')
 
 
 def _download_artifact(
@@ -500,12 +537,9 @@ def _download_artifact(
             _print(f"[下载 {current_index}/{total}] 复用已缓存 wheel：{filename}")
             return ''
         artifact_path.unlink(missing_ok=True)
-    source_profiles = dict(manifest.get('source_profiles') or {})
     last_error = ''
     chosen_source = ''
-    for candidate_source in _source_sequence(manifest, requested_source):
-        profile = dict(source_profiles.get(candidate_source) or {})
-        source_config = dict(profile.get(artifact['source_key']) or {})
+    for candidate_source, source_config, requirement in _artifact_sources(manifest, requested_source, artifact):
         if not source_config:
             continue
         staging_dir = wheelhouse.parent / f"_download-{current_index:03d}-{candidate_source}"
@@ -513,7 +547,7 @@ def _download_artifact(
             shutil.rmtree(staging_dir, ignore_errors=True)
         staging_dir.mkdir(parents=True, exist_ok=True)
         _print(f"[下载 {current_index}/{total}] {filename} <- {candidate_source}")
-        command = _download_command(requirement=artifact['requirement'], source_config=source_config, target_dir=staging_dir)
+        command = _download_command(requirement=requirement, source_config=source_config, target_dir=staging_dir)
         completed = _run_live(
             command,
             timeout=7200,
@@ -532,7 +566,7 @@ def _download_artifact(
         attempts.append(attempt_payload)
         tracker.set_download_attempts(attempts)
         downloaded = staging_dir / filename
-        if completed.returncode == 0 and downloaded.exists():
+        if completed.returncode == 0 and downloaded.exists() and _sha256(downloaded) == expected_sha:
             shutil.move(str(downloaded), str(artifact_path))
             chosen_source = candidate_source
             shutil.rmtree(staging_dir, ignore_errors=True)

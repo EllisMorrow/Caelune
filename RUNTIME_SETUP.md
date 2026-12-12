@@ -1,5 +1,17 @@
 # Runtime Setup
 
+## Choosing a runtime in v0.7.0
+
+- Use BGE-M3 with ONNX on CPU or verified DirectML GPUs, including compatible AMD and Intel adapters. NVIDIA users can keep Torch + Auto. Auto allows CPU recovery. A fixed GPU selection prevents retrying inference on CPU.
+- Download only the components and compatible files you need. Review size estimates before downloading. Optional ONNX reranking offers FP32 and FP16. Close scores can change order with FP16.
+- Large builds now show weighted progress separately from ETA. Under memory pressure Caelune reduces batches or waits. Activity shows execution details and offers a privacy-friendly diagnostic summary.
+- Automatic update checks use GitHub. A local marker limits latest.json requests per release. Download counts are approximate and cannot identify unique users.
+
+**Windows x64** · Extract the full Caelune-v0.7.0-WIN-EXE.zip to a fresh folder, launch Caelune.exe and select your existing data directory. Keep your existing runtime and index unless switching embedding runtimes. For ONNX, choose Index & Performance, prepare CPU or verify GPU, save and restart. Rebuild affected indexes after switching embedding runtimes. GPU support depends on drivers, models and memory.
+
+For the default ONNX model, install Index and Storage support under Runtime, then download BGE-M3 under Libraries. Torch and CUDA are optional for this setup. Check the Activity Log for actual device use.
+
+
 The official Windows build of Caelune / 凯露恩 intentionally stays lean.
 It does **not** bundle heavyweight optional local-AI runtimes such as `torch`, `sentence-transformers`, `lancedb`, `pyarrow`, or `onnxruntime` into the main EXE package.
 

@@ -310,6 +310,9 @@ class _IsolatedQueryWorker(QtCore.QObject):
                 _safe_emit(self.failed, message, detail)
                 return
 
+            if self._config.fixed_gpu:
+                _safe_emit(self.failed, 'GPU task failed. 显卡任务中断，请重试或将设备改为 Auto。', crash_message)
+                return
             LOGGER.error('%s; retrying semantic retrieval on CPU without reranking.', crash_message)
             _safe_emit(self.progress, {
                 'stage_status': 'semantic_cpu_fallback',
@@ -560,6 +563,7 @@ class ServiceTaskWorker(QtCore.QObject):
         self._config = config
         self._paths = paths
         self._runner = runner
+        self._last_build_update = None
         self._pause_event = pause_event
         self._cancel_event = cancel_event
         self._thread: threading.Thread | None = None
@@ -586,6 +590,17 @@ class ServiceTaskWorker(QtCore.QObject):
             _safe_emit(self.finished)
 
     def _emit_progress(self, payload: dict[str, object]) -> None:
+        # Only coalesce routine file/fragment paints. Storage checkpoints,
+        # cancellation and vector resource notifications run independently.
+        stage = payload.get('stage')
+        if self._pause_event is not None and stage in ('indexing', 'rendering'):
+            now = time.monotonic()
+            last = self._last_build_update
+            if (last and stage == last[0] and now - last[1] < 0.1
+                    and 0 < int(payload.get('current') or 0) < int(payload.get('total') or 0)
+                    and not payload.get('watchdog_stalled') and not payload.get('stage_status')):
+                return
+            self._last_build_update = stage, now
         _safe_emit(self.progress, dict(payload))
 
 

@@ -69,6 +69,12 @@ def _catalog(language: str | None) -> dict[str, str]:
     return _REPORT_TEXTS.get(code, _REPORT_TEXTS['en'])
 
 
+def risk_label(level, language=None):
+    zh = normalize_language(language).startswith('zh')
+    names = {'ok': '空间充足', 'tight': '空间紧张', 'insufficient': '空间不足', 'blocked': '无法继续'}
+    return names.get(level, level) if zh else ('OK' if level == 'ok' else level)
+
+
 def format_bytes(value: int) -> str:
     negative = value < 0
     value = abs(int(value))
@@ -98,7 +104,7 @@ def format_space_report(report: SpaceEstimate, language: str | None = None) -> s
     labels = _catalog(language)
     lines = [
         labels['title'],
-        f"{labels['risk']}：{report.risk_level}",
+        f"{labels['risk']}：{risk_label(report.risk_level, language)}",
         f"{labels['can_proceed']}：{labels['yes'] if report.can_proceed else labels['no']}",
         f"{labels['vault_files']}：{report.vault_file_count}",
         f"{labels['vault_size']}：{format_bytes(report.vault_total_bytes)}",
@@ -131,13 +137,13 @@ def summarize_preflight(report: SpaceEstimate | None, language: str | None = Non
         return labels['summary_empty']
     if report.estimated_download_seconds > 0:
         return labels['summary_with_download'].format(
-            risk=report.risk_level,
+            risk=risk_label(report.risk_level, language),
             required=format_bytes(report.required_free_bytes),
             build=format_duration(report.estimated_build_seconds),
             download=format_duration(report.estimated_download_seconds),
         )
     return labels['summary'].format(
-        risk=report.risk_level,
+        risk=risk_label(report.risk_level, language),
         required=format_bytes(report.required_free_bytes),
         build=format_duration(report.estimated_build_seconds),
     )

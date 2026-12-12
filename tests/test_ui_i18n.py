@@ -42,8 +42,8 @@ class UiI18nTests(unittest.TestCase):
         self.assertIn(config.ui_language, {'zh-CN', 'en'})
 
     def test_page_filter_texts_exist(self) -> None:
-        self.assertEqual(text('zh-CN', 'page_blocklist_button'), '过滤页面标题')
-        self.assertEqual(text('en', 'page_blocklist_button'), 'Filter page titles')
+        self.assertEqual(text('zh-CN', 'page_blocklist_button'), '排除页面与路径')
+        self.assertEqual(text('en', 'page_blocklist_button'), 'Exclude pages and paths')
         self.assertEqual(text('zh-CN', 'help_updates'), '帮助与更新')
         self.assertIn('{enabled}/{total}', text('zh-CN', 'page_blocklist_summary'))
         self.assertEqual(text('zh-CN', 'main_tab_query'), '查询台')

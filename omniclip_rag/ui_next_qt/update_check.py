@@ -1,10 +1,11 @@
 """Optional GitHub release checks. Never download or execute application code."""
 import json
+import os
 import re
 import threading
 import time
 from http.client import HTTPException
-from urllib.error import HTTPError
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -14,7 +15,7 @@ from .. import __version__
 
 LATEST = 'https://github.com/EllisMorrow/Caelune/releases/latest'
 API = 'https://api.github.com/repos/EllisMorrow/Caelune/releases/latest'
-MANIFEST = LATEST + '/download/latest.json'
+ASSETS = LATEST.removesuffix('/latest') + '/download'
 
 
 class GithubRedirect(HTTPRedirectHandler):
@@ -46,14 +47,43 @@ def fetch(url):
     return payload
 
 
+def check_once(release, number, directory):
+    # Claim before sending, even if the connection later fails. No device ID.
+    tag = 'v' + '.'.join(map(str, number))
+    assets = release.get('assets')
+    if release['tag_name'] != tag or not isinstance(assets, list) or not any(
+        isinstance(a, dict) and a.get('name') == 'latest.json' and a.get('state') == 'uploaded'
+        for a in assets
+    ):
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / tag
+    marker.touch(exist_ok=False)
+    if version(fetch(f'{ASSETS}/{tag}/latest.json').get('version')) != number:
+        raise ValueError('Release manifest mismatch')
+
+
+def marker_directory():
+    # One version-only claim across Windows accounts. Never fall back to a
+    # per-user counter on a read-only machine, and never request elevation.
+    location = os.environ.get('ProgramData', '')
+    if not location or not Path(location).is_absolute():
+        return None
+    return Path(location) / 'Caelune' / 'release-checks'
+
+
 def latest_version(auto):
+    release = fetch(API)
+    number = version(release.get('tag_name'))
     if auto:
         try:
-            return version(fetch(MANIFEST).get('version'))
-        except HTTPError as error:
-            if error.code != 404:
-                raise
-    return version(fetch(API).get('tag_name'))
+            directory = marker_directory()
+            if directory is not None:
+                check_once(release, number, directory)
+        except (HTTPException, OSError, ValueError, RecursionError, OverflowError):
+            # The API response remains authoritative even if the asset is unavailable.
+            pass
+    return number
 
 
 class UpdateCheck(QtWidgets.QWidget):
@@ -77,7 +107,7 @@ class UpdateCheck(QtWidgets.QWidget):
         row.addWidget(self.status, 1)
         layout.addWidget(self.toggle)
         layout.addLayout(row)
-        note = QtWidgets.QLabel('Optional. GitHub receives a version request and can count downloads. No notes, searches or device IDs are sent.' if english else '可选。仅向 GitHub 请求版本信息，GitHub 可统计下载次数。不会发送笔记、查询内容或设备标识。')
+        note = QtWidgets.QLabel('Optional. GitHub receives version requests. Automatic checks request each release manifest at most once per Windows installation. No notes, searches or device IDs are sent.' if english else '可选。仅向 GitHub 查询版本。自动检查对每个版本的清单最多请求一次（按 Windows 系统计）。不会发送笔记、查询内容或设备标识。')
         note.setWordWrap(True)
         layout.addWidget(note)
         self.button.clicked.connect(lambda: self.check(False))

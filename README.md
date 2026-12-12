@@ -43,6 +43,19 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 | Connect an AI client through MCP | [MCP Integration](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | Diagnose a problem safely | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
+### Optional ONNX acceleration in v0.7.0
+
+On Windows x64, keep **torch + Auto** if NVIDIA CUDA works. AMD, Intel and other DirectX 12 GPUs can try **onnx + Auto**. Driver support and available memory matter. Detecting an adapter alone does not confirm acceleration.
+
+Vector indexing and search check available RAM, Windows commit headroom and GPU budgets where available. Below 1 GiB, Caelune limits batch sizes and displays a notice. It tries the GPU first under VRAM pressure. Windows and the driver manage shared memory. Below 512 MiB of RAM or commit headroom, cancellable vector builds wait and recheck. Query stages wait briefly and may return basic results. Builds ramp back up gradually without changing model precision. The model still needs enough memory to load.
+
+1. Install **Index & Storage** under Runtime and restart as prompted. The built-in BGE-M3 ONNX path can run without the Torch semantic core.
+2. Choose onnx and Auto in Index & Performance, save, then download BAAI/bge-m3 under Libraries. The ONNX model takes about 2.28 GB and Torch about 2.29 GB. Switching keeps previous weights and downloads missing files.
+3. Select **Install / verify DirectML** or **Prepare ONNX CPU**. Missing tokenizers require about 3 MB and DirectML about 25 MB. Verification compares CPU and GPU results in isolated processes and checks GPU execution. Auto permits CPU recovery. Select GPU · DirectML after verification to avoid CPU retries. Fixed GPU needs the matching ONNX reranker for optional reranking. Save, restart and rebuild the affected index when changing embedding runtimes.
+4. Optional reranking uses the [community ONNX export](https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX). Choose FP32 (~2.29 GB) or FP16 (~1.15 GB) in retrieval settings. Auto reuses an installed export first. For a new installation it prefers FP32 on explicit CPU or a verified adapter with at least 8 GiB dedicated memory, otherwise FP16. Free memory may vary. Precision changes do not require rebuilding the index. In Auto or CPU mode an existing Torch reranker can be reused until the requested export is installed. DirectML support is specific to the built-in models.
+
+Choose official or mirror downloads. Mirror mode for built-in models, runtime components and Tika/Java tries multiple candidates before official channels. Some fallback URLs share an upstream. Mirrors see the IP address and public file requested. Built-in downloads are checked before installation. Estimates exclude retries and temporary extraction space.
+
 ## Interface preview
 These v0.6.0 previews use fictional notes. Search from the console, then filter matches and inspect a passage before copying context.
 The Query Console keeps input, scope, retrieval settings, and live query state together. Results and Details uses a separate page for source-labelled hits, snippet review, full-context selection, and page filtering.
@@ -89,7 +102,7 @@ The v0.6.0 desktop build adds optional local query history, table and card views
   In v0.5.12, run the desktop extension incremental update once to refresh previously indexed webpages. The update extracts article text, filters common webpage noise, and clearly reports when a task is stopping or has stopped.
 - **Event-driven live watch** — reacts to real file changes, waits for the configurable quiet period, and performs incremental updates in disposable worker processes.
 - **Visible query stages** — preparing, lexical recall, semantic recall, fusion, reranking, finalization, and context packing remain visible in the Query Console.
-- **Resource-aware execution** — Auto mode prefers a usable NVIDIA CUDA path and falls back safely when Windows Commit, physical memory, or GPU memory is insufficient.
+- **Resource-aware execution** — Auto can use CUDA or verified DirectML. Batch size adapts to memory pressure.
 - **Hardened local parsing** — runs PDF preflight and parsing in memory-capped worker subprocesses, verifies Tika/JRE checksums with `127.0.0.1` peer PID checks, and blocks out-of-root symlink escapes.
 - **Read-only MCP access** — MCP clients can inspect readiness and search, but cannot build indexes, delete data, or change configuration.
 
@@ -100,7 +113,7 @@ Caelune is local-first, not a promise that every possible workflow is permanentl
 - Source files are read for indexing; normal build and source-removal operations do not delete or rewrite the original notes or documents.
 - Downloads of Runtime components, models, Java or Tika use the network.
 - **Update checks are off by default.** Under **Config → Appearance & reading**, check manually or enable a background check about 30 seconds after startup and at most once per 24 hours while running. A small link in Config opens [GitHub Releases](https://github.com/EllisMorrow/Caelune/releases/latest) for manual download. No automatic installation.
-- Automatic checks request only the latest release’s `latest.json` from GitHub. Manual checks and fallback when the asset is missing use GitHub’s latest release API. No notes, queries, paths or unique device IDs are sent. GitHub and its download infrastructure receive normal network metadata such as IP address, request time and a generic client name. The asset download count can indicate check volume, including repeat or automated downloads. It cannot measure unique users.
+- In v0.7.0, both modes query GitHub’s latest release API. For automatic checks only, a local marker limits requests for each release’s version-specific `latest.json` to one attempt per Windows installation across restarts and user accounts. The marker is an empty file named after the release under `%ProgramData%\Caelune\release-checks`. If the marker cannot be created, the manifest request is skipped. A failed attempt is not repeated. Clearing markers or reinstalling Windows can repeat a count. Published v0.6.0 clients may still fetch the file daily. No notes, queries, paths or unique device IDs are sent. GitHub and its download infrastructure receive normal network metadata such as IP address, request time and a generic client name. The asset download count can indicate check volume, including repeat or automated downloads. It cannot measure unique users.
 - Retrieved text leaves the app only when you copy it, export it, or explicitly let an MCP client request it.
 - Third-party AI clients and anything you paste into them remain subject to their own privacy policies.
 
@@ -112,7 +125,7 @@ Keep backups of important source material and review retrieved context before us
 2. Extract the archive and launch `Caelune.exe`.
 3. Wait for the automatic Runtime detection to finish.
 4. Choose the local data root and add one or more Markdown knowledge-base directories.
-5. Install or repair the CPU/CUDA Runtime and local models from the Runtime page when prompted.
+5. Follow the runtime and model prompts for your selected backend.
 6. Run a full build once.
 7. Search from the Query Console. Enable live watch if you want later edits to enter the index automatically.
 
@@ -123,7 +136,7 @@ Detailed instructions: [Getting Started](https://github.com/EllisMorrow/Caelune/
 - 64-bit Windows
 - Enough disk space for the application, external Runtime, local models, and indexes
 - Internet access for the initial Runtime/model downloads unless the payloads are installed manually
-- CPU execution is supported; a compatible NVIDIA GPU and driver are optional
+- CPU execution is supported. GPU acceleration requires compatible drivers and hardware.
 - Windows automatic paging-file management is recommended for large knowledge bases and local AI models
 
 The Runtime and models are external sidecars so healthy components can be reused across application versions. See [Runtime and Models](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models).

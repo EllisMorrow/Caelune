@@ -121,6 +121,7 @@ class DesktopEntryTests(unittest.TestCase):
         runtime_mock.assert_called_once()
         mocked.assert_called_once_with(
             download_kind='vector',
+            runtime='torch',
             repo_id='BAAI/bge-m3',
             target_dir='D:/data/models/BAAI__bge-m3',
             hf_home='D:/data/models/_hf_home',

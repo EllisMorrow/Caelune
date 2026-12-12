@@ -24,7 +24,7 @@ from ..extensions.registry import ExtensionRegistry
 from ..headless.bootstrap import HeadlessContext
 from ..models import QueryResult, SearchHit
 from ..service import OmniClipService
-from ..vector_index import detect_acceleration, inspect_runtime_environment, is_local_model_ready, resolve_vector_device, runtime_dependency_issue
+from ..vector_index import detect_acceleration, inspect_runtime_environment, is_local_model_ready, runtime_dependency_issue
 
 
 LOGGER = logging.getLogger(__name__)
@@ -302,21 +302,25 @@ class OmniClipMcpApplication:
         acceleration = detect_acceleration(force_refresh=False)
         vector_enabled = str(self.bundle.config.vector_backend or 'disabled').strip().lower() not in {'', 'disabled', 'none', 'off'}
         model_ready = bool(is_local_model_ready(self.bundle.config, self.bundle.paths)) if vector_enabled else False
+        from ..onnx_encoder import supported
+        from ..vector_index import planned_vector_device
+        resolved_device = planned_vector_device(self.bundle.config, self.bundle.paths)
+        torch_ready = (runtime_state.get('runtime_complete') and acceleration.get('torch_available')
+                       and acceleration.get('sentence_transformers_available'))
         semantic_runtime_ready = bool(
             vector_enabled
-            and runtime_state.get('runtime_complete')
-            and acceleration.get('torch_available')
-            and acceleration.get('sentence_transformers_available')
+            and resolved_device != 'unavailable'
+            and (supported(self.bundle.config) or torch_ready)
             and model_ready
             and not runtime_dependency_issue(self.bundle.config)
         )
         query_ready = bool(service_status.get('query_allowed'))
         default_mode = 'hybrid' if query_ready and semantic_runtime_ready else 'lexical_only'
         degraded_default = default_mode != 'hybrid'
-        requested_device = str(self.bundle.config.vector_device or 'auto').strip().lower() or 'auto'
-        resolved_device = resolve_vector_device(requested_device)
-        if not query_ready:
+        if not query_ready or resolved_device == 'unavailable':
             device = 'unavailable'
+        elif semantic_runtime_ready and resolved_device in ('directml', 'unavailable'):
+            device = resolved_device
         elif semantic_runtime_ready and acceleration.get('cuda_available') and resolved_device == 'cuda':
             device = 'cuda'
         else:
@@ -385,9 +389,11 @@ class OmniClipMcpApplication:
         checks: list[str] = []
         if not vector_enabled:
             checks.append("enable a vector backend such as 'lancedb' in Settings")
-        if not runtime_state.get('runtime_complete'):
+        from ..onnx_encoder import supported
+        standalone = supported(self.bundle.config)
+        if not standalone and not runtime_state.get('runtime_complete'):
             checks.append('install or repair the external semantic Runtime in Caelune.exe')
-        if vector_enabled and not (acceleration.get('torch_available') and acceleration.get('sentence_transformers_available')):
+        if vector_enabled and not standalone and not (acceleration.get('torch_available') and acceleration.get('sentence_transformers_available')):
             checks.append('verify Torch / Sentence-Transformers availability in Runtime Settings')
         if vector_enabled and not model_ready:
             checks.append('download/prepare the local embedding model cache in Caelune.exe')

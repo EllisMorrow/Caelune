@@ -196,10 +196,40 @@ def detect_tika_runtime(paths: DataPaths, *, port: int = DEFAULT_TIKA_PORT) -> T
     return status
 
 
+def _download_checked(url, dest, digest, algorithm, stage, source, progress):
+    urls = []
+    if source == 'mirror' and url == TIKA_DOWNLOAD_URL and digest == TIKA_JAR_SHA512:
+        suffix = f'/org/apache/tika/tika-server-standard/{TIKA_VERSION}/{TIKA_JAR_NAME}'
+        urls = [base + suffix for base in (
+            'https://maven.aliyun.com/repository/public',
+            'https://mirrors.cloud.tencent.com/nexus/repository/maven-public',
+            'https://mirrors.huaweicloud.com/repository/maven')]
+    if source == 'mirror' and url == JRE_DOWNLOAD_URL and digest == JRE_ARCHIVE_SHA256:
+        urls = ['https://' + host + '/' + url for host in ('gh-proxy.com', 'ghfast.top', 'gh-proxy.org')]
+    import http.client
+    import logging
+    urls.append(url)
+    if url == TIKA_DOWNLOAD_URL and digest == TIKA_JAR_SHA512:
+        urls.append(f'https://repo.maven.apache.org/maven2/org/apache/tika/tika-server-standard/{TIKA_VERSION}/{TIKA_JAR_NAME}')
+    elif url == JRE_DOWNLOAD_URL and digest == JRE_ARCHIVE_SHA256:
+        release = JRE_RELEASE_NAME.replace('+', '%2B')
+        urls.append(f'https://api.adoptium.net/v3/binary/version/{release}/windows/x64/jre/hotspot/normal/eclipse')
+    for candidate in urls:
+        try:
+            _download_file(candidate, dest, progress_callback=progress, stage=stage)
+            _verify_file_digest(dest, digest, algorithm=algorithm, label=dest.name)
+            return
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+            if candidate == urls[-1] or isinstance(exc, PermissionError) or getattr(exc, 'errno', None) == 28:
+                raise
+            logging.getLogger(__name__).warning('%s failed, trying next source: %s', candidate, exc)
+
+
 def install_tika_runtime(
     paths: DataPaths,
     *,
     progress_callback=None,
+    download_source: str = 'official',
     tika_url: str = TIKA_DOWNLOAD_URL,
     jre_url: str = JRE_DOWNLOAD_URL,
     tika_sha512: str = TIKA_JAR_SHA512,
@@ -221,10 +251,8 @@ def install_tika_runtime(
         jar_target = temp_dir / TIKA_JAR_NAME
         jre_archive = temp_dir / 'jre.zip'
         _emit_progress(progress_callback, stage='prepare', detail='Preparing isolated Tika runtime directories.')
-        _download_file(tika_url, jar_target, progress_callback=progress_callback, stage='download_jar')
-        _verify_file_digest(jar_target, tika_sha512, algorithm='sha512', label=TIKA_JAR_NAME)
-        _download_file(jre_url, jre_archive, progress_callback=progress_callback, stage='download_jre')
-        _verify_file_digest(jre_archive, jre_sha256, algorithm='sha256', label='jre.zip')
+        _download_checked(tika_url, jar_target, tika_sha512, 'sha512', 'download_jar', download_source, progress_callback)
+        _download_checked(jre_url, jre_archive, jre_sha256, 'sha256', 'download_jre', download_source, progress_callback)
         _emit_progress(progress_callback, stage='extract_jre', detail='Extracting bundled Java runtime.')
         extracted_root = _extract_jre_archive(jre_archive, temp_dir / 'jre_extracted')
         _install_verified_tika_bundle(layout=layout, extracted_root=extracted_root, jar_target=jar_target)

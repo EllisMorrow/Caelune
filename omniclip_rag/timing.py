@@ -31,6 +31,7 @@ class BuildEtaTracker:
         self.history_entry = history_entry
         self.vector_enabled = vector_enabled
         self.model_ready = model_ready
+        self._progress = 0.0
         self._samples: dict[str, deque[_ProgressSample]] = {
             'indexing': deque(maxlen=8),
             'rendering': deque(maxlen=8),
@@ -50,7 +51,7 @@ class BuildEtaTracker:
         timestamp: float | None = None,
     ) -> tuple[int, float]:
         recent_rate = self._record_recent_rate(stage, current, timestamp or time.time())
-        return estimate_remaining_build_seconds(
+        eta, _ = estimate_remaining_build_seconds(
             self.config,
             stage=stage,
             current=current,
@@ -64,6 +65,14 @@ class BuildEtaTracker:
             model_ready=self.model_ready,
             recent_observed_rate=recent_rate,
         )
+
+        # Progress tracks completed work, independent of the volatile speed estimate.
+        fraction = min(max(current / total, 0.0), 1.0) if total > 0 else 0.0
+        stages = {'indexing': (0, 5), 'rendering': (5, 5), 'vectorizing': (10, 90)} if self.vector_enabled else {
+            'indexing': (0, 50), 'rendering': (50, 50)}
+        start, span = stages.get(stage, (self._progress, 0))
+        self._progress = max(self._progress, min(99.0, start + span * fraction))
+        return eta, self._progress
 
     def recent_rate(self, stage: str) -> float | None:
         samples = self._samples.get(stage)
@@ -94,7 +103,7 @@ class BuildEtaTracker:
         moment = max(float(timestamp), 0.0)
         if samples and current_value < samples[-1].current:
             samples.clear()
-        if not samples or current_value != samples[-1].current or (moment - samples[-1].timestamp) >= 0.25:
+        if not samples or current_value != samples[-1].current:
             samples.append(_ProgressSample(moment, current_value))
         return self._latest_progress_rate(samples)
 

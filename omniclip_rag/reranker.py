@@ -15,6 +15,7 @@ from .canary_backend import CANARY_RERANKER_MODEL_ID, is_canary_reranker_model, 
 from .config import AppConfig, DataPaths
 from .errors import RuntimeDependencyError
 from .models import RerankOutcome, SearchHit
+from .resource_pacing import MemoryPacer
 from .vector_index import (
     _clear_cuda_cache,
     _configure_huggingface_environment,
@@ -100,6 +101,18 @@ def _reranker_weight_bytes(local_dir: Path) -> int:
         return sum(max(int(path.stat().st_size), 0) for path in candidates)
     except OSError:
         return 0
+
+
+def _driver_can_try_shared_memory(decision: RerankerResourceDecision) -> bool:
+    # Leave a reserve on both host budgets. Windows/driver policy can still
+    # decline the allocation, so normal CUDA failure handling remains active.
+    if sys.platform != 'win32' or decision.reason != 'low-cuda-memory':
+        return False
+    current, required = decision.current, decision.required
+    deficit = required['min_cuda_free_bytes'] - current['cuda_free_bytes']
+    # Keep at least 4 GiB outside the spill estimate for Windows and other apps.
+    return (current.get('available_physical_bytes', 0) >= max(4 * GIB, required['min_physical_available_bytes'] + GIB) + deficit
+            and current.get('commit_headroom_bytes', 0) >= required['min_commit_headroom_bytes'] + deficit + GIB)
 
 
 def _query_cuda_memory_snapshot(device: str) -> dict[str, object]:
@@ -209,7 +222,7 @@ def _evaluate_reranker_resources(
     for current_key, required_key, reason, error_class, label in checks:
         current_bytes = int(current.get(current_key) or 0)
         required_bytes = int(required.get(required_key) or 0)
-        if current_bytes > 0 and required_bytes > 0 and current_bytes < required_bytes:
+        if current.get(current_key) is not None and 0 <= current_bytes < required_bytes:
             return RerankerResourceDecision(
                 allowed=False,
                 reason=reason,
@@ -282,9 +295,9 @@ class CrossEncoderReranker:
         self._models: dict[str, object] = {}
         _LIVE_RERANKERS.add(self)
 
-    @staticmethod
-    def _cache_key(local_dir: Path, device: str) -> tuple[str, str]:
-        return (str(local_dir.resolve()), str(device or '').strip().lower())
+    def _cache_key(self, local_dir: Path, device: str) -> tuple[str, str]:
+        mode = rank_runtime(self.config, local_dir)
+        return (str(local_dir.resolve()), f'{device}:{mode}:{self.config.fixed_gpu}')
 
     def _get_cached_model(self, local_dir: Path, device: str) -> object | None:
         cached = self._models.get(device)
@@ -310,7 +323,14 @@ class CrossEncoderReranker:
             self._download_model(local_dir, download_source=download_source, download_log=download_log)
         model_ready = is_local_reranker_ready(self.config, self.paths)
         requested_device = (self.config.vector_device or 'auto').strip().lower() or 'auto'
-        resolved_device = resolve_vector_device(requested_device)
+        if _onnx_rank(self.config):
+            from .onnx_encoder import device_for
+            from .vector_index import get_local_model_dir
+            resolved_device = device_for(self.config, self.paths, get_local_model_dir(self.config, self.paths))
+        else:
+            resolved_device = resolve_vector_device(requested_device)
+            if self.config.fixed_gpu and resolved_device != 'cuda':
+                raise RuntimeError('GPU reranker unavailable. 当前重排模型无法使用所选显卡，请选择 Auto 或默认重排模型。')
         if model_ready and warmup_after_download:
             if download_log is not None:
                 download_log(f'开始预热重排模型：{local_dir}')
@@ -331,7 +351,26 @@ class CrossEncoderReranker:
     def rerank(self, query_text: str, hits: list[SearchHit], candidate_limit: int) -> tuple[list[SearchHit], RerankOutcome]:
         limit = max(min(int(candidate_limit or 0), len(hits)), 0)
         requested_device = (self.config.vector_device or 'auto').strip().lower() or 'auto'
-        resolved_device = resolve_vector_device(requested_device)
+        try:
+            if _onnx_rank(self.config):
+                from .onnx_encoder import device_for
+                from .vector_index import get_local_model_dir
+                resolved_device = device_for(self.config, self.paths, get_local_model_dir(self.config, self.paths))
+            else:
+                resolved_device = resolve_vector_device(requested_device)
+                if self.config.fixed_gpu and resolved_device != 'cuda':
+                    raise RuntimeError('GPU reranker unavailable. 当前重排模型无法使用所选显卡，请选择 Auto 或默认重排模型。')
+        except (RuntimeError, ValueError) as exc:
+            if not self.config.fixed_gpu:
+                raise
+            return hits, RerankOutcome(enabled=True, applied=False, candidate_count=limit,
+                                       requested_device=requested_device, skipped_reason='gpu_unavailable',
+                                       fallback_reason='reranker_execution_failed',
+                                       error_class=type(exc).__name__, error_message=str(exc))
+        if not self.config.fixed_gpu and _onnx_rank(self.config) and not is_local_reranker_ready(self.config, self.paths):
+            previous = replace(self.config, vector_runtime='torch')
+            if is_local_reranker_ready(previous, self.paths):
+                return CrossEncoderReranker(previous, self.paths).rerank(query_text, hits, candidate_limit)
         prior_failure = semantic_query_reranker_failure_reason()
         if prior_failure:
             return hits, RerankOutcome(
@@ -372,6 +411,16 @@ class CrossEncoderReranker:
         batch_size = self._initial_batch_size(resolved_device)
         local_dir = get_local_reranker_dir(self.config, self.paths)
         already_loaded = self._get_cached_model(local_dir, resolved_device) is not None
+        pacer = MemoryPacer()
+        try:
+            gpu = _query_cuda_memory_snapshot(resolved_device).get('cuda_free_bytes') if resolved_device == 'cuda' else None
+            batch_size = pacer.check(batch_size, gpu)
+        except MemoryError as exc:
+            return hits, RerankOutcome(enabled=True, applied=False, model=self.config.reranker_model,
+                                       requested_device=requested_device, resolved_device=resolved_device,
+                                       candidate_count=limit, skipped_reason='resource_guard',
+                                       fallback_reason='reranker_resource_guard', error_class='LowPhysicalMemory',
+                                       error_message=str(exc))
         resource_decision: RerankerResourceDecision | None = None
         if resolved_device == 'cuda':
             resource_decision = _evaluate_reranker_resources(
@@ -381,11 +430,17 @@ class CrossEncoderReranker:
                 max_chars=self.config.reranker_max_chars,
                 already_loaded=already_loaded,
             )
+            if not resource_decision.allowed and batch_size > 1:
+                batch_size = 1
+                resource_decision = _evaluate_reranker_resources(
+                    local_dir, device=resolved_device, batch_size=1,
+                    max_chars=self.config.reranker_max_chars, already_loaded=already_loaded)
             # Auto is allowed to make a conservative resource choice, but an
             # explicit GPU selection must remain an actual user override. GUI
             # queries run in a disposable child process, so native failures
             # cannot take down the interactive application.
-            if requested_device == 'auto' and not resource_decision.allowed:
+            if (requested_device == 'auto' and not resource_decision.allowed
+                    and not _driver_can_try_shared_memory(resource_decision)):
                 return hits, RerankOutcome(
                     enabled=True,
                     applied=False,
@@ -430,7 +485,7 @@ class CrossEncoderReranker:
                     if self._models.get(used_device) is not None and batch_size > 1:
                         batch_size = max(batch_size // 2, 1)
                         continue
-                    if requested_device != 'cpu':
+                    if requested_device != 'cpu' and not self.config.fixed_gpu:
                         self._discard_model(used_device)
                         used_device = 'cpu'
                         degraded_to_cpu = True
@@ -459,6 +514,8 @@ class CrossEncoderReranker:
                     resource_requirements=resource_decision.required if resource_decision else {},
                 )
 
+        if resolved_device == 'directml' and model_device == 'cpu':
+            degraded_to_cpu = True
         normalized_scores = _normalize_rerank_scores(scores or [], score_space=score_space)
         rescored: list[SearchHit] = []
         for hit, rerank_score in zip(prefix, normalized_scores, strict=True):
@@ -481,7 +538,7 @@ class CrossEncoderReranker:
             elapsed_ms=max(int((time.perf_counter() - started_at) * 1000), 0),
             degraded_to_cpu=degraded_to_cpu,
             oom_recovered=oom_recovered,
-            fallback_reason='cuda_oom_to_cpu' if degraded_to_cpu else '',
+            fallback_reason=('directml_to_cpu' if resolved_device == 'directml' else 'cuda_oom_to_cpu') if degraded_to_cpu else '',
             cuda_peak_mem_before=cuda_before,
             cuda_peak_mem_after=cuda_after,
             cuda_peak_mem_delta=cuda_delta,
@@ -493,6 +550,8 @@ class CrossEncoderReranker:
     def _predict(self, pairs: list[tuple[str, str]], device: str, batch_size: int) -> tuple[list[float], str, int, int, int, str]:
         model = self._load_model(device)
         model_device = _resolve_model_device(model, device)
+        if self.config.fixed_gpu and not model_device.startswith(device):
+            raise RuntimeError('The loaded reranker does not use the selected GPU.')
         score_space = _resolve_model_score_space(model)
         cuda_before = 0
         cuda_after = 0
@@ -507,10 +566,13 @@ class CrossEncoderReranker:
                 _torch_cuda_synchronize(torch, str(model_device or device))
                 cuda_after = _torch_cuda_peak_memory(torch, str(model_device or device))
                 cuda_delta = max(int(cuda_after) - int(cuda_before), 0)
-            except Exception:
+            except Exception as exc:
+                if _is_oom_error(exc) or isinstance(exc, MemoryError):
+                    raise
                 raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
         else:
             raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
+        model_device = _resolve_model_device(model, device)
         return [float(value) for value in raw_scores], str(model_device or device), cuda_before, cuda_after, cuda_delta, score_space
 
     def _load_model(self, device: str):
@@ -554,7 +616,8 @@ class CrossEncoderReranker:
         download_log: Callable[[str], None] | None = None,
     ) -> None:
         download_hf_repo_snapshot(
-            repo_id=self.config.reranker_model,
+            repo_id=reranker_repository(self.config),
+            **({'runtime': rank_runtime(self.config, local_dir)} if _onnx_rank(self.config) else {}),
             local_dir=local_dir,
             hf_home_dir=self.paths.cache_dir / 'models' / '_hf_home',
             local_files_only=False,
@@ -564,6 +627,11 @@ class CrossEncoderReranker:
         )
 
     def _default_loader(self, local_dir: Path, device: str):
+        if _onnx_rank(self.config):
+            from .onnx_encoder import OnnxEncoder
+            encoder = OnnxEncoder(self.paths, local_dir, device, rank=True, fp32=rank_runtime(self.config, local_dir) == 'onnx-fp32')
+            encoder.fixed_gpu = self.config.fixed_gpu
+            return encoder
         _configure_huggingface_environment(self.paths.cache_dir / 'models' / '_hf_home')
         try:
             from sentence_transformers import CrossEncoder
@@ -572,7 +640,7 @@ class CrossEncoderReranker:
         return CrossEncoder(str(local_dir), device=device, local_files_only=True)
 
     def _initial_batch_size(self, device: str) -> int:
-        if device == 'cuda':
+        if device in ('cuda', 'directml'):
             return max(int(self.config.reranker_batch_size_cuda or 8), 1)
         return max(int(self.config.reranker_batch_size_cpu or 4), 1)
 
@@ -719,8 +787,36 @@ def release_process_reranker_resources(*, clear_cuda: bool = True) -> None:
         _clear_cuda_cache()
 
 
+def _onnx_rank(config):
+    from .downloads import RANK
+    return config.vector_runtime == 'onnx' and config.reranker_model == RANK
+
+
+def rank_runtime(config, folder):
+    if not _onnx_rank(config):
+        return 'torch'
+    from .downloads import ORT_RANK, missing
+    requested = getattr(config, 'onnx_reranker_precision', 'auto')
+    if requested in ('fp16', 'fp32'):
+        return 'onnx-' + requested
+    # Prefer a complete local export. Use full precision on CPU, lighter weights
+    # on Auto where dedicated GPU memory may be unknown or shared.
+    from .onnx_encoder import verified_adapter
+    # Only use the adapter recorded by an actual successful local probe.
+    shared = folder.parent.parent.parent
+    _, dedicated = verified_adapter(shared) if folder.parent.name == 'models' else ('', 0)
+    full = config.vector_device == 'cpu' or dedicated >= 8 * 1024**3
+    preferred = ('onnx-fp32', 'onnx-fp16') if full else ('onnx-fp16', 'onnx-fp32')
+    return next((mode for mode in preferred if not any(missing(ORT_RANK, mode, folder))), preferred[0])
+
+
+def reranker_repository(config):
+    from .downloads import ORT_RANK
+    return ORT_RANK if _onnx_rank(config) else config.reranker_model
+
+
 def get_local_reranker_dir(config: AppConfig, paths: DataPaths) -> Path:
-    return paths.cache_dir / 'models' / _normalize_model_dir_name(config.reranker_model)
+    return paths.cache_dir / 'models' / _normalize_model_dir_name(reranker_repository(config))
 
 
 def reranker_download_guidance_context(config: AppConfig, paths: DataPaths) -> dict[str, str]:
@@ -728,13 +824,16 @@ def reranker_download_guidance_context(config: AppConfig, paths: DataPaths) -> d
     model_dir = get_local_reranker_dir(config, paths)
     hf_home_dir = model_root / '_hf_home'
     model_root.mkdir(parents=True, exist_ok=True)
-    return build_repo_download_guidance_context(config.reranker_model, model_dir, hf_home_dir)
+    return build_repo_download_guidance_context(reranker_repository(config), model_dir, hf_home_dir, rank_runtime(config, model_dir))
 
 
 def is_local_reranker_ready(config: AppConfig, paths: DataPaths) -> bool:
     if is_canary_reranker_model(config.reranker_model):
         return True
     path = get_local_reranker_dir(config, paths)
+    if _onnx_rank(config):
+        from .downloads import missing
+        return not any(missing(reranker_repository(config), rank_runtime(config, path), path))
     if not path.exists() or not (path / 'config.json').exists():
         return False
     weight_files = (
@@ -747,7 +846,7 @@ def is_local_reranker_ready(config: AppConfig, paths: DataPaths) -> bool:
 
 
 def get_local_reranker_repo_cache_dir(config: AppConfig, paths: DataPaths) -> Path:
-    return hf_repo_cache_dir(paths.cache_dir / 'models' / '_hf_home', config.reranker_model)
+    return hf_repo_cache_dir(paths.cache_dir / 'models' / '_hf_home', reranker_repository(config))
 
 
 def _compact_hit_text(hit: SearchHit, limit: int) -> str:

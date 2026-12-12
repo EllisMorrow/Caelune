@@ -339,6 +339,10 @@ def _estimate_vector_dimension(model_name: str) -> int:
 
 
 def estimate_model_cache_bytes(model_name: str, runtime: str) -> int:
+    from .downloads import REPOS, RANK, ORT_RANK, selected_files
+    repo = ORT_RANK if model_name == RANK and runtime == 'onnx' else model_name
+    if repo in REPOS:
+        return sum(size for size, _ in selected_files(repo, runtime).values())
     lowered = (model_name or "").lower()
     runtime = (runtime or "torch").lower()
     if "bge-m3" in lowered:

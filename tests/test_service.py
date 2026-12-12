@@ -347,7 +347,7 @@ class ServiceTests(unittest.TestCase):
         try:
             with patch.object(service, '_ensure_vector_runtime_ready', return_value=None):
                 service.rebuild_index()
-            with patch('omniclip_rag.service.runtime_dependency_issue', return_value=None),                  patch('omniclip_rag.service.resolve_vector_device', return_value='cpu'):
+            with patch('omniclip_rag.service.runtime_dependency_issue', return_value=None),                  patch('omniclip_rag.service.planned_vector_device', return_value='cpu'):
                 result = service.query('块嵌入', limit=5, score_threshold=0, allowed_families={'markdown'})
             self.assertTrue(result.hits)
             self.assertIn('markdown_vector_cpu_ready', result.insights.runtime_warnings)
@@ -381,7 +381,7 @@ class ServiceTests(unittest.TestCase):
         service.vector_index.search = observed_search
         try:
             with patch.object(service, '_ensure_vector_runtime_ready', return_value=None), \
-                 patch('omniclip_rag.service.resolve_vector_device', return_value='cuda'):
+                 patch('omniclip_rag.service.planned_vector_device', return_value='cuda'):
                 service.rebuild_index()
                 chunk_row = service.store.connection.execute(
                     "SELECT chunk_id FROM chunks ORDER BY chunk_id LIMIT 1"
@@ -1803,7 +1803,7 @@ class ServiceTests(unittest.TestCase):
             with patch.dict(sys.modules, {"lancedb": fake_lancedb, "pyarrow": fake_pyarrow, "torch": fake_torch}), \
                  patch("omniclip_rag.service.runtime_dependency_issue", return_value=""), \
                  patch("omniclip_rag.service.is_local_model_ready", return_value=True), \
-                 patch("omniclip_rag.service.resolve_vector_device", return_value="cuda"), \
+                 patch("omniclip_rag.service.planned_vector_device", return_value="cuda"), \
                  patch("omniclip_rag.vector_index._runtime_import_environment", side_effect=lambda **_: nullcontext()), \
                  patch("omniclip_rag.vector_index.resolve_vector_device", return_value="cuda"), \
                  patch("omniclip_rag.vector_index._release_vector_memory"), \

@@ -5,6 +5,21 @@ from omniclip_rag.timing import BuildEtaTracker, estimate_remaining_build_second
 
 
 class TimingTests(unittest.TestCase):
+    def test_heartbeat_keeps_writes_and_rate_stable(self):
+        config = AppConfig(vault_path='.', data_root='.', vector_backend='lancedb')
+        tracker = BuildEtaTracker(config, history_entry=None, vector_enabled=True, model_ready=True)
+        def sample(count, t):
+            return tracker.estimate(stage='vectorizing', current=count, total=220286,
+                                    elapsed_total=t, stage_elapsed=t-20, timestamp=t)
+        sample(2176, 420)
+        _, before = sample(2688, 486)
+        rate = tracker.recent_rate('vectorizing')
+        for t in range(487, 510):
+            self.assertEqual(sample(2688, t)[1], before)
+            self.assertEqual(tracker.recent_rate('vectorizing'), rate)
+        self.assertGreater(sample(3200, 530)[1], before)
+        self.assertLess(sample(220286, 1000)[1], 100)
+
     def test_recent_vector_slowdown_increases_remaining_estimate(self) -> None:
         config = AppConfig(vault_path='.', data_root='.', vector_backend='lancedb', vector_device='cuda', vector_model='BAAI/bge-m3')
         base_remaining, _ = estimate_remaining_build_seconds(

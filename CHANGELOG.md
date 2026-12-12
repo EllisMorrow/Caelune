@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## V0.7.0 - 2026-12-13
+
+### Desktop updates
+
+- Use BGE-M3 with ONNX on CPU or verified DirectML GPUs, including compatible AMD and Intel adapters. NVIDIA users can keep Torch + Auto. Auto allows CPU recovery. A fixed GPU selection prevents retrying inference on CPU.
+- Download only the components and compatible files you need. Review size estimates before downloading. Optional ONNX reranking offers FP32 and FP16. Close scores can change order with FP16.
+- Large builds now show weighted progress separately from ETA. Under memory pressure Caelune reduces batches or waits. Activity shows execution details and offers a privacy-friendly diagnostic summary.
+- Automatic update checks use GitHub. A local marker limits latest.json requests per release. Download counts are approximate and cannot identify unique users.
+
+**Windows x64** · Extract the full Caelune-v0.7.0-WIN-EXE.zip to a fresh folder, launch Caelune.exe and select your existing data directory. Keep your existing runtime and index unless switching embedding runtimes. For ONNX, choose Index & Performance, prepare CPU or verify GPU, save and restart. Rebuild affected indexes after switching embedding runtimes. GPU support depends on drivers, models and memory.
+
+**MCP** · Choose the MCP win64 ZIP for manual setup or the MCPB bundle for compatible clients. latest.json is update metadata.
+
+### 桌面版更新
+
+- 默认 BGE-M3 可使用 ONNX CPU，或通过 DirectML 验证的兼容显卡，包括 AMD、Intel。NVIDIA 用户建议保留 Torch + Auto。Auto 可回退到 CPU，固定显卡时不会自动改用 CPU 重试模型推理。
+- 按需下载组件和模型，复用已有兼容文件，下载前显示容量估算。可选 ONNX 重排支持 FP32 和 FP16，分数接近时排序可能略有不同。
+- 建库按阶段完成量显示总进度，独立估算剩余时间。资源紧张时缩小批次或等待。活动日志提供实际执行信息和脱敏摘要。
+- 自动检查更新访问 GitHub，通过本地标记限制每个版本的 latest.json 请求次数。下载量仅供参考，无法统计独立用户。
+
+**Windows 64 位** · 将 Caelune-v0.7.0-WIN-EXE.zip 完整解压到新目录，运行 Caelune.exe，选择原数据目录。沿用原运行时可保留已有索引。使用 ONNX 时请在「配置 → 索引与性能」准备 CPU 或验证显卡，保存后重启。切换向量运行时后重建相关索引。显卡加速受驱动、模型和内存限制。
+
+**MCP** · 手动部署选 MCP win64 ZIP，兼容客户端可用 MCPB。latest.json 供程序检查更新使用。
+
 ## V0.6.0 - 2026-12-12
 
 - Add optional local history, result cards, filters, a reading outline and focus mode.
