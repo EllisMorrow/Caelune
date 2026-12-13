@@ -38,23 +38,12 @@
 | 我想要…… | 从这里开始 |
 | --- | --- |
 | 安装 Windows 版并完成第一次建库 | [快速开始](https://github.com/EllisMorrow/Caelune/wiki/Getting-Started) |
-| 了解 Runtime、模型、CPU、CUDA 或资源提示 | [Runtime 与模型](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models) |
+| 了解 Runtime、模型、CPU、CUDA、DirectML 或资源提示 | [Runtime 与模型](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models) |
 | 让笔记修改后自动进入索引 | [知识库与热监听](https://github.com/EllisMorrow/Caelune/wiki/Knowledge-Bases-and-Live-Watch) |
 | 通过 MCP 连接 AI 客户端 | [MCP 接入](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | 安全排查故障 | [故障排查](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-### 可选的 ONNX 加速（v0.7.0）
-
-Windows x64 上，已有 NVIDIA CUDA 的用户建议继续使用 **torch + Auto**。AMD、Intel 等 DirectX 12 显卡可尝试 **onnx + Auto**。实际支持取决于驱动、可用内存和模型。仅检测到显卡不代表模型能够加速。
-
-向量建库和查询会检查可用内存、Windows 提交余量和可读取的显存预算。任一余量低于 1 GiB 时会提示并限制批次。显存紧张时优先尝试显卡，共享内存由 Windows 和驱动管理。可用内存或提交余量低于 512 MiB 时，支持取消的向量建库会等待并自动复查，查询阶段则短暂等待，必要时保留基础检索结果。资源恢复后建库逐步提速。此机制不改变模型精度，也不能保证在内存不足以加载模型时完成任务。
-
-1. 到「配置 → 运行组件」安装「索引与存储支撑」，按提示重启。默认 BGE-M3 的 ONNX 推理无需安装 Torch 语义核心。
-2. 在「索引与性能」选择 onnx 和 Auto，保存，在「知识库」下载 BAAI/bge-m3。首次约 2.28 GB。Torch 版约 2.29 GB。切换时保留旧权重，只补缺失文件。
-3. 选择「安装 / 验证显卡加速（DirectML）」，或只使用 CPU 时选「准备 ONNX 基础组件」。如缺失，分词器约 3 MB，DirectML 约 25 MB。验证会在独立进程比较 CPU 和 GPU 的结果，检查实际 GPU 执行。Auto 可回退到 CPU。验证通过后也可选「GPU · DirectML」固定显卡，此时不自动改用 CPU 重试，重排需准备对应 ONNX 模型。切换向量运行时后保存、重启并重建对应索引。
-4. 可选重排采用 [BGE 重排模型的社区 ONNX 导出](https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX)。在「检索增强」选择 FP32（约 2.29 GB）或 FP16（约 1.15 GB）。自动选择优先复用已安装版本。首次使用 CPU 或已验证的专用显存至少 8 GiB 时优先 FP32，其余优先 FP16。这是估算，不能保证剩余显存足够。更换重排精度不需重建索引。Auto 或 CPU 模式下，尚未下载目标版本时可沿用已有 Torch 重排。自定义模型不保证支持 DirectML。
-
-自动下载可选官方源或镜像。内置模型、运行组件和 Tika/Java 的镜像模式会依次尝试多个候选地址，失败再尝试官方渠道。部分备用地址共享同一上游。第三方镜像可见 IP 和请求的公开文件名。内置文件下载后校验，再安装。下载量为成功传输的文件估算，重试和解压临时文件会增加流量和占用。
+**可选显卡加速** · NVIDIA 用户可优先使用 Torch + CUDA。AMD、Intel 等兼容显卡可通过 ONNX + DirectML 加速语义建库、查询和重排。[查看设置与验证步骤](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models#onnx-加速)
 
 ## 界面预览
 以下为 v0.6.0 界面，使用虚构笔记演示。从查询台搜索，在卡片中筛选命中结果，再用目录跳转到要阅读的上下文。
@@ -93,10 +82,10 @@ Windows x64 上，已有 NVIDIA CUDA 的用户建议继续使用 **torch + Auto*
 
 ## 核心能力
 
-v0.6.0 桌面版加入可选本地查询历史、表格与卡片视图、阅读目录和可选更新检查。顶部下载徽章以 GitHub 实际发布版本为准。
-
+- **广泛支持主流 CPU 和 GPU**：请根据本机的算力优势选择设备。在「配置 → 索引与性能」中可选 Auto、GPU 或 CPU。初次使用建议保留 Auto。
 - **本地优先存储**：索引、配置、模型、日志和 Runtime 都保存在当前启用的本地数据目录中。
 - **理解 Markdown 与 Logseq**：除普通 Markdown 外，也处理常见的 Logseq 页面属性、块属性、块引用和嵌入。
+- **阅读与回顾**：在表格和卡片间切换，使用目录和专注模式阅读长文。可按需开启本地查询历史和更新检查。
 - **混合检索**：结合 SQLite FTS5、结构评分、LanceDB 向量检索、`BAAI/bge-m3` 和可选的 `BAAI/bge-reranker-v2-m3`。
 - **PDF 与 Tika 扩展资料库**：扩展格式使用独立索引，再以明确来源标签合并展示。Tika 目录会暴露1,290种格式条目，实际兼容性仍取决于文件内容和解析器。
   升级到 v0.5.12 后，在桌面端运行一次「扩展格式 → 变动更新」，即可刷新已入库网页的索引，过滤网页样式、脚本等杂项。停止任务时，界面会分别显示「正在停止」和「已停止」。
@@ -126,7 +115,7 @@ v0.6.0 桌面版加入可选本地查询历史、表格与卡片视图、阅读�
 3. 等待启动时的 Runtime 自动检测完成。
 4. 选择本地数据目录，并添加一个或多个 Markdown 知识库目录。
 5. 根据所选运行时的提示准备相应的组件和模型。
-6. 第一次执行一次全量建库。
+6. 首次使用时执行全量建库。
 7. 在查询台开始搜索；如果希望后续修改自动进入索引，再开启热监听。
 
 完整步骤请看：[快速开始 Wiki](https://github.com/EllisMorrow/Caelune/wiki/Getting-Started)。

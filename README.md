@@ -38,23 +38,12 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 | I want to… | Start here |
 | --- | --- |
 | Install the Windows app and build my first index | [Getting Started](https://github.com/EllisMorrow/Caelune/wiki/Getting-Started) |
-| Understand Runtime, models, CPU, CUDA, or resource messages | [Runtime and Models](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models) |
+| Understand Runtime, models, CPU, CUDA, DirectML, or resource messages | [Runtime and Models](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models) |
 | Keep indexes current after editing notes | [Knowledge Bases and Live Watch](https://github.com/EllisMorrow/Caelune/wiki/Knowledge-Bases-and-Live-Watch) |
 | Connect an AI client through MCP | [MCP Integration](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | Diagnose a problem safely | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-### Optional ONNX acceleration in v0.7.0
-
-On Windows x64, keep **torch + Auto** if NVIDIA CUDA works. AMD, Intel and other DirectX 12 GPUs can try **onnx + Auto**. Driver support and available memory matter. Detecting an adapter alone does not confirm acceleration.
-
-Vector indexing and search check available RAM, Windows commit headroom and GPU budgets where available. Below 1 GiB, Caelune limits batch sizes and displays a notice. It tries the GPU first under VRAM pressure. Windows and the driver manage shared memory. Below 512 MiB of RAM or commit headroom, cancellable vector builds wait and recheck. Query stages wait briefly and may return basic results. Builds ramp back up gradually without changing model precision. The model still needs enough memory to load.
-
-1. Install **Index & Storage** under Runtime and restart as prompted. The built-in BGE-M3 ONNX path can run without the Torch semantic core.
-2. Choose onnx and Auto in Index & Performance, save, then download BAAI/bge-m3 under Libraries. The ONNX model takes about 2.28 GB and Torch about 2.29 GB. Switching keeps previous weights and downloads missing files.
-3. Select **Install / verify DirectML** or **Prepare ONNX CPU**. Missing tokenizers require about 3 MB and DirectML about 25 MB. Verification compares CPU and GPU results in isolated processes and checks GPU execution. Auto permits CPU recovery. Select GPU · DirectML after verification to avoid CPU retries. Fixed GPU needs the matching ONNX reranker for optional reranking. Save, restart and rebuild the affected index when changing embedding runtimes.
-4. Optional reranking uses the [community ONNX export](https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX). Choose FP32 (~2.29 GB) or FP16 (~1.15 GB) in retrieval settings. Auto reuses an installed export first. For a new installation it prefers FP32 on explicit CPU or a verified adapter with at least 8 GiB dedicated memory, otherwise FP16. Free memory may vary. Precision changes do not require rebuilding the index. In Auto or CPU mode an existing Torch reranker can be reused until the requested export is installed. DirectML support is specific to the built-in models.
-
-Choose official or mirror downloads. Mirror mode for built-in models, runtime components and Tika/Java tries multiple candidates before official channels. Some fallback URLs share an upstream. Mirrors see the IP address and public file requested. Built-in downloads are checked before installation. Estimates exclude retries and temporary extraction space.
+**Optional GPU acceleration** · NVIDIA users can start with Torch + CUDA. ONNX + DirectML lets compatible AMD and Intel GPUs accelerate semantic indexing, search and reranking. [Set up and verify acceleration](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models#onnx-acceleration)
 
 ## Interface preview
 These v0.6.0 previews use fictional notes. Search from the console, then filter matches and inspect a passage before copying context.
@@ -93,10 +82,10 @@ Open the [latest release](https://github.com/EllisMorrow/Caelune/releases/latest
 
 ## Highlights
 
-The v0.6.0 desktop build adds optional local query history, table and card views, a reading outline and optional release checks. The download badge tracks the latest published release.
-
+- **Broad CPU and GPU support** — Choose the device that performs best for your workload under Config → Index & performance. Start with Auto or select GPU or CPU explicitly.
 - **Local-first storage** — indexes, configuration, models, logs, and Runtime payloads stay under the active local data root.
 - **Markdown and Logseq awareness** — understands Markdown content plus common Logseq properties, block references, and embeds.
+- **Reading and recall** — Switch between tables and cards, navigate long passages with the outline and focus mode, and opt into local query history and release checks.
 - **Hybrid retrieval** — combines SQLite FTS5, structure-aware scoring, LanceDB vector search, `BAAI/bge-m3`, and optional `BAAI/bge-reranker-v2-m3`.
 - **PDF and Tika extensions** — maintains separate extension indexes and returns unified results with explicit source labels. The Tika catalog exposes 1,290 format entries; real compatibility still depends on the source file and parser.
   In v0.5.12, run the desktop extension incremental update once to refresh previously indexed webpages. The update extracts article text, filters common webpage noise, and clearly reports when a task is stopping or has stopped.
