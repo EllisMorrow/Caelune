@@ -366,10 +366,10 @@ h3 {
 }
 
 .hero h1 {
-  max-width: 8.5em;
+  max-width: 100%;
   margin-bottom: 24px;
   color: #f7dfb6;
-  font-size: clamp(3.5rem, 5.4vw, 5rem);
+  font-size: clamp(3.35rem, 4.85vw, 4.35rem);
   font-weight: 800;
   letter-spacing: -0.06em;
   text-wrap: balance;
@@ -1088,6 +1088,25 @@ html.js-ready .reveal:not(.is-visible) {
    Interactive Desktop Workbench (#interface)
    ========================================================================== */
 
+#demo {
+  padding-block: clamp(42px, 5vw, 72px);
+}
+
+#demo .section-heading {
+  margin-bottom: 26px;
+  max-width: 960px;
+}
+
+#demo .section-heading h2 {
+  font-size: clamp(2rem, 3.55vw, 3.25rem);
+  text-wrap: balance;
+}
+
+#example-question {
+  line-height: 1.35;
+  text-wrap: pretty;
+}
+
 .workbench {
   overflow: hidden;
   margin-bottom: 22px;
@@ -1188,7 +1207,7 @@ html.js-ready .reveal:not(.is-visible) {
 }
 
 .workbench-stage {
-  padding: clamp(18px, 3.8vw, 38px);
+  padding: clamp(16px, 2vw, 26px);
   background:
     radial-gradient(circle at 86% 12%, rgba(244, 188, 48, 0.15), transparent 28%),
     radial-gradient(circle at 10% 88%, rgba(92, 197, 221, 0.18), transparent 32%),
@@ -1892,6 +1911,17 @@ html.js-ready .reveal:not(.is-visible) {
   color: var(--navy);
   font-size: 0.72rem;
   font-weight: 800;
+}
+
+.release-pkg a:hover,
+.release-pkg a:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.release-pkg h3::after {
+  content: " ↗";
+  color: var(--navy);
 }
 
 .release-pkg h3 {

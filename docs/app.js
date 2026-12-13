@@ -14,37 +14,43 @@
       nav_download: "Download",
       nav_menu_open: "Open navigation menu",
       nav_menu_close: "Close navigation menu",
-      hero_eyebrow: "Windows · Local-first · Read-only MCP",
-      hero_title: "Private knowledge.<br>Local retrieval.",
-      hero_lead: "Search Markdown, PDF, and Tika-supported documents with hybrid lexical and semantic retrieval—without uploading your knowledge base.",
-      hero_scroll_hint: "Explore the system below",
-      download_windows: "Download Windows (WIN-EXE)",
+      demo_nav: "Try it",
+      demo_label: "INTERACTIVE DEMO",
+      demo_title: "Remember the idea, but not the words?",
+      demo_intro: "Choose a sample question, open a match and check the original passage. This demo uses fictional documents and never reads your files.",
+      try_demo: "Try the demo",
+      release_link: "Release notes & all downloads",
+      hero_eyebrow: "Caelune · Local search for Windows",
+      hero_title: "Search your files<br>in your words.",
+      hero_lead: "Ask a question across your notes, PDFs and documents. Check the original passages, then choose what to share with AI.",
+      hero_scroll_hint: "Explore a sample search",
+      download_windows: "Download for Windows",
       view_source: "View source",
-      fact_local: "Indexing and queries stay on this device",
-      fact_models: "CPU, NVIDIA CUDA and DirectML",
-      fact_license: "Open source under the MIT License",
+      fact_local: "Your files stay local",
+      fact_models: "CPU or GPU",
+      fact_license: "Free & open source",
       signal_formats: "One search surface",
       signal_hybrid: "Hybrid retrieval",
       signal_models: "Local embedding and reranking",
       signal_privacy_title: "Zero telemetry",
       signal_privacy: "No usage tracking",
-      features_kicker: "WHAT IT ACTUALLY DOES",
-      features_title: "Turn scattered notes into a local index you can actually search.",
-      features_intro: "Exact matches, semantic recall, and source paths meet in one result list you can inspect.",
-      feature_hybrid_title: "Hybrid retrieval",
-      feature_hybrid_body: "Exact FTS5 matches and LanceDB semantic candidates are fused, filtered, and optionally reranked.",
-      feature_watch_title: "Calm incremental watch",
-      feature_watch_body: "File changes are collected and updated in batches. When nothing changes, the watcher stays light.",
+      features_kicker: "EVERYDAY SEARCH",
+      features_title: "From a question to a passage you can check.",
+      features_intro: "Search across formats, check the source and keep control of what you copy.",
+      feature_hybrid_title: "Search by wording or meaning",
+      feature_hybrid_body: "Find an exact phrase or describe an idea in your own words. Optional reranking brings closer matches to the top.",
+      feature_watch_title: "Keep notes up to date",
+      feature_watch_body: "Live watch waits for you to finish editing, then updates the index for changed notes.",
       feature_control_title: "You control the context",
       feature_control_body: "Inspect sources, select results, filter sensitive pages, and copy only the evidence you want.",
       feature_formats_title: "Beyond Markdown",
       feature_formats_body: "PDF and Apache Tika-backed formats use isolated indexes and background tasks that do not block the interface.",
-      feature_runtime_title: "Resource-aware runtime",
+      feature_runtime_title: "Use the hardware you have",
       feature_runtime_body: "Auto uses NVIDIA CUDA with Torch or a verified DirectML GPU with ONNX. Check the Activity Log for the device used.",
       feature_mcp_title: "Read-only MCP",
       feature_mcp_body: "Let compatible AI clients search and read the same local index through four read-only tools.",
       workflow_kicker: "FROM FOLDER TO RESULT",
-      workflow_title: "Choose a folder. Let it index. Start asking.",
+      workflow_title: "Start with a folder you already use.",
       workflow_intro: "Keep your folders and writing habits. Caelune works around them.",
       workflow_visual_caption: "Search local Markdown, PDF, and other documents, review source-linked results directly, or provide selected evidence to AI.",
       workflow_one_title: "Choose your folders",
@@ -54,11 +60,11 @@
       workflow_three_title: "Retrieve grounded context",
       workflow_three_body: "Search in the desktop app, copy selected context, or expose results through read-only MCP.",
       boundary_kicker: "CLEAR PRIVACY BOUNDARY",
-      boundary_title: "Local by default, explicit when data moves.",
-      boundary_body: "Indexing and search run on your machine. Context leaves only when you copy it or a read-only MCP client requests a result.",
+      boundary_title: "Your files stay local. You choose what to share.",
+      boundary_body: "Caelune builds the index and searches on your computer. Check what you copy or let a connected AI client read.",
       boundary_stays: "Stays local",
       boundary_stays_body: "Source files, indexes, embeddings, configuration, and query execution.",
-      boundary_moves: "Moves only by action",
+      boundary_moves: "What you share",
       boundary_moves_body: "Selected clipboard context or read-only MCP search results.",
       boundary_network: "Network is optional",
       boundary_network_body: "Downloads and optional GitHub update checks use the network. Automatic checks are off by default.",
@@ -81,14 +87,14 @@
       shot_query: "Query console",
       shot_results: "Results and details",
       interface_kicker: "DESKTOP INTERFACE",
-      interface_title: "See the work behind every result.",
-      interface_intro: "Stage status, source paths, and match reasons stay visible.",
-      real_interface_badge: "INTERACTIVE PREVIEW",
-      real_interface_title: "Query Console & Results Workbench",
-      real_interface_body: "Switch scenarios, run the 5-stage retrieval pipeline, and inspect source-linked hits before preparing context.",
-      preset_notes: "Markdown notes",
-      preset_pdf: "PDF paper",
-      preset_tika: "Tika archive",
+      interface_title: "A closer look at the desktop app",
+      interface_intro: "Switch between search and reading views. Open a screenshot to inspect the details.",
+      real_interface_badge: "SAMPLE DATA",
+      real_interface_title: "Explore three searches",
+      real_interface_body: "Select the passages you would share with AI.",
+      preset_notes: "Decisions",
+      preset_pdf: "Research",
+      preset_tika: "Office files",
       runtime_ready: "Runtime ready · CUDA",
       tab_query: "Query",
       tab_results: "Results",
@@ -148,15 +154,15 @@
       format_background: "Background indexing",
       format_documents: "Tika-supported documents",
       download_kicker: "GET STARTED",
-      download_title: "Your knowledge base stays yours.",
-      download_body: "Download the Windows build, choose a folder, install the local Runtime, and build your first index.",
+      download_title: "Start searching your own library.",
+      download_body: "Extract the entire ZIP and open Caelune.exe. For semantic search, download the model and runtime in the app, then build your index.",
       download_meta: "Windows 10 / 11 (64-bit) · Latest v0.7.1 · CPU · CUDA · DirectML · MIT Open Source",
       read_docs: "Read installation guide",
-      pkg_gui_title: "Desktop App",
-      pkg_gui_body: "Full Windows GUI for setup, initial indexing, Runtime management, live watch, and visual search.",
-      pkg_mcp_title: "Manual stdio MCP",
+      pkg_gui_title: "Desktop setup guide",
+      pkg_gui_body: "Start here to add folders and build your first index. The desktop ZIP is all you need to get started.",
+      pkg_mcp_title: "Connect an AI client",
       pkg_mcp_body: "Standalone headless Caelune-MCP.exe for Claude Desktop, Cursor, Cline, Jan.ai, or OpenClaw.",
-      pkg_mcpb_title: "MCPB Bundle",
+      pkg_mcpb_title: "Download the MCP extension",
       pkg_mcpb_body: "Standard Registry-friendly extension package. Build your first index in the desktop app beforehand.",
       footer_tagline: "Private knowledge. Local retrieval.",
       footer_releases: "Releases",
@@ -180,37 +186,43 @@
       nav_download: "下载",
       nav_menu_open: "打开导航菜单",
       nav_menu_close: "关闭导航菜单",
-      hero_eyebrow: "Windows · 本地优先 · 只读 MCP",
-      hero_title: "私人知识。<br>本地检索。",
-      hero_lead: "在本机混合检索 Markdown、PDF 与 Tika 支持的文档，无需上传你的知识库。",
-      hero_scroll_hint: "继续向下了解",
-      download_windows: "下载 Windows 版（WIN-EXE）",
+      demo_nav: "体验检索",
+      demo_label: "交互演示",
+      demo_title: "记得大意，忘了原文？",
+      demo_intro: "换一个示例问题，点开结果，看看原文为什么匹配。演示使用虚构资料，不会读取你的文件。",
+      try_demo: "体验检索",
+      release_link: "更新说明与全部下载",
+      hero_eyebrow: "凯露恩 · Windows 本地知识检索",
+      hero_title: "让积累的知识<br>随时找得到",
+      hero_lead: "用自己的话搜索笔记、PDF 和其他文档。回到原文核对，再把选中的片段交给 AI。",
+      hero_scroll_hint: "向下体验检索",
+      download_windows: "下载 Windows 版",
       view_source: "查看源代码",
-      fact_local: "索引和查询都在当前设备完成",
-      fact_models: "支持 CPU、CUDA 与 DirectML",
-      fact_license: "MIT 许可的开源软件",
+      fact_local: "资料留在本机",
+      fact_models: "支持 CPU 和 GPU",
+      fact_license: "免费开源",
       signal_formats: "一个查询入口",
       signal_hybrid: "混合检索",
       signal_models: "本地向量与重排",
       signal_privacy_title: "零遥测",
       signal_privacy: "不收集使用数据",
-      features_kicker: "它实际做什么",
-      features_title: "把散落的笔记，变成随时可查的本地索引。",
-      features_intro: "精确匹配、语义召回和来源路径，最后汇成一份可以核对的结果。",
-      feature_hybrid_title: "混合检索",
-      feature_hybrid_body: "融合 FTS5 精确匹配与 LanceDB 语义候选，再进行过滤和可选的二次重排。",
-      feature_watch_title: "克制的增量监听",
-      feature_watch_body: "文件变化会先被收集，再按间隔批量更新；没有变化时保持轻量空闲。",
+      features_kicker: "日常检索",
+      features_title: "从一句提问，找到有出处的原文",
+      features_intro: "一次搜索多种格式，核对来源，自主选择要复制的内容。",
+      feature_hybrid_title: "按原词或意思查找",
+      feature_hybrid_body: "记得原词就直接搜，只记得大意也可以提问。还可以开启重排，让更相关的结果靠前。",
+      feature_watch_title: "笔记变了，索引跟着更新",
+      feature_watch_body: "开启热监听后，等你停下编辑，程序会自动更新有改动的笔记。",
       feature_control_title: "上下文由你控制",
       feature_control_body: "检查来源、选择结果、过滤敏感页面，只复制你真正需要的证据。",
       feature_formats_title: "不止 Markdown",
-      feature_formats_body: "PDF 与 Apache Tika 格式使用隔离索引和后台任务，不拖慢主界面。",
-      feature_runtime_title: "理解资源的 Runtime",
+      feature_formats_body: "PDF 与 Apache Tika 格式使用隔离索引和后台任务，与笔记库分开管理。",
+      feature_runtime_title: "用好现有电脑",
       feature_runtime_body: "Auto 可通过 Torch 使用 NVIDIA CUDA，或通过 ONNX 使用已验证的 DirectML 显卡。实际使用的设备可在活动日志中查看。",
       feature_mcp_title: "只读 MCP",
       feature_mcp_body: "兼容的 AI 客户端可通过四个只读工具检索并精读同一个本地索引。",
       workflow_kicker: "从目录到结果",
-      workflow_title: "选目录，等索引，然后直接问。",
+      workflow_title: "从你常用的文件夹开始",
       workflow_intro: "目录结构和写作习惯照旧，Caelune 只负责把内容变得可查。",
       workflow_visual_caption: "在本地查询 Markdown、PDF 和其他文档，直接查看带来源的结果，或将选定证据提供给 AI。",
       workflow_one_title: "选择知识目录",
@@ -220,11 +232,11 @@
       workflow_three_title: "提取有根据的上下文",
       workflow_three_body: "在桌面端查询、复制选定上下文，或通过只读 MCP 返回检索结果。",
       boundary_kicker: "清楚的隐私边界",
-      boundary_title: "默认留在本地，移动必须明确。",
-      boundary_body: "索引与查询都在你的电脑执行；只有复制内容或只读 MCP 请求结果时，上下文才会离开程序。",
+      boundary_title: "文件留在本地，分享范围由你决定",
+      boundary_body: "建库和检索都在本机完成。交给 AI 前，请留意复制的内容和已连接客户端的读取范围。",
       boundary_stays: "始终留在本机",
       boundary_stays_body: "源文件、索引、向量、配置与查询执行过程。",
-      boundary_moves: "主动操作才移动",
+      boundary_moves: "可以分享的内容",
       boundary_moves_body: "你选择的剪贴板上下文，或只读 MCP 返回的搜索结果。",
       boundary_network: "联网不是常态",
       boundary_network_body: "下载软件和组件、向 GitHub 检查更新时需要网络。自动检查默认关闭。",
@@ -247,14 +259,14 @@
       shot_query: "查询台",
       shot_results: "结果与详情",
       interface_kicker: "桌面端界面",
-      interface_title: "查询做到哪一步，为什么命中，都摆在明面上。",
-      interface_intro: "阶段状态、来源路径和命中原因始终清楚可查。",
-      real_interface_badge: "交互预览",
-      real_interface_title: "查询台与结果工作台",
-      real_interface_body: "切换示例场景、运行五阶段混合检索，并在组装上下文前核对每一条带来源的命中依据。",
-      preset_notes: "Markdown 笔记",
-      preset_pdf: "PDF 论文",
-      preset_tika: "Tika 扩展文档",
+      interface_title: "看看真实的软件界面",
+      interface_intro: "切换查看查询台与阅读界面，点击截图可放大。",
+      real_interface_badge: "示例资料",
+      real_interface_title: "试试三种检索",
+      real_interface_body: "勾选你想交给 AI 的片段。",
+      preset_notes: "决策笔记",
+      preset_pdf: "研究论文",
+      preset_tika: "办公文档",
       runtime_ready: "Runtime 已就绪 · CUDA",
       tab_query: "查询",
       tab_results: "结果与详情",
@@ -314,15 +326,15 @@
       format_background: "后台建立索引",
       format_documents: "Tika 支持的文档格式",
       download_kicker: "开始使用",
-      download_title: "让知识库继续属于你。",
-      download_body: "下载 Windows 版本，选择目录，安装本地 Runtime，然后建立第一个索引。",
+      download_title: "开始检索自己的资料",
+      download_body: "完整解压 ZIP，打开 Caelune.exe。首次使用语义检索时，在软件内下载模型和运行组件，再建立索引。",
       download_meta: "Windows 10 / 11（64位）· 最新版本 v0.7.1 · 支持 CPU、CUDA 与 DirectML · MIT 开源",
       read_docs: "阅读安装说明",
-      pkg_gui_title: "桌面端完整版",
-      pkg_gui_body: "完整的 Windows 图形界面，用于配置目录、首次建库、管理 Runtime、热监听与可视化查询。",
-      pkg_mcp_title: "独立 stdio MCP 包",
+      pkg_gui_title: "桌面版上手指南",
+      pkg_gui_body: "添加资料目录，建立第一个索引。只在桌面端使用，下载上面的 ZIP 即可。",
+      pkg_mcp_title: "手动接入 AI 客户端",
       pkg_mcp_body: "无头运行包（Caelune-MCP.exe），适合手动接入 Claude Desktop、Cursor、Cline、Jan.ai 或 OpenClaw。",
-      pkg_mcpb_title: "MCPB 标准扩展包",
+      pkg_mcpb_title: "下载 MCP 扩展包",
       pkg_mcpb_body: "面向官方 MCP Registry 与支持 MCPB 客户端的标准分发包；使用前请先在桌面端完成建库。",
       footer_tagline: "私人知识，本地检索。",
       footer_releases: "版本下载",
@@ -341,7 +353,7 @@
   const scenarios = {
     notes: {
       en: {
-        query: "How did I define opportunity cost?",
+        query: "What do I give up when I say yes?",
         hits: [
           {
             source: "Decision journal / Opportunity cost",
@@ -370,7 +382,7 @@
         ]
       },
       zh: {
-        query: "我是怎样理解机会成本的？",
+        query: "答应一件事时，我放弃了什么？",
         hits: [
           {
             source: "决策日志 / 机会成本",
@@ -401,7 +413,7 @@
     },
     pdf: {
       en: {
-        query: "How does attention scaling affect long-context recall?",
+        query: "How can I find better matches in long documents?",
         hits: [
           {
             source: "Papers / Retrieval-Augmented-Survey.pdf (p.8)",
@@ -430,7 +442,7 @@
         ]
       },
       zh: {
-        query: "长上下文召回中混合检索与重排的作用是什么？",
+        query: "资料太长，怎样找出更相关的段落？",
         hits: [
           {
             source: "论文库 / Retrieval-Augmented-Survey.pdf (第8页)",
@@ -461,7 +473,7 @@
     },
     tika: {
       en: {
-        query: "Q3 vendor security review and data retention requirements",
+        query: "What are the data retention rules for vendors?",
         hits: [
           {
             source: "Compliance / Security-Policy-2026.docx",
@@ -490,7 +502,7 @@
         ]
       },
       zh: {
-        query: "第三季度供应商安全评审与数据留存要求",
+        query: "供应商评审对资料留存有什么要求？",
         hits: [
           {
             source: "合规档案 / Security-Policy-2026.docx",
@@ -540,7 +552,7 @@
   const state = {
     lang: "en",
     preset: "notes",
-    tab: "query",
+    tab: "results",
     selectedHitIndex: 0,
     checkedState: {
       notes: [true, true, false],
@@ -758,10 +770,12 @@
 
     presetPills.forEach((pill) => {
       pill.classList.toggle("is-active", pill.dataset.preset === state.preset);
+      pill.setAttribute("aria-pressed", String(pill.dataset.preset === state.preset));
     });
 
     if (wbQueryText) {
       wbQueryText.textContent = scenario.query;
+      document.getElementById("example-question").textContent = scenario.query;
     }
 
     renderStage(state.currentStage);
@@ -854,6 +868,7 @@
   presetPills.forEach((pill) => {
     pill.addEventListener("click", () => {
       state.preset = pill.dataset.preset;
+      switchWorkbenchTab("results");
       state.selectedHitIndex = 0;
       renderWorkbench();
       runStageSimulation();
@@ -1027,6 +1042,7 @@
     trackedSections.forEach((sec) => navObserver.observe(sec));
   }
 
+  switchWorkbenchTab(state.tab);
   applyLanguage(preferredLanguage());
   syncHeaderTheme();
 })();
