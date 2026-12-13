@@ -43,6 +43,8 @@
 | 通过 MCP 连接 AI 客户端 | [MCP 接入](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | 安全排查故障 | [故障排查](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
+**从 0.7.0 升级** · 沿用原数据目录、模型和运行时即可继续使用已有索引。[查看 0.7.1 的改进](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.1)。
+
 **可选显卡加速** · NVIDIA 用户可优先使用 Torch + CUDA。AMD、Intel 等兼容显卡可通过 ONNX + DirectML 加速语义建库、查询和重排。[查看设置与验证步骤](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models#onnx-加速)
 
 ## 界面预览
@@ -102,7 +104,7 @@
 - 建库时只读取来源文件；正常建库和移除来源操作不会删除或改写原始笔记和文档。
 - 下载 Runtime、模型、Java 或 Tika 等组件需要网络。
 - **自动检查更新默认关闭。** 在「配置 → 外观与阅读」可手动检查或开启自动检查。开启后，程序启动约 30 秒后在后台检查，运行期间每 24 小时最多自动检查一次。有新版时，点击配置页顶部提示进入 [GitHub Releases](https://github.com/EllisMorrow/Caelune/releases/latest) 自行下载，程序不会自动安装。
-- v0.7.0 的自动与手动检查均访问 GitHub 最新发布接口。仅自动检查会额外请求对应版本的 `latest.json`，通过本地标记限制同一 Windows 系统的所有账户对每个版本合计最多尝试一次，失败也不重复请求。标记是 `%ProgramData%\Caelune\release-checks` 下以版本号命名的空文件。无法创建时仅检查版本，不请求清单。删除标记或重装系统可能重复计数。已发布的 v0.6.0 仍可能每天请求该文件。检查不会发送笔记、查询内容、本地路径或唯一设备标识。GitHub 及其下载服务会收到 IP 地址、请求时间、通用客户端名称等常规网络信息。该文件的下载次数可用于观察检查量趋势，包含重复请求或自动化下载，无法统计去重用户数。
+- 自 v0.7.0 起，自动与手动检查均访问 GitHub 最新发布接口。仅自动检查会额外请求对应版本的 `latest.json`，通过本地标记限制同一 Windows 系统的所有账户对每个版本合计最多尝试一次，失败也不重复请求。标记是 `%ProgramData%\Caelune\release-checks` 下以版本号命名的空文件。无法创建时仅检查版本，不请求清单。删除标记或重装系统可能重复计数。已发布的 v0.6.0 仍可能每天请求该文件。检查不会发送笔记、查询内容、本地路径或唯一设备标识。GitHub 及其下载服务会收到 IP 地址、请求时间、通用客户端名称等常规网络信息。该文件的下载次数可用于观察检查量趋势，包含重复请求或自动化下载，无法统计去重用户数。
 - 检索内容只有在你复制、导出，或者明确允许 MCP 客户端查询时才会离开软件界面。
 - 发送给第三方 AI 的内容仍受对应服务自身隐私政策约束。
 

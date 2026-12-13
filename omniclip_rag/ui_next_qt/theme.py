@@ -441,12 +441,9 @@ class _TooltipProxyStyle(QtWidgets.QProxyStyle):
 class _TooltipVisibilityFilter(QtCore.QObject):
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
         if event.type() == QtCore.QEvent.Type.ToolTip:
-            app = QtWidgets.QApplication.instance()
-            if app is not None and not bool(app.property('_omniclip_tooltips_enabled')):
-                QtWidgets.QToolTip.hideText()
-                event.ignore()
-                return True
-        return super().eventFilter(watched, event)
+            event.ignore()
+            return True
+        return False
 
 
 def detect_system_theme_mode() -> str:
@@ -490,10 +487,14 @@ def scaled(theme: ThemeState, value: int, *, minimum: int = 0) -> int:
 
 def _configure_tooltip_behavior(app: QtWidgets.QApplication, *, enabled: bool) -> None:
     tooltip_filter = getattr(app, '_omniclip_tooltip_filter', None)
-    if tooltip_filter is None:
-        tooltip_filter = _TooltipVisibilityFilter(app)
-        app.installEventFilter(tooltip_filter)
-        setattr(app, '_omniclip_tooltip_filter', tooltip_filter)
+    # Leave normal event delivery entirely to Qt when tooltips are enabled.
+    if enabled and tooltip_filter is not None:
+        app.removeEventFilter(tooltip_filter)
+        app._omniclip_tooltip_filter = None
+        tooltip_filter.deleteLater()
+    elif not enabled and tooltip_filter is None:
+        app._omniclip_tooltip_filter = _TooltipVisibilityFilter(app)
+        app.installEventFilter(app._omniclip_tooltip_filter)
     app.setProperty('_omniclip_tooltips_enabled', bool(enabled))
     if not enabled:
         QtWidgets.QToolTip.hideText()

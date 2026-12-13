@@ -1537,14 +1537,21 @@ class VectorIndexTests(unittest.TestCase):
             }
         ]
 
-        with patch('omniclip_rag.vector_index._VECTOR_PROGRESS_HEARTBEAT_SECONDS', 0.05), \
-             patch('omniclip_rag.vector_index._VECTOR_STALL_STACK_DUMP_SECONDS', 99.0), \
-             patch.dict(sys.modules, _fake_lancedb_modules()):
+        documents.append(dict(documents[0], chunk_id='slow2'))
+        with (
+            patch('omniclip_rag.resource_pacing.MemoryPacer.check', return_value=1),
+            patch('omniclip_rag.vector_index._VECTOR_SLOW_BATCH_WARNING_SECONDS', 0.01),
+            self.assertLogs('omniclip_rag.vector_index', level='WARNING') as messages,
+            patch('omniclip_rag.vector_index._VECTOR_PROGRESS_HEARTBEAT_SECONDS', 0.05),
+            patch('omniclip_rag.vector_index._VECTOR_STALL_STACK_DUMP_SECONDS', 99.0),
+            patch.dict(sys.modules, _fake_lancedb_modules()),
+        ):
             index = LanceDbVectorIndex(config, data_paths, embedder_factory=SlowEmbedder)
             index.rebuild(documents, on_progress=progress.append)
 
+        self.assertEqual(sum('still running after' in line for line in messages.output), 1)
         self.assertTrue(any(item.get('stage_status') == 'encoding' and int(item.get('current', 0) or 0) == 0 for item in progress))
-        self.assertEqual(progress[-1]['written_count'], 1)
+        self.assertEqual(progress[-1]['written_count'], 2)
 
     def test_lancedb_rebuild_balanced_flushes_staged_rows_under_sustained_gpu_pressure(self) -> None:
         data_paths = ensure_data_paths(str(TEST_DATA_ROOT / "balanced_sustained_gpu_pressure"))

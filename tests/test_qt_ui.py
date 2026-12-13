@@ -1516,9 +1516,11 @@ class QtUiTests(unittest.TestCase):
         from omniclip_rag.ui_next_qt.theme import apply_application_style
 
         apply_application_style(app, theme, tooltips_enabled=False)
+        self.assertIsNotNone(app._omniclip_tooltip_filter)
         self.assertFalse(bool(app.property('_omniclip_tooltips_enabled')))
         self.assertIn('QToolTip', app.styleSheet())
         apply_application_style(app, theme, tooltips_enabled=True)
+        self.assertIsNone(app._omniclip_tooltip_filter)
         self.assertTrue(bool(app.property('_omniclip_tooltips_enabled')))
 
     def test_all_themes_expose_shared_visual_hierarchy_tokens(self) -> None:

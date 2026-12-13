@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## V0.7.1 - 2026-12-13
+
+### Desktop updates
+
+**Windows 10/11 x64** · For the desktop app, download **Caelune-v0.7.1-WIN-EXE.zip**.
+
+1. **Protect your index during cleanup.** If another program held the index open, cleanup could delete the vectors and then fail to remove the database. Caelune now checks for that Windows lock first. If it finds one, it stops before deleting vectors. Close the task using the library and try again.
+2. **Lower the risk of a crash while building an index.** Some users saw the window freeze and close when moving around the app during a build. With tooltips enabled, Caelune now lets Windows and Qt handle them without checking every interface event. You can still use the app and see tips. We haven't reproduced the original crash on the affected laptop, so a complete fix remains unconfirmed.
+3. **Let short notes finish sooner.** One long passage used to make ONNX process every passage in the group one at a time. Now short neighbours of similar length can run together, up to four on CPU or two on DirectML. Long passages still run individually. Small BGE-M3 samples ran faster on the development PC, including DirectML on an RTX 3060. Full-library performance and Radeon 780M gains are unverified.
+4. **See how fast a resumed build ran.** The log now shows how many passages were written this session, how long the vector stage took and the average passages per second. Earlier work no longer needs to be subtracted by hand.
+5. **Find real problems more easily.** Repeated warnings about slow batches now appear at most once every five minutes per build. Progress and diagnostics for a possible stall remain available.
+
+**Upgrading from 0.7.0** · Close the old app, extract the entire ZIP into a new folder, run `Caelune-v0.7.1/Caelune.exe` and select your existing data directory. Keep the same model and runtime to reuse your index. No rebuild is needed just for this update.
+
+**Other downloads** · The MCP ZIP is for manual integration. Choose the .mcpb file for compatible clients. The .sha256 file verifies that bundle. The app uses latest.json for update checks. Desktop users can skip all four.
+
+### 桌面版更新
+
+**Windows 10 / 11 64 位** · 使用桌面版只需下载 **Caelune-v0.7.1-WIN-EXE.zip**。
+
+1. **清理前先检查，保护已有索引。** 过去，如果其他程序占着索引数据库，可能出现向量库已经删掉、数据库却删不掉的情况。现在会先检查文件占用，检测到占用就停止清理。关闭占用笔记库的任务或程序后再试即可。
+2. **降低建库时操作界面导致闪退的风险。** 有用户在建库时移动鼠标、操作窗口，遇到界面卡住后退出。现在开启悬浮提示时，程序直接交给系统和 Qt 显示提示，省去对每个界面事件的额外检查。建库期间仍可操作界面、查看提示。原故障尚未在那台笔记本上复测，暂不能确认已彻底解决。
+3. **长笔记少拖慢短笔记。** 以前，一组文本里只要有一段很长，ONNX 就会把整组逐条计算。现在，相邻且长度接近的短片段可以一起算，CPU 最多 4 条，DirectML 最多 2 条。长片段仍逐条处理。开发机上的 BGE-M3 小样本测试有提速，包括 RTX 3060 的 DirectML 测试。整库和 Radeon 780M 的实际提速幅度尚未验证。
+4. **续建速度更容易看懂。** 日志会列出这次实际写入的片段数、生成向量用时和平均每秒处理量，不用自己扣除上次已完成的部分。
+5. **减少重复提醒，方便排查问题。** 同一次建库中，普通慢批次警告最多每五分钟记录一次。进度仍会更新，疑似卡住时仍会记录诊断信息。
+
+**从 0.7.0 升级** · 退出旧版，把整个压缩包解压到新文件夹，运行 `Caelune-v0.7.1/Caelune.exe`，选择原数据目录。模型和运行时保持不变，就可以沿用已有索引，无需为本次升级重新建库。
+
+**其他附件** · 手动接入 MCP 可下载 MCP 压缩包，支持扩展包的客户端可选 .mcpb 文件。.sha256 用于校验扩展包，latest.json 供程序检查更新。只使用桌面版可以跳过这四项。
+
 ## V0.7.0 - 2026-12-13
 
 ### Desktop updates

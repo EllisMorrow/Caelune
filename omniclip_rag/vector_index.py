@@ -1084,17 +1084,22 @@ class LanceDbVectorIndex:
                 'truncated_count': truncated_count,
             }
 
+        next_slow_warning = 0.0
+
         def encode_batch_with_watchdog(batch_texts: list[str], batch_stats: dict[str, int], retry_size: int):
             encode_started_at = time.perf_counter()
             encode_done = threading.Event()
 
             def heartbeat() -> None:
+                nonlocal next_slow_warning
                 slow_logged = False
                 stack_dumped = False
                 poll_seconds = max(min(_VECTOR_PROGRESS_HEARTBEAT_SECONDS, 0.5), 0.1)
                 while not encode_done.wait(timeout=poll_seconds):
                     elapsed = time.perf_counter() - encode_started_at
-                    if elapsed >= _VECTOR_SLOW_BATCH_WARNING_SECONDS and not slow_logged:
+                    if elapsed >= _VECTOR_SLOW_BATCH_WARNING_SECONDS and not slow_logged and time.monotonic() >= next_slow_warning:
+                        # Rate limit ordinary slow batches only. Stall dumps and progress remain independent.
+                        next_slow_warning = time.monotonic() + 300.0
                         LOGGER.warning(
                             'Vector encode batch is still running after %.1fs (docs=%s vector_chars=%s max_source_chars=%s truncated=%s encoded=%s written=%s queue=%s/%s).',
                             elapsed,

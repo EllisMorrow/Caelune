@@ -1116,6 +1116,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(stats['files'], 1)
             self.assertTrue(tracker.deleted_batches)
             self.assertEqual(tracker.rebuild_calls[0]['progress_offset'], 1)
+            self.assertEqual(resumed.last_rebuild_timings['session_vectors'], len(tracker.rebuild_calls[0]['docs']))
             self.assertFalse(bool(tracker.rebuild_calls[0]['reset_index']))
         finally:
             resumed.close()
@@ -1638,6 +1639,7 @@ class ServiceTests(unittest.TestCase):
             self.assertGreaterEqual(float(latest['indexing_seconds']), 0.0)
             self.assertGreaterEqual(float(latest['rendering_seconds']), 0.0)
             self.assertGreaterEqual(float(latest['total_seconds']), 0.0)
+            self.assertEqual(service.last_rebuild_timings['session_vectors'], stats['chunks'])
             self.assertAlmostEqual(float(service.last_rebuild_timings['vector_encode_seconds']), 0.12, places=3)
             self.assertAlmostEqual(float(service.last_rebuild_timings['vector_load_seconds']), 0.025, places=3)
         finally:
@@ -1653,6 +1655,25 @@ class ServiceTests(unittest.TestCase):
             self.assertFalse(export_path.exists())
         finally:
             service.close()
+    @unittest.skipUnless(os.name == 'nt', 'Windows file sharing')
+    def test_busy_index_preserves_vector_table_and_connection(self):
+        paths = ensure_data_paths(str(TEST_DATA_ROOT))
+        service = OmniClipService(AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(paths.global_root)), paths)
+        try:
+            stub = service.vector_index = _StubVectorIndex()
+            service.rebuild_index()
+            before = service.store.stats()
+            stub.reset_called = False
+            with paths.sqlite_file.open('rb'):
+                with self.assertRaises(PermissionError):
+                    service.clear_data(clear_index=True)
+                self.assertFalse(stub.reset_called)
+                self.assertEqual(service.store.stats(), before)
+            service.clear_data(clear_index=True)
+            self.assertTrue(stub.reset_called)
+        finally:
+            service.close()
+
     def test_clear_index_also_resets_vector_storage(self) -> None:
         data_paths = ensure_data_paths(str(TEST_DATA_ROOT))
         config = AppConfig(vault_path=str(SAMPLE_ROOT), data_root=str(data_paths.global_root))

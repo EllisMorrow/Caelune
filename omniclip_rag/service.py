@@ -873,7 +873,16 @@ class OmniClipService:
             vector_pressure_flush_count = int(vector_metrics.get('pressure_flush_count', 0) or 0)
 
             stats = {**self.store.stats(), 'duplicate_block_ids': duplicate_block_ids}
+            # Count only work completed in this session, including any replayed suffix.
+            written = int(vector_metrics.get('written_count') or 0)
+            session_vectors = max(0, written - resume_vector_from)
+            throughput = session_vectors / vectorizing_seconds if vectorizing_seconds > 0 else 0.0
+            if session_vectors:
+                LOGGER.info('Vector throughput: %.2f chunks/s (%s written in %.3fs, offset=%s).',
+                            throughput, session_vectors, vectorizing_seconds, resume_vector_from)
             self.last_rebuild_timings = {
+                'session_vectors': session_vectors,
+                'vector_chunks_per_second': round(throughput, 3),
                 'build_profile': build_profile,
                 'resolved_device': resolved_device,
                 'files': int(stats.get('files', total_files)),
@@ -2535,14 +2544,32 @@ class OmniClipService:
         clear_exports: bool = False,
     ) -> None:
         if clear_index:
-            self.vector_index.reset()
             self.store.close()
-            if self.paths.sqlite_file.exists():
-                self.paths.sqlite_file.unlink()
-            self._clear_rebuild_state()
-            self._clear_watch_state()
-            self._clear_index_state()
-            self.store = MetadataStore(self.paths.sqlite_file)
+            db = self.paths.sqlite_file
+            try:
+                # Check Windows delete sharing before touching the companion vector table.
+                if os.name == 'nt' and db.exists():
+                    import _winapi
+                    delete_access, share_read_write_delete = 0x10000, 0x7
+                    try:
+                        handle = _winapi.CreateFile(str(db), delete_access, share_read_write_delete,
+                                                    0, _winapi.OPEN_EXISTING, 0, 0)
+                    except PermissionError as exc:
+                        if exc.winerror != 32:
+                            raise
+                        english = str(getattr(self.config, 'ui_language', '')).startswith('en')
+                        raise PermissionError(
+                            'Index in use. Close other tasks or apps using this library and retry.'
+                            if english else '索引正在使用中，已取消清理。请结束占用该笔记库的任务或程序后重试。'
+                        ) from exc
+                    _winapi.CloseHandle(handle)
+                self.vector_index.reset()
+                db.unlink(missing_ok=True)
+                self._clear_rebuild_state()
+                self._clear_watch_state()
+                self._clear_index_state()
+            finally:
+                self.store = MetadataStore(db)
         if clear_logs:
             clear_log_files(self.paths, self.config)
         if clear_cache:

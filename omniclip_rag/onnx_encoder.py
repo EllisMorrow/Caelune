@@ -344,11 +344,26 @@ class OnnxEncoder:
             output = []
             # Limit padding and quadratic attention memory for long passages.
             longest = max((sum(map(len, item)) if self.rank else len(item) for item in texts), default=0)
-            size = min(1 if longest > 512 else 4, max(1, batch_size))
+            mixed = longest > 512 and not self.rank and not self.probe_dir
+            limit = 4
+            if longest > 512:
+                # Pair short neighbours conservatively on DirectML. Never batch long passages.
+                limit = {'cpu': 4, 'directml': 2}.get(self.device, 1) if mixed else 1
+            size = min(limit, max(1, batch_size))
             from .resource_pacing import MemoryPacer
             pacer = MemoryPacer()
             while len(output) < len(texts):
                 count = size if self.probe_dir else pacer.check(size, self.gpu_headroom)
+                if mixed and count > 1:
+                    # Keep input order and isolate long passages. Limit padding among short neighbours.
+                    first = len(texts[len(output)])
+                    stop = len(output) + count
+                    count = 1
+                    if first <= 128:
+                        for item in texts[len(output)+1:stop]:
+                            if len(item) > 128 or abs(len(item) - first) > 32:
+                                break
+                            count += 1
                 batch = texts[len(output):len(output)+count]
                 try:
                     values = self._batch(batch)

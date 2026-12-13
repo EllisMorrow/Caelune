@@ -76,3 +76,30 @@ def test_wrong_wheel_is_not_installed(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='checksum mismatch'):
         ort.install(paths)
     assert not ort.package(paths).exists()
+
+
+@pytest.mark.parametrize('device,limit,sizes', [('cpu', 4, [4, 1, 2]), ('directml', 4, [2, 2, 1, 2]), ('directml', 1, [1]*7), ('cpu', 1, [1]*7)])
+def test_mixed_embedding_batches_preserve_order(monkeypatch, device, limit, sizes):
+    import sys
+    from omniclip_rag.resource_pacing import MemoryPacer
+    monkeypatch.setitem(sys.modules, 'numpy', SimpleNamespace(asarray=lambda x, dtype: x, float32=float))
+    monkeypatch.setattr(MemoryPacer, 'check', lambda self, n, gpu: min(n, limit))
+    encoder = ort.OnnxEncoder(None, None, device)
+    encoder._batch = Mock(side_effect=list)
+    texts = ['a', 'bb', 'c', 'd', 'x'*513, 'ccc', 'dddd']
+    assert encoder.encode(texts) == texts
+    assert [len(call.args[0]) for call in encoder._batch.call_args_list] == sizes
+
+
+def test_mixed_directml_retries_same_position_on_allocation_failure(monkeypatch):
+    import sys
+    from omniclip_rag.resource_pacing import MemoryPacer
+    monkeypatch.setitem(sys.modules, 'numpy', SimpleNamespace(asarray=lambda x, dtype: x, float32=float))
+    monkeypatch.setattr(MemoryPacer, 'check', lambda self, n, gpu: n)
+    encoder = ort.OnnxEncoder(None, None, 'directml')
+    encoder.fixed_gpu = True
+    texts = ['x'*513, 'a', 'b', 'c']
+    encoder._batch = Mock(side_effect=[[texts[0]], RuntimeError('out of memory'), ['a'], ['b'], ['c']])
+    assert encoder.encode(texts) == texts
+    assert [call.args[0] for call in encoder._batch.call_args_list] == [texts[:1], texts[1:3], ['a'], ['b'], ['c']]
+    assert not encoder.fallback
