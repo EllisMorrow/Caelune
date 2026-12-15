@@ -25,7 +25,7 @@ from .models import (
     SearchHit,
 )
 from .service import OmniClipService, release_process_query_resources
-from .vector_index import semantic_query_session
+from .vector_index import semantic_query_session, snapshot_session_index_versions
 
 DEFAULT_QUERY_WORKER_IDLE_SECONDS = 300.0
 _QUERY_WORKER_AUTH_ENV = 'OMNICLIP_QUERY_WORKER_TOKEN'
@@ -167,6 +167,7 @@ def execute_query_request(
     on_progress: Callable[[dict[str, object]], None] | None = None,
     release_process_resources: bool = True,
 ) -> tuple[QueryResult, dict[str, object]]:
+    request_started_at = time.perf_counter()
     config = config_from_payload(dict(request.get('config') or {}))
     query_text = str(request.get('query_text') or '').strip()
     if not query_text:
@@ -191,6 +192,15 @@ def execute_query_request(
         raise RuntimeError('No markdown vault is enabled for querying.')
 
     total = len(selected_vaults)
+    # Pre-snapshot baseline LanceDB versions for all participating vaults before querying vault #1.
+    try:
+        table_dirs = [
+            ensure_data_paths(getattr(config, 'data_root', None), vp).state_dir / 'lancedb' / 'chunks.lance'
+            for vp in selected_vaults
+        ]
+        snapshot_session_index_versions(table_dirs)
+    except Exception:
+        pass
     merged_hits: list[SearchHit] = []
     runtime_warnings: list[str] = []
     scoped_warnings: list[tuple[str, str]] = []
@@ -298,6 +308,7 @@ def execute_query_request(
             hits=final_hits,
             context_text='',
             insights=QueryInsights(
+                elapsed_ms=max(int((time.perf_counter() - request_started_at) * 1000), 0),
                 selected_hits=len(final_hits),
                 runtime_warnings=tuple(dict.fromkeys(runtime_warnings)),
                 runtime_requirements=tuple(unique_requirements),
@@ -365,14 +376,15 @@ def run_query_worker(*, request_path: str, output_path: str, progress_path: str)
 def query_worker_daemon_command(
     *,
     worker_port: int,
-    idle_timeout: float = DEFAULT_QUERY_WORKER_IDLE_SECONDS,
+    idle_timeout: float | None = DEFAULT_QUERY_WORKER_IDLE_SECONDS,
 ) -> list[str]:
+    timeout_arg = '0' if (idle_timeout is None or float(idle_timeout) <= 0) else f'{max(float(idle_timeout), 0.1):.3f}'
     args = [
         '--query-worker',
         '--worker-port',
         str(int(worker_port)),
         '--idle-timeout',
-        f'{max(float(idle_timeout), 0.1):.3f}',
+        timeout_arg,
     ]
     if getattr(sys, 'frozen', False):
         return [sys.executable, *args]
@@ -439,7 +451,7 @@ def _recv_json_line(
 def run_query_worker_daemon(
     *,
     worker_port: int,
-    idle_timeout: float = DEFAULT_QUERY_WORKER_IDLE_SECONDS,
+    idle_timeout: float | None = DEFAULT_QUERY_WORKER_IDLE_SECONDS,
 ) -> int:
     """Serve sequential queries over authenticated loopback TCP until idle or shutdown."""
     port = int(worker_port or 0)
@@ -447,7 +459,10 @@ def run_query_worker_daemon(
     if port <= 0 or not token:
         return 2
 
-    bounded_idle = max(float(idle_timeout or DEFAULT_QUERY_WORKER_IDLE_SECONDS), 0.1)
+    if idle_timeout is None or float(idle_timeout) <= 0:
+        bounded_idle: float | None = None
+    else:
+        bounded_idle = max(float(idle_timeout), 0.1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     send_lock = threading.Lock()
     recv_buffer = bytearray()
@@ -475,6 +490,17 @@ def run_query_worker_daemon(
             if op == 'ping':
                 try:
                     _send_packet({'type': 'pong', 'pid': os.getpid()})
+                except OSError:
+                    return 0
+                continue
+            if op == 'set_idle_timeout':
+                raw_timeout = message.get('idle_timeout')
+                if raw_timeout is None or float(raw_timeout) <= 0:
+                    bounded_idle = None
+                else:
+                    bounded_idle = max(float(raw_timeout), 0.1)
+                try:
+                    _send_packet({'type': 'ack', 'pid': os.getpid()})
                 except OSError:
                     return 0
                 continue
@@ -856,13 +882,15 @@ class ResidentQueryWorkerManager:
     def __init__(
         self,
         *,
-        idle_timeout: float = DEFAULT_QUERY_WORKER_IDLE_SECONDS,
+        idle_timeout: float | None = DEFAULT_QUERY_WORKER_IDLE_SECONDS,
         startup_timeout: float = _QUERY_WORKER_STARTUP_TIMEOUT_SECONDS,
         command_builder: Callable[..., list[str]] | None = None,
         env_builder: Callable[..., dict[str, str]] | None = None,
         popen_factory: Callable[..., subprocess.Popen] | None = None,
     ) -> None:
-        self._idle_timeout = max(float(idle_timeout), 0.1)
+        self._idle_timeout: float | None = (
+            None if (idle_timeout is None or float(idle_timeout) <= 0) else max(float(idle_timeout), 0.1)
+        )
         self._startup_timeout = max(float(startup_timeout), 0.5)
         self._command_builder = command_builder or query_worker_daemon_command
         self._env_builder = env_builder or query_worker_daemon_environment
@@ -881,6 +909,9 @@ class ResidentQueryWorkerManager:
         self._request_seq = 0
         self._in_flight = False
         self._active_cancel_requested = False
+        self._pending_idle_sync = False
+        self._worker_query_count = 0
+        self._last_query_finished_at = 0.0
 
     @property
     def worker_pid(self) -> int | None:
@@ -946,8 +977,57 @@ class ResidentQueryWorkerManager:
             except Exception:
                 pass
 
+    def _sync_idle_timeout_locked(self, normalized: float | None) -> bool:
+        conn = self._conn
+        process = self._process
+        if conn is None or process is None or process.poll() is not None:
+            return False
+        try:
+            packet = (json.dumps({'op': 'set_idle_timeout', 'idle_timeout': normalized}) + '\n').encode('utf-8')
+            conn.settimeout(_QUERY_WORKER_PING_TIMEOUT_SECONDS)
+            conn.sendall(packet)
+            kind, msg = _recv_json_line(conn, self._recv_buffer, timeout=_QUERY_WORKER_PING_TIMEOUT_SECONDS)
+            if kind == 'msg' and isinstance(msg, dict) and msg.get('type') == 'ack':
+                self._pending_idle_sync = False
+                return True
+            LOGGER.warning('Resident query worker returned unexpected ack for set_idle_timeout: %s %s', kind, msg)
+            return False
+        except Exception as exc:
+            LOGGER.warning('Failed to sync idle_timeout=%s to resident query worker: %s', normalized, exc)
+            return False
+
+    def _flush_pending_idle_timeout_async(self) -> None:
+        if not self._query_lock.acquire(blocking=False):
+            return
+        try:
+            with self._state_lock:
+                if (
+                    self._pending_idle_sync
+                    and self._process is not None
+                    and self._process.poll() is None
+                    and not self._in_flight
+                ):
+                    self._sync_idle_timeout_locked(self._idle_timeout)
+        finally:
+            self._query_lock.release()
+
+    def set_idle_timeout(self, idle_timeout: float | None) -> None:
+        normalized = None if (idle_timeout is None or float(idle_timeout) <= 0) else max(float(idle_timeout), 0.1)
+        should_sync_async = False
+        with self._state_lock:
+            self._idle_timeout = normalized
+            self._pending_idle_sync = True
+            if self._process is not None and self._process.poll() is None and not self._in_flight:
+                self._arm_idle_timer_locked()
+                should_sync_async = True
+        if should_sync_async:
+            thread = threading.Thread(target=self._flush_pending_idle_timeout_async, daemon=True)
+            thread.start()
+
     def _arm_idle_timer_locked(self) -> None:
         self._cancel_idle_timer_locked()
+        if self._idle_timeout is None or self._idle_timeout <= 0:
+            return
         generation = self._generation
         timer = threading.Timer(self._idle_timeout, self._on_idle_timeout, args=(generation,))
         timer.daemon = True
@@ -958,9 +1038,72 @@ class ResidentQueryWorkerManager:
         if not self._query_lock.acquire(blocking=False):
             return
         try:
+            LOGGER.info('Releasing resident query worker due to idle_timeout (timeout_s=%s).', self._idle_timeout)
             self._teardown_and_reap(graceful=True, expected_generation=generation)
         finally:
             self._query_lock.release()
+
+    @staticmethod
+    def _append_anonymous_perf_summary(
+        request: dict[str, object],
+        insights: dict[str, object],
+        worker_metrics: dict[str, object],
+    ) -> None:
+        """Persist a lightweight numeric-only performance summary without query text or vault paths."""
+        try:
+            cfg = request.get('config') if isinstance(request.get('config'), dict) else {}
+            data_root = cfg.get('data_root')
+            vault_path = cfg.get('vault_path')
+            if not data_root:
+                return
+            paths = ensure_data_paths(str(data_root), str(vault_path or ''))
+            target = paths.state_dir / 'query_perf_summary.jsonl'
+            vault_stages: list[dict[str, object]] = []
+            for line in (insights.get('trace_lines') or ()):
+                text_line = str(line)
+                if not text_line.startswith('QUERY_STAGE '):
+                    continue
+                try:
+                    parsed = json.loads(text_line[len('QUERY_STAGE '):])
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    vault_stages.append({
+                        'stage_ms': parsed.get('stage_ms') if isinstance(parsed.get('stage_ms'), dict) else {},
+                        'candidate_funnel': parsed.get('candidate_funnel') if isinstance(parsed.get('candidate_funnel'), dict) else {},
+                        'total_ms': parsed.get('total_ms'),
+                        'unaccounted_ms': parsed.get('unaccounted_ms'),
+                        'vector_encode_ms': parsed.get('vector_encode_ms'),
+                        'vector_model_load_ms': parsed.get('vector_model_load_ms'),
+                        'vector_infer_ms': parsed.get('vector_infer_ms'),
+                        'vector_model_cache_hit': parsed.get('vector_model_cache_hit'),
+                        'encoder_release_reason': parsed.get('encoder_release_reason'),
+                        'lancedb_search_ms': parsed.get('lancedb_search_ms'),
+                        'query_vector_reused': parsed.get('query_vector_reused'),
+                        'query_vector_cache': parsed.get('query_vector_cache'),
+                        'rerank_model_load_ms': parsed.get('rerank_model_load_ms'),
+                        'rerank_infer_ms': parsed.get('rerank_infer_ms'),
+                        'rerank_model_cache_hit': parsed.get('rerank_model_cache_hit'),
+                        'rerank_batch_size': parsed.get('rerank_batch_size'),
+                    })
+            record = {
+                'ts': int(time.time()),
+                'elapsed_ms': int(insights.get('elapsed_ms', 0) or 0),
+                'vault_count': len(vault_stages) or 1,
+                'query_model_idle_minutes': int(cfg.get('query_model_idle_minutes', 0) or 0),
+                'worker': dict(worker_metrics),
+                'vault_stages': vault_stages,
+            }
+            target.parent.mkdir(parents=True, exist_ok=True)
+            existing_lines: list[str] = []
+            if target.exists():
+                existing_lines = target.read_text(encoding='utf-8', errors='replace').splitlines()[-199:]
+            existing_lines.append(json.dumps(record, ensure_ascii=False, sort_keys=True))
+            tmp_target = target.with_name(f'{target.name}.{os.getpid()}.tmp')
+            tmp_target.write_text('\n'.join(existing_lines) + '\n', encoding='utf-8')
+            os.replace(tmp_target, target)
+        except Exception as exc:
+            LOGGER.warning('Failed to persist anonymous query performance summary (%s).', type(exc).__name__)
 
     def _pop_state_locked(
         self,
@@ -1192,10 +1335,15 @@ class ResidentQueryWorkerManager:
                 self._active_cancel_requested = False
                 self._cancel_idle_timer_locked()
                 sig_changed = self._process is not None and self._signature != signature
+            request_outer_started_at = time.perf_counter()
+            worker_spawned = False
+            worker_startup_ms = 0.0
+            worker_idle_ms = 0.0
             try:
                 if sig_changed:
                     self._teardown_and_reap(graceful=True)
                 if not self._is_live_and_responsive():
+                    spawn_started = time.perf_counter()
                     try:
                         self._spawn(signature, cancel_event=cancel_event)
                     except _QueryCancelledError:
@@ -1203,6 +1351,17 @@ class ResidentQueryWorkerManager:
                     except Exception as exc:
                         LOGGER.error('Failed to spawn resident query worker: %s', exc, exc_info=True)
                         return None, f'查询子进程启动失败：{exc}'
+                    worker_spawned = True
+                    worker_startup_ms = round((time.perf_counter() - spawn_started) * 1000.0, 2)
+                    with self._state_lock:
+                        self._worker_query_count = 0
+                        self._pending_idle_sync = False
+                else:
+                    with self._state_lock:
+                        if self._last_query_finished_at > 0:
+                            worker_idle_ms = round(max(0.0, (time.monotonic() - self._last_query_finished_at) * 1000.0), 2)
+                        if self._pending_idle_sync:
+                            self._sync_idle_timeout_locked(self._idle_timeout)
 
                 with self._state_lock:
                     conn = self._conn
@@ -1280,9 +1439,40 @@ class ResidentQueryWorkerManager:
                         continue
                     if msg_type == 'result':
                         with self._state_lock:
+                            self._worker_query_count += 1
+                            query_count = self._worker_query_count
+                            self._last_query_finished_at = time.monotonic()
                             if self._generation == generation and self._process is process:
+                                if self._pending_idle_sync:
+                                    self._sync_idle_timeout_locked(self._idle_timeout)
                                 self._arm_idle_timer_locked()
-                        return dict(msg.get('payload') or {}), ''
+                        result_payload = dict(msg.get('payload') or {})
+                        worker_metrics = {
+                            'worker_spawned': worker_spawned,
+                            'worker_startup_ms': worker_startup_ms,
+                            'worker_query_count': query_count,
+                            'worker_idle_ms': worker_idle_ms,
+                        }
+                        inner_result = result_payload.get('result')
+                        insights = (
+                            inner_result.get('insights')
+                            if isinstance(inner_result, dict) and isinstance(inner_result.get('insights'), dict)
+                            else result_payload.get('insights')
+                        )
+                        if isinstance(insights, dict):
+                            outer_elapsed_ms = max(int((time.perf_counter() - request_outer_started_at) * 1000), 0)
+                            insights['elapsed_ms'] = max(int(insights.get('elapsed_ms', 0) or 0), outer_elapsed_ms)
+                            stage = insights.get('query_stage')
+                            if not isinstance(stage, dict):
+                                stage = {}
+                                insights['query_stage'] = stage
+                            stage['worker'] = dict(worker_metrics)
+                            raw_trace = insights.get('trace_lines')
+                            if isinstance(raw_trace, (list, tuple)):
+                                worker_line = f'QUERY_WORKER {json.dumps(worker_metrics, ensure_ascii=False, sort_keys=True)}'
+                                insights['trace_lines'] = [*raw_trace, worker_line]
+                            self._append_anonymous_perf_summary(request, insights, worker_metrics)
+                        return result_payload, ''
             finally:
                 with self._state_lock:
                     self._in_flight = False

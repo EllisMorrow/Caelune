@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import re
 import sqlite3
@@ -700,11 +701,18 @@ class MetadataStore:
         return list(self.iter_vector_documents(source_paths))
 
     def search_candidates(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[dict[str, object]]:
+        import time as _time
         self._ensure_fts_index_version()
         candidate_map: dict[str, dict[str, object]] = {}
-        for row in self._search_fts(query_text, limit, source_paths=source_paths):
+        fts_started = _time.perf_counter()
+        fts_rows = self._search_fts(query_text, limit, source_paths=source_paths)
+        fts_ms = max(int((_time.perf_counter() - fts_started) * 1000), 0)
+        for row in fts_rows:
             candidate_map[row["chunk_id"]] = dict(row)
-        for row in self._search_like(query_text, limit, source_paths=source_paths):
+        like_started = _time.perf_counter()
+        like_rows = self._search_like(query_text, limit, source_paths=source_paths)
+        like_ms = max(int((_time.perf_counter() - like_started) * 1000), 0)
+        for row in like_rows:
             payload = dict(row)
             existing = candidate_map.get(row["chunk_id"])
             if existing is None:
@@ -713,6 +721,19 @@ class MetadataStore:
             existing["like_hits"] = max(int(existing.get("like_hits") or 0), int(payload.get("like_hits") or 0))
             if existing.get("fts_rank") is None and payload.get("fts_rank") is not None:
                 existing["fts_rank"] = payload["fts_rank"]
+        self.last_search_metrics = {
+            'fts_ms': fts_ms,
+            'like_ms': like_ms,
+            'fts_candidates': len(fts_rows),
+            'like_candidates': len(like_rows),
+        }
+        if os.environ.get('OMNICLIP_EVAL_CANDIDATE_HASHES') == '1':
+            self.last_search_metrics['fts_ids_hash'] = hashlib.sha256(
+                '\n'.join(sorted(str(r['chunk_id']) for r in fts_rows)).encode('utf-8')
+            ).hexdigest()[:16]
+            self.last_search_metrics['like_ids_hash'] = hashlib.sha256(
+                '\n'.join(sorted(str(r['chunk_id']) for r in like_rows)).encode('utf-8')
+            ).hexdigest()[:16]
         return list(candidate_map.values())
 
     def stats(self) -> dict[str, int]:

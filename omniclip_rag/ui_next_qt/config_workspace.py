@@ -20,8 +20,10 @@ from ..app_logging import LOG_BACKUP_COUNT, configure_file_logging
 from ..build_control import ResourceSample, format_resource_sample, normalize_build_resource_profile
 from ..config import (
     DEFAULT_LOG_FILE_SIZE_MB,
+    DEFAULT_QUERY_MODEL_IDLE_MINUTES,
     LOG_FILE_SIZE_MB_MAX,
     LOG_FILE_SIZE_MB_MIN,
+    QUERY_MODEL_IDLE_MINUTES_OPTIONS,
     AppConfig,
     UI_SCALE_PERCENT_MAX,
     UI_SCALE_PERCENT_MIN,
@@ -31,8 +33,10 @@ from ..config import (
     ensure_data_paths,
     materialize_data_directories,
     load_config,
+    normalize_query_model_idle_minutes,
     normalize_ui_scale_percent,
     normalize_ui_theme,
+    normalize_ui_theme_mode,
     normalize_vault_path,
     normalize_watch_resource_peak_percent,
     normalize_log_file_size_mb,
@@ -69,7 +73,7 @@ from ..extensions.service import ExtensionService
 from ..extensions.runtimes import TikaSidecarManager, build_manual_install_context, detect_tika_runtime, install_tika_runtime, runtime_layout
 from ..extensions.tika_catalog import build_tika_format_catalog, merge_tika_format_selections
 from .filter_dialogs import PageBlocklistDialog, SensitiveFilterDialog
-from .theme import ThemeState, scaled
+from .theme import THEME_FAMILY_ORDER, ThemeState, build_theme_preview_icon, scaled
 from .runtime_guidance_dialog import RuntimeGuidanceDialog
 from .runtime_install_dialog import RuntimeInstallDialog
 from .model_download_dialog import ModelDownloadDialog
@@ -470,7 +474,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
     queryReplayRequested = QtCore.Signal()
     logMessageAdded = QtCore.Signal(str)
     showQueryLogRequested = QtCore.Signal()
-    uiPreferencesChanged = QtCore.Signal(str, int, str)
+    uiPreferencesChanged = QtCore.Signal(str, int, str, str, bool)
     tooltipPreferencesChanged = QtCore.Signal(bool)
     def __init__(
         self,
@@ -1402,6 +1406,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.watch_peak_combo = QtWidgets.QComboBox(card)
         self.watch_peak_combo.setToolTip(self._tip('watch_resource_peak'))
         self.watch_peak_combo.addItems(self._watch_peak_choices())
+        self.query_model_idle_combo = QtWidgets.QComboBox(card)
+        self.query_model_idle_combo.setToolTip(self._tip('query_model_idle_minutes'))
+        for minutes in QUERY_MODEL_IDLE_MINUTES_OPTIONS:
+            self.query_model_idle_combo.addItem(self._query_model_idle_label(minutes), minutes)
+        self.query_model_idle_combo.currentIndexChanged.connect(self._on_query_model_idle_changed)
         rows = [
             (0, 'backend_label', self.backend_combo),
             (1, 'model_label', self.model_edit),
@@ -1410,6 +1419,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             (6, 'interval_label', self.interval_edit),
             (7, 'build_resource_profile_label', self.build_profile_combo),
             (8, 'watch_resource_peak_label', self.watch_peak_combo),
+            (9, 'query_model_idle_label', self.query_model_idle_combo),
         ]
         for row_index, label_key, widget in rows:
             label = QtWidgets.QLabel(self._tr(label_key), card)
@@ -1518,25 +1528,37 @@ class ConfigWorkspace(QtWidgets.QWidget):
         form.addWidget(theme_label, 1, 0)
         self.ui_theme_combo = QtWidgets.QComboBox(card)
         self.ui_theme_combo.setToolTip(self._tip('ui_theme'))
-        choices = self._ui_theme_choices()
-        self.ui_theme_combo.addItem(choices[0])
-        self.ui_theme_combo.insertSeparator(self.ui_theme_combo.count())
-        self.ui_theme_combo.addItems([choices[index] for index in (1, 3, 4, 5)])
-        self.ui_theme_combo.insertSeparator(self.ui_theme_combo.count())
-        self.ui_theme_combo.addItems([choices[index] for index in (2, 6, 7)])
+        self._apply_ui_theme_combo_icon_size()
+        self._populate_ui_theme_combo()
         form.addWidget(self.ui_theme_combo, 1, 1)
+        follow_label = QtWidgets.QLabel(self._tr('ui_follow_system_theme_label'), card)
+        follow_label.setProperty('role', 'muted')
+        form.addWidget(follow_label, 2, 0)
+        self.ui_follow_system_theme_check = QtWidgets.QCheckBox(card)
+        self.ui_follow_system_theme_check.setToolTip(self._tip('ui_follow_system_theme'))
+        form.addWidget(self.ui_follow_system_theme_check, 2, 1)
         tooltips_label = QtWidgets.QLabel(self._tr('ui_tooltips_label'), card)
         tooltips_label.setProperty('role', 'muted')
-        form.addWidget(tooltips_label, 2, 0)
+        form.addWidget(tooltips_label, 3, 0)
         self.ui_tooltips_check = QtWidgets.QCheckBox(card)
         self.ui_tooltips_check.setToolTip(self._tip('ui_tooltips_enabled'))
-        form.addWidget(self.ui_tooltips_check, 2, 1)
+        form.addWidget(self.ui_tooltips_check, 3, 1)
         self.ui_font_combo = QtWidgets.QComboBox(card)
+        self.ui_font_combo.setEditable(True)
+        self.ui_font_combo.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
         self.ui_font_combo.addItem(self._tr('ui_font_auto'), '')
         for family in QtGui.QFontDatabase.families():
             self.ui_font_combo.addItem(family, family)
-        form.addWidget(QtWidgets.QLabel(self._tr('ui_font_label'), card), 3, 0)
-        form.addWidget(self.ui_font_combo, 3, 1)
+        font_completer = QtWidgets.QCompleter(self.ui_font_combo.model(), self.ui_font_combo)
+        font_completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+        font_completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+        font_completer.setCompletionMode(QtWidgets.QCompleter.CompletionMode.PopupCompletion)
+        self.ui_font_combo.setCompleter(font_completer)
+        if self.ui_font_combo.lineEdit() is not None:
+            self.ui_font_combo.lineEdit().setPlaceholderText(self._tr('ui_font_search_placeholder'))
+            self.ui_font_combo.lineEdit().editingFinished.connect(self._normalize_ui_font_combo_text)
+        form.addWidget(QtWidgets.QLabel(self._tr('ui_font_label'), card), 4, 0)
+        form.addWidget(self.ui_font_combo, 4, 1)
         hint = QtWidgets.QLabel(self._tr('ui_scale_hint'), card)
         hint.setProperty('role', 'muted')
         hint.setWordWrap(True)
@@ -1726,36 +1748,75 @@ class ConfigWorkspace(QtWidgets.QWidget):
         theme_key = normalize_ui_theme(code).replace('-', '_')
         return self._tr(f'ui_theme_{theme_key}')
     def _ui_theme_code(self, label: str) -> str:
-        mapping = {
-            self._tr('ui_theme_system'): 'system',
-            self._tr('ui_theme_light'): 'light',
-            self._tr('ui_theme_dark'): 'dark',
-            self._tr('ui_theme_sepia'): 'sepia',
-            self._tr('ui_theme_nord'): 'nord',
-            self._tr('ui_theme_solarized_light'): 'solarized-light',
-            self._tr('ui_theme_solarized_dark'): 'solarized-dark',
-            self._tr('ui_theme_graphite'): 'graphite',
-            'system': 'system',
-            'light': 'light',
-            'dark': 'dark',
-            'sepia': 'sepia',
-            'nord': 'nord',
-            'solarized-light': 'solarized-light',
-            'solarized-dark': 'solarized-dark',
-            'graphite': 'graphite',
-        }
-        return mapping.get(str(label or '').strip(), normalize_ui_theme(getattr(self._config, 'ui_theme', 'system')))
+        if hasattr(self, 'ui_theme_combo'):
+            current_data = self.ui_theme_combo.currentData()
+            if isinstance(current_data, str) and current_data and self.ui_theme_combo.currentText() == label:
+                return normalize_ui_theme(current_data)
+        normalized = str(label or '').strip()
+        for code in THEME_FAMILY_ORDER:
+            if normalized in {code, self._ui_theme_label(code)}:
+                return code
+        return normalize_ui_theme(normalized or getattr(self._config, 'ui_theme', 'classic'))
     def _ui_theme_choices(self) -> list[str]:
-        return [
-            self._ui_theme_label('system'),
-            self._ui_theme_label('light'),
-            self._ui_theme_label('dark'),
-            self._ui_theme_label('sepia'),
-            self._ui_theme_label('nord'),
-            self._ui_theme_label('solarized-light'),
-            self._ui_theme_label('solarized-dark'),
-            self._ui_theme_label('graphite'),
-        ]
+        return [self._ui_theme_label(code) for code in THEME_FAMILY_ORDER]
+    def _ui_theme_preview_metrics(self) -> tuple[int, int]:
+        diameter = max(20, min(scaled(self._theme, 24, minimum=20), 34))
+        gap = max(3, int(round(diameter * 0.16)))
+        return diameter, gap
+    def _apply_ui_theme_combo_icon_size(self) -> None:
+        if not hasattr(self, 'ui_theme_combo'):
+            return
+        diameter, gap = self._ui_theme_preview_metrics()
+        self.ui_theme_combo.setIconSize(QtCore.QSize(diameter * 2 + gap, diameter))
+    def _populate_ui_theme_combo(self) -> None:
+        effective_mode = getattr(self._theme, 'effective_mode', 'light')
+        diameter, gap = self._ui_theme_preview_metrics()
+        self.ui_theme_combo.clear()
+        for code in THEME_FAMILY_ORDER:
+            icon = build_theme_preview_icon(code, effective_mode, diameter=diameter, gap=gap)
+            self.ui_theme_combo.addItem(icon, self._ui_theme_label(code), code)
+    def _refresh_ui_theme_preview_icons(self) -> None:
+        if not hasattr(self, 'ui_theme_combo'):
+            return
+        self._apply_ui_theme_combo_icon_size()
+        effective_mode = getattr(self._theme, 'effective_mode', 'light')
+        diameter, gap = self._ui_theme_preview_metrics()
+        for index in range(self.ui_theme_combo.count()):
+            code = self.ui_theme_combo.itemData(index)
+            if isinstance(code, str) and code:
+                self.ui_theme_combo.setItemIcon(index, build_theme_preview_icon(code, effective_mode, diameter=diameter, gap=gap))
+    def _set_ui_theme_combo_code(self, code: str) -> None:
+        normalized = normalize_ui_theme(code)
+        index = self.ui_theme_combo.findData(normalized)
+        if index >= 0:
+            self.ui_theme_combo.setCurrentIndex(index)
+    def _resolved_ui_theme_mode_for_save(self, follow_system: bool) -> str:
+        effective_mode = normalize_ui_theme_mode(getattr(self._theme, 'effective_mode', getattr(self._config, 'ui_theme_mode', 'light')))
+        was_following = bool(getattr(self._theme, 'follow_system', getattr(self._config, 'ui_follow_system_theme', True)))
+        if not follow_system and was_following:
+            return effective_mode
+        return normalize_ui_theme_mode(getattr(self._config, 'ui_theme_mode', effective_mode))
+    def _selected_ui_font_family(self) -> str:
+        text_value = self.ui_font_combo.currentText().strip()
+        if not text_value or text_value == self._tr('ui_font_auto'):
+            return ''
+        match_index = self.ui_font_combo.findText(text_value, QtCore.Qt.MatchFlag.MatchFixedString)
+        if match_index >= 0:
+            return str(self.ui_font_combo.itemData(match_index) or '')
+        return str(self.ui_font_combo.currentData() or '')
+    def _normalize_ui_font_combo_text(self) -> None:
+        text_value = self.ui_font_combo.currentText().strip()
+        if not text_value or text_value == self._tr('ui_font_auto'):
+            self.ui_font_combo.setCurrentIndex(0)
+            return
+        match_index = self.ui_font_combo.findText(text_value, QtCore.Qt.MatchFlag.MatchFixedString)
+        if match_index >= 0:
+            self.ui_font_combo.setCurrentIndex(match_index)
+        else:
+            current_index = max(0, self.ui_font_combo.currentIndex())
+            self.ui_font_combo.setCurrentIndex(current_index)
+            if self.ui_font_combo.lineEdit() is not None:
+                self.ui_font_combo.lineEdit().setText(self.ui_font_combo.itemText(current_index))
     def _build_profile_label(self, profile: str) -> str:
         return self._tr(f'build_profile_{normalize_build_resource_profile(profile)}')
     def _build_profile_code(self, label: str) -> str:
@@ -1770,6 +1831,34 @@ class ConfigWorkspace(QtWidgets.QWidget):
         return mapping.get(str(label or '').strip(), 'balanced')
     def _build_profile_choices(self) -> list[str]:
         return [self._build_profile_label('quiet'), self._build_profile_label('balanced'), self._build_profile_label('peak')]
+    def _query_model_idle_label(self, minutes: object) -> str:
+        normalized = normalize_query_model_idle_minutes(minutes, DEFAULT_QUERY_MODEL_IDLE_MINUTES)
+        if normalized <= 0:
+            return self._tr('query_model_idle_always')
+        if normalized == 30:
+            return self._tr('query_model_idle_30_recommended')
+        return self._tr('query_model_idle_minutes_option', minutes=normalized)
+    def _query_model_idle_value(self) -> int:
+        if hasattr(self, 'query_model_idle_combo'):
+            data = self.query_model_idle_combo.currentData()
+            if data is not None:
+                return normalize_query_model_idle_minutes(data, DEFAULT_QUERY_MODEL_IDLE_MINUTES)
+        return DEFAULT_QUERY_MODEL_IDLE_MINUTES
+    def _set_query_model_idle_value(self, minutes: object) -> None:
+        normalized = normalize_query_model_idle_minutes(minutes, DEFAULT_QUERY_MODEL_IDLE_MINUTES)
+        idx = self.query_model_idle_combo.findData(normalized)
+        if idx >= 0:
+            self.query_model_idle_combo.setCurrentIndex(idx)
+    def _on_query_model_idle_changed(self, *_args) -> None:
+        if self._live_runtime_sync_suppressed:
+            return
+        minutes = self._query_model_idle_value()
+        try:
+            from ..query_subprocess import get_resident_query_worker_manager
+            get_resident_query_worker_manager().set_idle_timeout(None if minutes <= 0 else float(minutes) * 60.0)
+        except Exception:
+            pass
+        self._on_live_runtime_preferences_changed()
     def _watch_peak_label(self, value: object) -> str:
         normalized = normalize_watch_resource_peak_percent(value, 15)
         return self._tr('watch_peak_option', value=normalized)
@@ -6539,6 +6628,16 @@ class ConfigWorkspace(QtWidgets.QWidget):
             config, paths = self._collect_config(False)
         except Exception:
             return
+        # Preserve applied appearance preferences so live runtime updates never leak unsaved UI drafts.
+        for field in (
+            'ui_theme',
+            'ui_theme_mode',
+            'ui_follow_system_theme',
+            'ui_scale_percent',
+            'ui_font_family',
+            'ui_tooltips_enabled',
+        ):
+            setattr(config, field, getattr(self._config, field))
         self._config = config
         self._paths = paths
         self.runtimeConfigChanged.emit(self._config, self._paths)
@@ -6798,13 +6897,15 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.interval_edit.setText(str(getattr(config, 'watch_debounce_seconds', 10.0)))
             self.build_profile_combo.setCurrentText(self._build_profile_label(getattr(config, 'build_resource_profile', 'balanced')))
             self.watch_peak_combo.setCurrentText(self._watch_peak_label(getattr(config, 'watch_resource_peak_percent', 15)))
+            self._set_query_model_idle_value(getattr(config, 'query_model_idle_minutes', DEFAULT_QUERY_MODEL_IDLE_MINUTES))
             self.log_size_spin.setValue(normalize_log_file_size_mb(getattr(config, 'log_file_size_mb', DEFAULT_LOG_FILE_SIZE_MB), DEFAULT_LOG_FILE_SIZE_MB))
             self.query_trace_logging_check.setChecked(bool(getattr(config, 'query_trace_logging_enabled', False)))
             self.local_only_check.setChecked(config.vector_local_files_only)
             self.force_check.setChecked(False)
             self.polling_check.setChecked(False)
             self.ui_scale_spin.setValue(normalize_ui_scale_percent(getattr(config, 'ui_scale_percent', 100), 100))
-            self.ui_theme_combo.setCurrentText(self._ui_theme_label(getattr(config, 'ui_theme', 'system')))
+            self._set_ui_theme_combo_code(getattr(config, 'ui_theme', 'classic'))
+            self.ui_follow_system_theme_check.setChecked(bool(getattr(config, 'ui_follow_system_theme', True)))
             self.ui_font_combo.setCurrentIndex(max(0, self.ui_font_combo.findData(config.ui_font_family)))
             self.ui_tooltips_check.setChecked(bool(getattr(config, 'ui_tooltips_enabled', True)))
             self.rank_precision.setCurrentIndex(max(0, self.rank_precision.findData(config.onnx_reranker_precision)))
@@ -6869,6 +6970,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             watch_debounce_seconds=interval,
             build_resource_profile=self._build_profile_code(self.build_profile_combo.currentText()),
             watch_resource_peak_percent=self._watch_peak_value(self.watch_peak_combo.currentText()),
+            query_model_idle_minutes=self._query_model_idle_value(),
             log_file_size_mb=normalize_log_file_size_mb(self.log_size_spin.value(), DEFAULT_LOG_FILE_SIZE_MB),
             query_trace_logging_enabled=self.query_trace_logging_check.isChecked(),
             vector_backend=self.backend_combo.currentText().strip() or 'disabled',
@@ -6890,8 +6992,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
             page_blocklist_rules=getattr(self._config, 'page_blocklist_rules', ''),
             ui_language=getattr(self._config, 'ui_language', self._language_code),
             ui_theme=self._ui_theme_code(self.ui_theme_combo.currentText()),
+            ui_theme_mode=self._resolved_ui_theme_mode_for_save(self.ui_follow_system_theme_check.isChecked()),
+            ui_follow_system_theme=self.ui_follow_system_theme_check.isChecked(),
             ui_scale_percent=self.ui_scale_spin.value(),
-            ui_font_family=str(self.ui_font_combo.currentData() or ""),
+            ui_font_family=self._selected_ui_font_family(),
             ui_tooltips_enabled=self.ui_tooltips_check.isChecked(),
             ui_quick_start_expanded=getattr(self._config, 'ui_quick_start_expanded', True),
             ui_window_geometry=getattr(self._config, 'ui_window_geometry', ''),
@@ -7370,6 +7474,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.interval_edit.setText('10.0')
         self.build_profile_combo.setCurrentText(self._build_profile_label('balanced'))
         self.watch_peak_combo.setCurrentText(self._watch_peak_label(15))
+        self._set_query_model_idle_value(DEFAULT_QUERY_MODEL_IDLE_MINUTES)
         self.log_size_spin.setValue(DEFAULT_LOG_FILE_SIZE_MB)
         self.query_trace_logging_check.setChecked(False)
         self.local_only_check.setChecked(False)
@@ -7386,8 +7491,13 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._config.page_blocklist_rules = merge_page_filter_defaults('')
         self._refresh_status_summary(self._status_snapshot)
         self.statusMessageChanged.emit(self._tr('status_recommended'))
-    def update_theme(self, theme: ThemeState) -> None:
+    def update_theme(self, theme: ThemeState, *, sync_follow_checkbox: bool = True) -> None:
         self._theme = theme
+        self._refresh_ui_theme_preview_icons()
+        if sync_follow_checkbox and hasattr(self, 'ui_follow_system_theme_check'):
+            self.ui_follow_system_theme_check.blockSignals(True)
+            self.ui_follow_system_theme_check.setChecked(bool(getattr(theme, 'follow_system', getattr(self._config, 'ui_follow_system_theme', True))))
+            self.ui_follow_system_theme_check.blockSignals(False)
     def snapshot_view_state(self) -> dict[str, object]:
         return {
             'sub_tab_index': self.sub_tabs.currentIndex(),
@@ -7409,8 +7519,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
             'force': self.force_check.isChecked(),
             'polling': self.polling_check.isChecked(),
             'ui_scale': self.ui_scale_spin.value(),
-            'ui_font_family': self.ui_font_combo.currentData(),
+            'ui_font_family': self._selected_ui_font_family(),
             'ui_theme': self._ui_theme_code(self.ui_theme_combo.currentText()),
+            'ui_theme_mode': self._resolved_ui_theme_mode_for_save(self.ui_follow_system_theme_check.isChecked()),
+            'ui_follow_system_theme': self.ui_follow_system_theme_check.isChecked(),
             'ui_tooltips_enabled': self.ui_tooltips_check.isChecked(),
             'reranker_enabled': self.reranker_enabled_check.isChecked(),
             'export_ai': self.export_ai_check.isChecked(),
@@ -7447,8 +7559,9 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self.force_check.setChecked(bool(payload.get('force', self.force_check.isChecked())))
             self.polling_check.setChecked(bool(payload.get('polling', self.polling_check.isChecked())))
             self.ui_scale_spin.setValue(int(payload.get('ui_scale', self.ui_scale_spin.value()) or self.ui_scale_spin.value()))
-            self.ui_theme_combo.setCurrentText(self._ui_theme_label(payload.get('ui_theme') or self._ui_theme_code(self.ui_theme_combo.currentText())))
-            self.ui_font_combo.setCurrentIndex(max(0, self.ui_font_combo.findData(payload.get('ui_font_family', self.ui_font_combo.currentData()))))
+            self._set_ui_theme_combo_code(str(payload.get('ui_theme') or self._ui_theme_code(self.ui_theme_combo.currentText())))
+            self.ui_follow_system_theme_check.setChecked(bool(payload.get('ui_follow_system_theme', self.ui_follow_system_theme_check.isChecked())))
+            self.ui_font_combo.setCurrentIndex(max(0, self.ui_font_combo.findData(payload.get('ui_font_family', self._selected_ui_font_family()))))
             self.ui_tooltips_check.setChecked(bool(payload.get('ui_tooltips_enabled', self.ui_tooltips_check.isChecked())))
             self.reranker_enabled_check.setChecked(bool(payload.get('reranker_enabled', self.reranker_enabled_check.isChecked())))
             self.export_ai_check.setChecked(bool(payload.get('export_ai', self.export_ai_check.isChecked())))
@@ -7472,17 +7585,26 @@ class ConfigWorkspace(QtWidgets.QWidget):
             config = load_config(paths) if paths.config_file.exists() else replace(self._initial_preferences_base)
             if config is None or Path(config.data_root).resolve() != paths.global_root.resolve():
                 raise ValueError(self._tr('save_failed_title'))
-            config.ui_font_family = str(self.ui_font_combo.currentData() or '')
+            follow_system = self.ui_follow_system_theme_check.isChecked()
+            config.ui_font_family = self._selected_ui_font_family()
             config.ui_theme = self._ui_theme_code(self.ui_theme_combo.currentText())
+            config.ui_theme_mode = self._resolved_ui_theme_mode_for_save(follow_system)
+            config.ui_follow_system_theme = follow_system
             config.ui_scale_percent = self.ui_scale_spin.value()
             config.ui_tooltips_enabled = self.ui_tooltips_check.isChecked()
             save_config(config, paths)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, self._tr('save_failed_title'), str(exc))
             return
-        for field in ('ui_font_family', 'ui_theme', 'ui_scale_percent', 'ui_tooltips_enabled'):
+        for field in ('ui_font_family', 'ui_theme', 'ui_theme_mode', 'ui_follow_system_theme', 'ui_scale_percent', 'ui_tooltips_enabled'):
             setattr(self._config, field, getattr(config, field))
-        self.uiPreferencesChanged.emit(config.ui_theme, config.ui_scale_percent, config.ui_font_family)
+        self.uiPreferencesChanged.emit(
+            config.ui_theme,
+            config.ui_scale_percent,
+            config.ui_font_family,
+            config.ui_theme_mode,
+            config.ui_follow_system_theme,
+        )
         self.tooltipPreferencesChanged.emit(bool(getattr(config, 'ui_tooltips_enabled', True)))
         self.statusMessageChanged.emit(self._tr('status_saved', path=paths.config_file))
         self._append_log(self._tr('log_saved_config', path=paths.config_file))

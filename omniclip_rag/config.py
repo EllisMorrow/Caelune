@@ -25,20 +25,27 @@ DEFAULT_ENV_ROOT_NAME = f"{APP_NAME}-default"
 ENVIRONMENT_MARKER_FILENAME = ".omniclip-root.json"
 ENVIRONMENT_MARKER_SCHEMA_VERSION = 1
 DEFAULT_WORKSPACE_ID = "default"
-DEFAULT_UI_THEME = "system"
-SUPPORTED_UI_THEMES = {
-    "system",
-    "light",
-    "dark",
+DEFAULT_UI_THEME = "classic"
+DEFAULT_UI_THEME_MODE = "light"
+DEFAULT_UI_FOLLOW_SYSTEM_THEME = True
+SUPPORTED_UI_THEMES = (
+    "classic",
     "sepia",
     "nord",
-    "solarized-light",
-    "solarized-dark",
+    "solarized",
     "graphite",
-}
+    "sage",
+    "twilight",
+    "rose",
+    "ocean",
+    "amber",
+)
+SUPPORTED_UI_THEME_MODES = ("light", "dark")
 UI_SCALE_PERCENT_MIN = 80
 UI_SCALE_PERCENT_MAX = 200
 WATCH_RESOURCE_PEAK_OPTIONS = (5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90)
+QUERY_MODEL_IDLE_MINUTES_OPTIONS = (0, 60, 30, 15, 5)
+DEFAULT_QUERY_MODEL_IDLE_MINUTES = 0
 INTERNAL_VAULT_IGNORE_PREFIXES = (
     '.stversions',
     'logseq/bak',
@@ -136,6 +143,7 @@ class AppConfig:
     reranker_batch_size_cuda: int = 8
     reranker_max_chars: int = 1200
     onnx_reranker_precision: str = "auto"
+    query_model_idle_minutes: int = DEFAULT_QUERY_MODEL_IDLE_MINUTES
     context_export_mode: str = "standard"
     rag_filter_core_enabled: bool = True
     rag_filter_extended_enabled: bool = False
@@ -143,6 +151,8 @@ class AppConfig:
     page_blocklist_rules: str = ""
     ui_language: str = field(default_factory=detect_system_language)
     ui_theme: str = DEFAULT_UI_THEME
+    ui_theme_mode: str = DEFAULT_UI_THEME_MODE
+    ui_follow_system_theme: bool = DEFAULT_UI_FOLLOW_SYSTEM_THEME
     ui_scale_percent: int = 100
     ui_font_family: str = ""
     ui_tooltips_enabled: bool = True
@@ -219,29 +229,69 @@ def normalize_vault_path(vault_path: str | Path | None) -> str:
         return str(candidate.absolute())
 
 
+def normalize_ui_theme_mode(value: str | None) -> str:
+    normalized = str(value or DEFAULT_UI_THEME_MODE).strip().lower()
+    if normalized in {"dark", "night"}:
+        return "dark"
+    return "light"
+
+
 def normalize_ui_theme(value: str | None) -> str:
     normalized = str(value or DEFAULT_UI_THEME).strip().lower()
     aliases = {
-        "system": "system",
-        "auto": "system",
-        "follow-system": "system",
-        "follow_system": "system",
-        "light": "light",
-        "day": "light",
-        "dark": "dark",
-        "night": "dark",
+        "classic": "classic",
+        "default": "classic",
+        "system": "classic",
+        "auto": "classic",
+        "follow-system": "classic",
+        "follow_system": "classic",
+        "light": "classic",
+        "day": "classic",
+        "dark": "classic",
+        "night": "classic",
         "sepia": "sepia",
+        "warm": "sepia",
         "nord": "nord",
-        "solarized-light": "solarized-light",
-        "solarized_light": "solarized-light",
-        "solarized light": "solarized-light",
-        "solarized-dark": "solarized-dark",
-        "solarized_dark": "solarized-dark",
-        "solarized dark": "solarized-dark",
+        "solarized": "solarized",
+        "solarized-light": "solarized",
+        "solarized_light": "solarized",
+        "solarized light": "solarized",
+        "solarized-dark": "solarized",
+        "solarized_dark": "solarized",
+        "solarized dark": "solarized",
         "graphite": "graphite",
+        "sage": "sage",
+        "twilight": "twilight",
+        "lavender": "twilight",
+        "rose": "rose",
+        "ocean": "ocean",
+        "amber": "amber",
     }
     theme = aliases.get(normalized, DEFAULT_UI_THEME)
     return theme if theme in SUPPORTED_UI_THEMES else DEFAULT_UI_THEME
+
+
+def resolve_ui_theme_preferences(
+    raw_theme: object,
+    raw_mode: object = None,
+    raw_follow_system: object = None,
+) -> tuple[str, str, bool]:
+    """Resolve current and legacy theme settings into (theme, mode, follow_system)."""
+    normalized_raw = str(raw_theme or "").strip().lower()
+    theme = normalize_ui_theme(normalized_raw or DEFAULT_UI_THEME)
+    has_explicit_mode = raw_mode is not None and str(raw_mode).strip() != ""
+    has_explicit_follow = raw_follow_system is not None
+
+    if has_explicit_mode or has_explicit_follow:
+        mode = normalize_ui_theme_mode(str(raw_mode) if has_explicit_mode else DEFAULT_UI_THEME_MODE)
+        follow = bool(raw_follow_system) if has_explicit_follow else DEFAULT_UI_FOLLOW_SYSTEM_THEME
+        return theme, mode, follow
+
+    if normalized_raw in {"", "system", "auto", "follow-system", "follow_system"}:
+        return "classic", "light", True
+    if normalized_raw in {"dark", "night", "solarized-dark", "solarized_dark", "solarized dark", "graphite"}:
+        return theme, "dark", False
+    return theme, "light", False
 
 
 def normalize_ui_scale_percent(value: object, default: int = 100) -> int:
@@ -250,6 +300,18 @@ def normalize_ui_scale_percent(value: object, default: int = 100) -> int:
     except (TypeError, ValueError):
         parsed = int(default)
     return max(UI_SCALE_PERCENT_MIN, min(UI_SCALE_PERCENT_MAX, parsed))
+
+
+def normalize_query_model_idle_minutes(value: object, default: int = DEFAULT_QUERY_MODEL_IDLE_MINUTES) -> int:
+    try:
+        parsed = int(float(value))
+    except (TypeError, ValueError):
+        parsed = int(default)
+    if parsed in QUERY_MODEL_IDLE_MINUTES_OPTIONS:
+        return parsed
+    if parsed <= 0:
+        return 0
+    return min((item for item in QUERY_MODEL_IDLE_MINUTES_OPTIONS if item > 0), key=lambda item: abs(item - parsed))
 
 
 def normalize_watch_resource_peak_percent(value: object, default: int = 15) -> int:
@@ -453,6 +515,8 @@ def save_config(config: AppConfig, paths: DataPaths) -> None:
     payload = asdict(config)
     payload["ui_language"] = normalize_language(payload.get("ui_language"))
     payload["ui_theme"] = normalize_ui_theme(payload.get("ui_theme"))
+    payload["ui_theme_mode"] = normalize_ui_theme_mode(payload.get("ui_theme_mode"))
+    payload["ui_follow_system_theme"] = bool(payload.get("ui_follow_system_theme", DEFAULT_UI_FOLLOW_SYSTEM_THEME))
     payload["ui_scale_percent"] = normalize_ui_scale_percent(payload.get("ui_scale_percent"), config.ui_scale_percent)
     payload["watch_resource_peak_percent"] = normalize_watch_resource_peak_percent(
         payload.get("watch_resource_peak_percent"),
@@ -461,6 +525,10 @@ def save_config(config: AppConfig, paths: DataPaths) -> None:
     payload["log_file_size_mb"] = normalize_log_file_size_mb(
         payload.get("log_file_size_mb"),
         getattr(config, "log_file_size_mb", DEFAULT_LOG_FILE_SIZE_MB),
+    )
+    payload["query_model_idle_minutes"] = normalize_query_model_idle_minutes(
+        payload.get("query_model_idle_minutes"),
+        getattr(config, "query_model_idle_minutes", DEFAULT_QUERY_MODEL_IDLE_MINUTES),
     )
     _write_text_atomic(
         paths.config_file,
@@ -556,7 +624,14 @@ def load_config(paths: DataPaths) -> AppConfig | None:
     )
     cleaned["data_root"] = str(paths.global_root)
     cleaned["ui_language"] = normalize_language(cleaned.get("ui_language"))
-    cleaned["ui_theme"] = normalize_ui_theme(cleaned.get("ui_theme"))
+    resolved_theme, resolved_mode, resolved_follow = resolve_ui_theme_preferences(
+        cleaned.get("ui_theme"),
+        cleaned.get("ui_theme_mode"),
+        cleaned.get("ui_follow_system_theme"),
+    )
+    cleaned["ui_theme"] = resolved_theme
+    cleaned["ui_theme_mode"] = resolved_mode
+    cleaned["ui_follow_system_theme"] = resolved_follow
     cleaned["ui_scale_percent"] = normalize_ui_scale_percent(cleaned.get("ui_scale_percent"), 100)
     cleaned["ui_font_family"] = str(cleaned.get("ui_font_family") or "").strip()
     cleaned["watch_resource_peak_percent"] = normalize_watch_resource_peak_percent(
@@ -566,6 +641,10 @@ def load_config(paths: DataPaths) -> AppConfig | None:
     cleaned["log_file_size_mb"] = normalize_log_file_size_mb(
         cleaned.get("log_file_size_mb"),
         DEFAULT_LOG_FILE_SIZE_MB,
+    )
+    cleaned["query_model_idle_minutes"] = normalize_query_model_idle_minutes(
+        cleaned.get("query_model_idle_minutes"),
+        DEFAULT_QUERY_MODEL_IDLE_MINUTES,
     )
     return AppConfig(**cleaned)
 

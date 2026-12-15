@@ -1241,7 +1241,7 @@ class QtUiTests(unittest.TestCase):
             workspace.model_edit.setText('uncommitted-model')
             workspace.ui_tooltips_check.setChecked(False)
             workspace._apply_ui_preferences()
-            self.assertEqual(seen_preferences[-1], ('dark', 120))
+            self.assertEqual(seen_preferences[-1], ('classic', 120))
             self.assertEqual(seen_tooltip_preferences[-1], False)
             loaded = load_config(paths)
             self.assertIsNotNone(loaded)
@@ -1252,7 +1252,7 @@ class QtUiTests(unittest.TestCase):
             self.assertEqual(loaded.rag_filter_custom_rules, 'custom-rule')
             self.assertEqual(workspace.model_edit.text(), 'uncommitted-model')
             self.assertNotEqual(loaded.vector_model, 'uncommitted-model')
-            self.assertEqual(loaded.ui_theme, 'dark')
+            self.assertEqual(loaded.ui_theme, 'classic')
             self.assertEqual(loaded.ui_scale_percent, 120)
             self.assertFalse(loaded.ui_tooltips_enabled)
         finally:
@@ -2329,12 +2329,12 @@ class QtUiTests(unittest.TestCase):
         workspace.uiPreferencesChanged.connect(lambda code, scale: seen_preferences.append((code, scale)))
         try:
             labels = [workspace.ui_theme_combo.itemText(index) for index in range(workspace.ui_theme_combo.count())]
-            for expected in ('暖纸色', '北境蓝灰', 'Solarized 浅色', 'Solarized 深色', '深石墨'):
+            for expected in ('经典', '暖纸', '北境蓝灰', 'Solarized', '石墨', '鼠尾草绿', '暮夜紫灰', '樱雾', '晴海', '琥珀'):
                 self.assertIn(expected, labels)
-            self.assertGreaterEqual(labels.count(''), 2)
+            self.assertEqual(len(labels), 10)
             workspace.ui_font_combo.addItem('Test Font', 'Test Font')
             workspace.ui_font_combo.setCurrentIndex(workspace.ui_font_combo.count() - 1)
-            workspace.ui_theme_combo.setCurrentText('暖纸色')
+            workspace.ui_theme_combo.setCurrentText('暖纸')
             workspace._apply_ui_preferences()
             self.assertEqual(seen_preferences[-1][0], 'sepia')
             loaded = load_config(paths)
@@ -3602,10 +3602,11 @@ class QtUiTests(unittest.TestCase):
             app.processEvents()
             self.assertTrue(window.header_card.isVisible())
             self.assertEqual(window.header_toggle_button.text(), '折叠顶部')
-            self.assertIs(
-                window.main_tabs.cornerWidget(QtCore.Qt.Corner.TopRightCorner),
-                window.header_toggle_button,
-            )
+            corner = window.main_tabs.cornerWidget(QtCore.Qt.Corner.TopRightCorner)
+            self.assertIsNotNone(corner)
+            assert corner is not None
+            self.assertTrue(corner.isAncestorOf(window.header_toggle_button))
+            self.assertTrue(corner.isAncestorOf(window.theme_mode_toggle_button))
 
             window._toggle_header_collapsed()
             app.processEvents()
@@ -3659,9 +3660,15 @@ class QtUiTests(unittest.TestCase):
             self.assertEqual(loaded.ui_language, 'en')
         finally:
             if replacement is not None:
-                replacement.close()
-                replacement.deleteLater()
-            window.deleteLater()
+                try:
+                    replacement.close()
+                    replacement.deleteLater()
+                except RuntimeError:
+                    pass
+            try:
+                window.deleteLater()
+            except RuntimeError:
+                pass
             app.processEvents()
 
     def test_main_window_show_query_log_signal_switches_page_and_tab(self) -> None:

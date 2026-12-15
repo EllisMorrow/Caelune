@@ -1677,3 +1677,11 @@ Why: repeated console flashes during rebuilds are user-visible regressions, can 
 - “监听间隔”已拆清为独立的 `watch_debounce_seconds` 静默合并窗口，默认 10 秒；同一文件持续变化会不断顺延，直到停止修改达到该时间才执行一次合并增量更新。旧 `poll_interval_seconds` 只继续服务强制轮询兼容模式。Why：用户编辑过程中每次保存都立刻加载模型，会制造频繁抖动和无意义重复编码。
 - 桌面监听线程不再直接导入 Torch 或持有 BGE 模型。每个合并后的增量批次都进入一次性 `--watch-reindex-worker` 子进程，多个库通过进程级锁顺序执行；正常完成、失败或用户停止后都必须等待并回收子进程。Why：PyTorch/CUDA 原生分配器不保证在长寿命 GUI 进程里把 Commit 完整还给 Windows，进程退出才是最可靠的资源边界。
 - 已知的 Logseq/同步工具生成目录 `.stversions`、`logseq/bak`、`logseq/.recycle`、`logseq/.tine-trash` 不再进入预检、全量建库、启动核对或实时事件增量链。Why：这些内容不是用户的正式笔记真相源，却会在后台自动变化，过去会让用户误以为“没有改文件，GPU 仍持续工作”。
+
+## 2026-12-15 双明暗主题架构与常驻查询性能收口
+
+- 桌面 UI 主题升级为“10 套色系 × 明/暗双模式 = 20 套完整配色”分离模型：`ui_theme` 保存色系 ID，`ui_theme_mode` 保存手动明暗模式，`ui_follow_system_theme` 独立控制是否实时跟随系统明暗（通过 Qt `colorSchemeChanged` 信号驱动，取消跟随时锁定当前生效明暗）；旧单值主题配置自动迁移。草稿隔离机制确保右上角明暗切换、语言切换和即时偏好保存只落盘各自负责的字段，不顺带提交配置页尚未点击「应用 UI 设置」的外观草稿；语言切换销毁旧 `MainWindow` 时显式解绑系统明暗监听。
+- 常驻查询子进程空闲释放策略可配置（`query_model_idle_minutes`：默认 `0` 持续驻留，可选 `60 / 30(推荐) / 15 / 5` 分钟），启动入口 `--idle-timeout 0` 与运行期动态 `set_idle_timeout` IPC 同步保持父子一致；现有 4GB GPU/内存资源压力释放保护保持不变，持续驻留不覆盖显存安全边界。
+- 同一次多库查询请求内通过 `semantic_query_session()` 复用查询文本向量，并在查询开始前对全部参与库的 LanceDB `_versions` 做预快照；索引发生变化或基线版本不可确认时 fail-closed 放弃复用并重新编码。LanceDB 查询使用 `.select(['chunk_id', '_distance'])` 列投影（失败时重建查询对象回退）；禁用向量且关闭重排时跳过 `torch` 延迟导入。
+- CUDA Torch `CrossEncoder` 重排默认开启稳定长度排序分批（`OMNICLIP_RERANK_LENGTH_BUCKET`，默认开启，可设为 `0` 关闭），仅在 CUDA Torch 且候选数大于 `batch_size` 时生效，预测后按原索引恢复精确浮点分数（CPU / ONNX 保持原路径）。请求内完全相同输入去重（`OMNICLIP_RERANK_EXACT_DEDUP`）保持默认关闭。原有召回池大小、分数阈值、混合权重与跨库独立重排合并策略保持不变。
+- `scripts/eval_retrieval_quality.py` 提供严格隔离的检索质量回归评测入口（拦截生产数据目录、逐库预检、流式索引指纹、默认 `score_tol=0.0`、6 项中间候选哈希与多库上下文重建），供性能优化前后验证等价性。

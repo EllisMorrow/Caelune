@@ -247,7 +247,13 @@ def main() -> int:
             data_root=str(placeholder_paths.global_root),
             ui_language=startup_language,
         )
-        theme = build_theme(recovery_config.ui_theme, recovery_config.ui_scale_percent, recovery_config.ui_font_family)
+        theme = build_theme(
+            recovery_config.ui_theme,
+            recovery_config.ui_scale_percent,
+            recovery_config.ui_font_family,
+            theme_mode=recovery_config.ui_theme_mode,
+            follow_system=recovery_config.ui_follow_system_theme,
+        )
         apply_application_style(app, theme, tooltips_enabled=bool(getattr(recovery_config, 'ui_tooltips_enabled', True)))
         icon = _load_app_icon()
         if icon is not None:
@@ -307,7 +313,13 @@ def main() -> int:
             app.processEvents()
         _trace_startup('build theme')
         from .theme import apply_application_style, build_theme
-        theme = build_theme(bundle.theme_code, bundle.scale_percent, bundle.config.ui_font_family)
+        theme = build_theme(
+            bundle.theme_code,
+            bundle.scale_percent,
+            bundle.config.ui_font_family,
+            theme_mode=getattr(bundle.config, 'ui_theme_mode', 'light'),
+            follow_system=bool(getattr(bundle.config, 'ui_follow_system_theme', True)),
+        )
         apply_application_style(app, theme, tooltips_enabled=bool(getattr(bundle.config, 'ui_tooltips_enabled', True)))
         _trace_startup('load icon')
         icon = _load_app_icon()

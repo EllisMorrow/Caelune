@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import logging
 import sys
 
 from dataclasses import replace
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..config import save_config
+from ..config import load_config, save_config
 from ..ui_i18n import language_code_from_label, language_label, text, tooltip
 from .config_workspace import ConfigWorkspace
 from .query_workspace import QueryWorkspace
-from .theme import ThemeState, apply_application_style, build_theme
+from .theme import ThemeState, apply_application_style, build_mode_toggle_icon, build_theme, detect_system_theme_mode
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -33,6 +36,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._version = version
         self._recovery_mode = bool(recovery_mode)
         self._recovery_context = dict(recovery_context or {})
+        self._closed = False
+        self._replaced_for_language = False
+        self._system_color_scheme_connected = False
         self._query_status_message = self._tr('status_ready')
         self._config_status_message = self._recovery_status_text() if self._recovery_mode else self._tr('status_ready')
         self._query_result_summary = self._tr('result_empty')
@@ -175,17 +181,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_tabs.setObjectName('MainTabs')
         self.main_tabs.tabBar().setObjectName('PrimaryTabBar')
         self.main_tabs.currentChanged.connect(self._sync_status_bar)
-        self.header_toggle_button = QtWidgets.QToolButton(self.main_tabs)
+        corner_container = QtWidgets.QWidget(self.main_tabs)
+        corner_layout = QtWidgets.QHBoxLayout(corner_container)
+        corner_layout.setContentsMargins(0, 0, 0, 0)
+        corner_layout.setSpacing(4)
+        self.theme_mode_toggle_button = QtWidgets.QToolButton(corner_container)
+        self.theme_mode_toggle_button.setObjectName('ThemeModeToggleButton')
+        self.theme_mode_toggle_button.setProperty('variant', 'ghost')
+        self.theme_mode_toggle_button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.theme_mode_toggle_button.setIconSize(QtCore.QSize(18, 18))
+        self.theme_mode_toggle_button.setAutoRaise(False)
+        self.theme_mode_toggle_button.clicked.connect(self._toggle_theme_mode)
+        corner_layout.addWidget(self.theme_mode_toggle_button)
+        self.header_toggle_button = QtWidgets.QToolButton(corner_container)
         self.header_toggle_button.setObjectName('HeaderToggleButton')
         self.header_toggle_button.setProperty('variant', 'ghost')
         self.header_toggle_button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.header_toggle_button.setAutoRaise(False)
         self.header_toggle_button.setToolTip(self._tip('header_toggle'))
         self.header_toggle_button.clicked.connect(self._toggle_header_collapsed)
+        corner_layout.addWidget(self.header_toggle_button)
         self.main_tabs.setCornerWidget(
-            self.header_toggle_button,
+            corner_container,
             QtCore.Qt.Corner.TopRightCorner,
         )
+        self._refresh_theme_mode_toggle_button()
+        self._connect_system_color_scheme_signal()
         root_layout.addWidget(self.main_tabs, 1)
 
         self.config_workspace = ConfigWorkspace(
@@ -277,7 +298,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._config.qt_header_collapsed = self._header_collapsed
         self._refresh_header_collapsed()
         if not self._recovery_mode:
-            self._save_config_safely(self._config, self._paths)
+            self._save_config_fields_safely(
+                self._paths,
+                qt_header_collapsed=self._header_collapsed,
+            )
 
     def _restore_window_state(self) -> None:
         geometry = self._decode_state(getattr(self._config, 'qt_window_geometry', ''))
@@ -410,15 +434,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return payload
 
     def _build_replacement_runtime(self, language_code: str) -> tuple[object, object]:
-        if self._recovery_mode:
-            config = replace(self._config)
-            paths = self._paths
-        else:
-            try:
-                config, paths = self.config_workspace._collect_config(False)
-            except Exception:
-                config = replace(self._config)
-                paths = self._paths
+        config = replace(self._config)
+        paths = self._paths
+        if not self._recovery_mode and self.query_workspace is not None:
             try:
                 config.query_limit = int(self.query_workspace.limit_edit.text().strip() or config.query_limit)
             except Exception:
@@ -459,8 +477,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._config = config
         self._paths = paths
         self._language_code = language_code
+        self._replaced_for_language = True
+        self._disconnect_system_color_scheme_signal()
         if not self._recovery_mode:
-            self._save_config_safely(config, paths)
+            self._save_config_fields_safely(
+                paths,
+                ui_language=language_code,
+                qt_window_geometry=config.qt_window_geometry,
+                qt_query_splitter_state=config.qt_query_splitter_state,
+                qt_results_splitter_state=config.qt_results_splitter_state,
+                qt_query_controls_collapsed=config.qt_query_controls_collapsed,
+                qt_header_collapsed=config.qt_header_collapsed,
+            )
         replacement = MainWindow(
             config=config,
             paths=paths,
@@ -485,25 +513,146 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         self.close()
 
-    def _save_config_safely(self, config, paths) -> None:
+    def _save_config_safely(self, config, paths) -> bool:
         try:
             save_config(config, paths)
-        except Exception:
-            pass
+            return True
+        except Exception as exc:
+            _LOGGER.warning('Failed to save UI config to %s: %s', getattr(paths, 'config_file', ''), exc)
+            if hasattr(self, 'status_label'):
+                self.status_label.setText(f"{self._tr('save_failed_title')}: {exc}")
+            return False
 
-    def apply_ui_preferences(self, theme_code: str, scale_percent: int, font_family: str | None = None) -> None:
+    def _save_config_fields_safely(self, paths, **updates: object) -> bool:
+        try:
+            base = load_config(paths) if paths.config_file.exists() else replace(self._config)
+            if base is None:
+                base = replace(self._config)
+            for key, value in updates.items():
+                setattr(base, key, value)
+            save_config(base, paths)
+            return True
+        except Exception as exc:
+            _LOGGER.warning('Failed to save UI config fields to %s: %s', getattr(paths, 'config_file', ''), exc)
+            if hasattr(self, 'status_label'):
+                self.status_label.setText(f"{self._tr('save_failed_title')}: {exc}")
+            return False
+
+    def _connect_system_color_scheme_signal(self) -> None:
+        if self._system_color_scheme_connected:
+            return
+        hints = QtGui.QGuiApplication.styleHints()
+        signal = getattr(hints, 'colorSchemeChanged', None)
+        if signal is not None:
+            try:
+                signal.connect(self._on_system_color_scheme_changed)
+                self._system_color_scheme_connected = True
+            except Exception:
+                pass
+
+    def _disconnect_system_color_scheme_signal(self) -> None:
+        if not self._system_color_scheme_connected:
+            return
+        hints = QtGui.QGuiApplication.styleHints()
+        signal = getattr(hints, 'colorSchemeChanged', None)
+        if signal is not None:
+            try:
+                signal.disconnect(self._on_system_color_scheme_changed)
+            except Exception:
+                pass
+        self._system_color_scheme_connected = False
+
+    def _on_system_color_scheme_changed(self, _scheme: object = None) -> None:
+        if self._closed or self._replaced_for_language:
+            return
+        if not bool(getattr(self._config, 'ui_follow_system_theme', True)):
+            return
+        system_mode: str | None = None
+        if _scheme is not None:
+            scheme_enum = getattr(QtCore.Qt, 'ColorScheme', None)
+            if scheme_enum is not None:
+                if _scheme == getattr(scheme_enum, 'Dark', None):
+                    system_mode = 'dark'
+                elif _scheme == getattr(scheme_enum, 'Light', None):
+                    system_mode = 'light'
+        if system_mode is None:
+            system_mode = detect_system_theme_mode()
+        if system_mode == getattr(self._theme, 'effective_mode', 'light'):
+            return
+        self.apply_ui_preferences(
+            getattr(self._config, 'ui_theme', 'classic'),
+            int(getattr(self._config, 'ui_scale_percent', 100) or 100),
+            getattr(self._config, 'ui_font_family', ''),
+            theme_mode=getattr(self._config, 'ui_theme_mode', 'light'),
+            follow_system=True,
+            system_mode_override=system_mode,
+            sync_follow_checkbox=False,
+        )
+
+    def _refresh_theme_mode_toggle_button(self) -> None:
+        if not hasattr(self, 'theme_mode_toggle_button'):
+            return
+        effective_mode = getattr(self._theme, 'effective_mode', 'light')
+        follow_system = bool(getattr(self._theme, 'follow_system', getattr(self._config, 'ui_follow_system_theme', True)))
+        self.theme_mode_toggle_button.setIcon(build_mode_toggle_icon(effective_mode, self._theme.colors))
+        if follow_system:
+            tip_key = 'theme_mode_switch_to_light_stop_follow' if effective_mode == 'dark' else 'theme_mode_switch_to_dark_stop_follow'
+        else:
+            tip_key = 'theme_mode_switch_to_light' if effective_mode == 'dark' else 'theme_mode_switch_to_dark'
+        self.theme_mode_toggle_button.setToolTip(self._tr(tip_key))
+
+    def _toggle_theme_mode(self) -> None:
+        current_effective = getattr(self._theme, 'effective_mode', 'light')
+        next_mode = 'light' if current_effective == 'dark' else 'dark'
+        self.apply_ui_preferences(
+            getattr(self._config, 'ui_theme', 'classic'),
+            int(getattr(self._config, 'ui_scale_percent', 100) or 100),
+            getattr(self._config, 'ui_font_family', ''),
+            theme_mode=next_mode,
+            follow_system=False,
+        )
+        if not self._recovery_mode:
+            self._save_config_fields_safely(
+                self._paths,
+                ui_theme_mode=next_mode,
+                ui_follow_system_theme=False,
+            )
+
+    def apply_ui_preferences(
+        self,
+        theme_code: str,
+        scale_percent: int,
+        font_family: str | None = None,
+        theme_mode: str | None = None,
+        follow_system: bool | None = None,
+        *,
+        system_mode_override: str | None = None,
+        sync_follow_checkbox: bool = True,
+    ) -> None:
         self._config.ui_theme = theme_code
         self._config.ui_scale_percent = scale_percent
         if font_family is not None:
             self._config.ui_font_family = font_family
-        theme = build_theme(theme_code, scale_percent, self._config.ui_font_family)
+        if theme_mode is not None:
+            self._config.ui_theme_mode = theme_mode
+        if follow_system is not None:
+            self._config.ui_follow_system_theme = bool(follow_system)
+        theme = build_theme(
+            self._config.ui_theme,
+            scale_percent,
+            self._config.ui_font_family,
+            theme_mode=getattr(self._config, 'ui_theme_mode', 'light'),
+            follow_system=bool(getattr(self._config, 'ui_follow_system_theme', True)),
+            system_mode_override=system_mode_override,
+        )
         app = QtWidgets.QApplication.instance()
         if app is not None:
             apply_application_style(app, theme, tooltips_enabled=bool(getattr(self._config, 'ui_tooltips_enabled', True)))
         self._theme = theme
+        self._refresh_theme_mode_toggle_button()
         if self.query_workspace is not None:
             self.query_workspace.update_theme(theme)
-        self.config_workspace.update_theme(theme)
+        self.config_workspace.update_theme(theme, sync_follow_checkbox=sync_follow_checkbox)
 
     def apply_tooltip_preferences(self, enabled: bool) -> None:
         self._config.ui_tooltips_enabled = bool(enabled)
@@ -512,6 +661,8 @@ class MainWindow(QtWidgets.QMainWindow):
             apply_application_style(app, self._theme, tooltips_enabled=bool(enabled))
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._closed = True
+        self._disconnect_system_color_scheme_signal()
         try:
             self.config_workspace.cancel_startup_prewarm()
         except Exception:
@@ -520,7 +671,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.config_workspace.shutdown_extension_runtimes()
         except Exception:
             pass
-        if not self._recovery_mode and self.query_workspace is not None:
+        if not self._recovery_mode and not self._replaced_for_language and self.query_workspace is not None:
             try:
                 self.query_workspace.shutdown()
             except Exception:
@@ -540,4 +691,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._config.qt_query_controls_collapsed = self.query_workspace.search_controls_collapsed()
             self._config.qt_header_collapsed = self._header_collapsed
             self._save_config_safely(self._config, self._paths)
+        elif self._replaced_for_language and self.query_workspace is not None:
+            try:
+                self.query_workspace.shutdown()
+            except Exception:
+                pass
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            live = list(getattr(app, '_omniclip_live_windows', []))
+            if self in live:
+                live.remove(self)
+                setattr(app, '_omniclip_live_windows', live)
+        if self._replaced_for_language:
+            self.deleteLater()
         super().closeEvent(event)

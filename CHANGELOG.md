@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## V0.7.2 - 2026-12-15
+
+### Desktop updates
+
+**Windows 10/11 x64** · Download **Caelune-v0.7.2-WIN-EXE.zip** for the desktop app.
+
+1. **Search across libraries faster.** Compatible Markdown libraries can share the query vector within one request when their index versions are known and unchanged. On NVIDIA GPUs, Torch reranking groups passages of similar length. Keyword-only searches with both models disabled skip loading the GPU stack.
+2. **Choose when to free memory.** After your first search, the desktop app keeps models loaded by default. Choose 5, 15, 30 (recommended) or 60 idle minutes to release them automatically. Memory pressure can still release models earlier. A local summary keeps timings and counts for up to 200 requests without query or document text.
+3. **Preview ten themes in light and dark.** Follow system changes while the app is open, or use the sun/moon button to switch manually and stop following the system. Search fonts by name. Changing themes preserves the text selection and scroll position in the reader. Enter and Shift+Enter move between matches, and Esc returns focus to the text.
+
+**Measured on one RTX 3060** · With two Markdown libraries, BGE-M3 and bge-reranker-v2-m3, the first query took 25.90 s versus 29.64 s on the previous build. The next 11 averaged 9.17 s versus 11.24 s (18.4% less time). All 281 result positions matched in identity, order and content. Scores differed by less than 0.000185 points out of 100. Very close ties or cutoff decisions can vary. Set `OMNICLIP_RERANK_LENGTH_BUCKET=0` before launch to restore the previous batch order. Other hardware and libraries may differ.
+
+**Upgrade from 0.7.1** · Close the app, extract the entire ZIP to a new folder and run `Caelune-v0.7.2/Caelune.exe`. Select your existing data directory and keep the same model and runtime to reuse the index.
+
+**Other downloads** · Use the MCP ZIP for manual setup or the .mcpb bundle for compatible clients. The .sha256 file verifies the bundle. The app reads latest.json for updates.
+
+### 桌面版更新
+
+**Windows 10/11 64 位** · 桌面用户下载 **Caelune-v0.7.2-WIN-EXE.zip** 即可。
+
+1. **加快多库查询。** 同一次查询中，编码配置兼容、索引版本已知且未变化的 Markdown 库可共用查询向量。NVIDIA 显卡使用 Torch 重排时，长度相近的段落会分到同一批处理。关闭向量和重排模型后，纯关键词查询可跳过显卡推理组件的加载。
+2. **自行决定何时释放内存。** 首次查询后，桌面端默认持续驻留模型。也可设置空闲 5、15、30（推荐）或 60 分钟后自动释放。内存或显存紧张时仍可能提前释放。本地性能摘要最多保留最近 200 次请求的耗时和计数等信息，不含查询原文或文档正文。
+3. **预览 10 套主题的明暗配色。** 软件运行时可跟随系统切换明暗。点击右上角日月按钮可手动切换并停止跟随系统。字体可按名称搜索。切换主题时，阅读区保留选区和滚动位置。按 Enter 或 Shift+Enter 可跳到下一处或上一处匹配，按 Esc 回到正文。
+
+**单台 RTX 3060 实测** · 双 Markdown 库使用 BGE-M3 和 bge-reranker-v2-m3，首次查询从旧版的 29.64 秒降至 25.90 秒，随后 11 次查询平均从 11.24 秒降至 9.17 秒，耗时减少 18.4%。281 个结果位置的条目、顺序和内容均一致。百分制分数差异小于 0.000185 分，极接近的名次和阈值判断仍可能受影响。启动前设置 `OMNICLIP_RERANK_LENGTH_BUCKET=0` 可恢复原分批顺序。其他硬件和知识库的表现可能不同。
+
+**从 0.7.1 升级** · 退出旧版，将整个压缩包解压到新文件夹，运行 `Caelune-v0.7.2/Caelune.exe`。选择原数据目录并沿用相同的模型和运行时，即可复用索引。
+
+**其他下载** · 手动接入 MCP 可选 MCP ZIP，兼容客户端可用 .mcpb，.sha256 用于校验该文件。软件使用 latest.json 检查更新。
+
 ## V0.7.1 - 2026-12-13
 
 ### Desktop updates

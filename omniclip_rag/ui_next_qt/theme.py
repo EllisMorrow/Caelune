@@ -5,6 +5,36 @@ from dataclasses import dataclass
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..config import normalize_ui_theme, normalize_ui_theme_mode, resolve_ui_theme_preferences
+from .theme_palettes import (
+    AMBER_DARK_COLORS,
+    AMBER_DARK_SEMANTIC,
+    AMBER_LIGHT_COLORS,
+    AMBER_LIGHT_SEMANTIC,
+    GRAPHITE_LIGHT_COLORS,
+    GRAPHITE_LIGHT_SEMANTIC,
+    NORD_DARK_COLORS,
+    NORD_DARK_SEMANTIC,
+    OCEAN_DARK_COLORS,
+    OCEAN_DARK_SEMANTIC,
+    OCEAN_LIGHT_COLORS,
+    OCEAN_LIGHT_SEMANTIC,
+    ROSE_DARK_COLORS,
+    ROSE_DARK_SEMANTIC,
+    ROSE_LIGHT_COLORS,
+    ROSE_LIGHT_SEMANTIC,
+    SAGE_DARK_COLORS,
+    SAGE_DARK_SEMANTIC,
+    SAGE_LIGHT_COLORS,
+    SAGE_LIGHT_SEMANTIC,
+    SEPIA_DARK_COLORS,
+    SEPIA_DARK_SEMANTIC,
+    TWILIGHT_DARK_COLORS,
+    TWILIGHT_DARK_SEMANTIC,
+    TWILIGHT_LIGHT_COLORS,
+    TWILIGHT_LIGHT_SEMANTIC,
+)
+
 LIGHT_THEME_COLORS = {
     'bg': '#F5F7FA',
     'card': '#FFFFFF',
@@ -195,7 +225,7 @@ SOLARIZED_LIGHT_THEME_COLORS = {
     'secondary_active': '#E6DFCB',
     'tree_bg': '#FFFDF7',
     'tree_heading_bg': '#EEE8D5',
-    'search_current_bg': '#E8C75F',
+    'search_current_bg': '#F5DF8E',
     'query_idle_bg': '#F0EADA',
     'query_idle_fg': '#586E75',
     'query_idle_border': '#CCC5B2',
@@ -217,7 +247,7 @@ SOLARIZED_DARK_THEME_COLORS = {
     'soft_2': '#06303B',
     'ink': '#EEE8D5',
     'muted': '#93A1A1',
-    'accent': '#2AA198',
+    'accent': '#36B5AB',
     'accent_dark': '#5CC3BB',
     'accent_soft': '#0F4A4E',
     'danger': '#DC322F',
@@ -292,13 +322,45 @@ GRAPHITE_THEME_COLORS = {
     'query_done_border': '#4A7A88',
 }
 
+THEME_FAMILY_ORDER: tuple[str, ...] = (
+    'classic',
+    'sepia',
+    'nord',
+    'solarized',
+    'graphite',
+    'sage',
+    'twilight',
+    'rose',
+    'ocean',
+    'amber',
+)
+
 THEME_COLOR_MAP = {
+    'classic-light': LIGHT_THEME_COLORS,
+    'classic-dark': DARK_THEME_COLORS,
+    'sepia-light': SEPIA_THEME_COLORS,
+    'sepia-dark': SEPIA_DARK_COLORS,
+    'nord-light': NORD_THEME_COLORS,
+    'nord-dark': NORD_DARK_COLORS,
+    'solarized-light': SOLARIZED_LIGHT_THEME_COLORS,
+    'solarized-dark': SOLARIZED_DARK_THEME_COLORS,
+    'graphite-light': GRAPHITE_LIGHT_COLORS,
+    'graphite-dark': GRAPHITE_THEME_COLORS,
+    'sage-light': SAGE_LIGHT_COLORS,
+    'sage-dark': SAGE_DARK_COLORS,
+    'twilight-light': TWILIGHT_LIGHT_COLORS,
+    'twilight-dark': TWILIGHT_DARK_COLORS,
+    'rose-light': ROSE_LIGHT_COLORS,
+    'rose-dark': ROSE_DARK_COLORS,
+    'ocean-light': OCEAN_LIGHT_COLORS,
+    'ocean-dark': OCEAN_DARK_COLORS,
+    'amber-light': AMBER_LIGHT_COLORS,
+    'amber-dark': AMBER_DARK_COLORS,
+    # Legacy aliases preserved for compatibility
     'light': LIGHT_THEME_COLORS,
     'dark': DARK_THEME_COLORS,
     'sepia': SEPIA_THEME_COLORS,
     'nord': NORD_THEME_COLORS,
-    'solarized-light': SOLARIZED_LIGHT_THEME_COLORS,
-    'solarized-dark': SOLARIZED_DARK_THEME_COLORS,
     'graphite': GRAPHITE_THEME_COLORS,
 }
 
@@ -409,7 +471,25 @@ THEME_SEMANTIC_COLORS = {
         'table_alt': '#1B1F24',
         'table_hover': '#293446',
     },
+    'sepia-dark': SEPIA_DARK_SEMANTIC,
+    'nord-dark': NORD_DARK_SEMANTIC,
+    'graphite-light': GRAPHITE_LIGHT_SEMANTIC,
+    'sage-light': SAGE_LIGHT_SEMANTIC,
+    'sage-dark': SAGE_DARK_SEMANTIC,
+    'twilight-light': TWILIGHT_LIGHT_SEMANTIC,
+    'twilight-dark': TWILIGHT_DARK_SEMANTIC,
+    'rose-light': ROSE_LIGHT_SEMANTIC,
+    'rose-dark': ROSE_DARK_SEMANTIC,
+    'ocean-light': OCEAN_LIGHT_SEMANTIC,
+    'ocean-dark': OCEAN_DARK_SEMANTIC,
+    'amber-light': AMBER_LIGHT_SEMANTIC,
+    'amber-dark': AMBER_DARK_SEMANTIC,
 }
+THEME_SEMANTIC_COLORS['classic-light'] = THEME_SEMANTIC_COLORS['light']
+THEME_SEMANTIC_COLORS['classic-dark'] = THEME_SEMANTIC_COLORS['dark']
+THEME_SEMANTIC_COLORS['sepia-light'] = THEME_SEMANTIC_COLORS['sepia']
+THEME_SEMANTIC_COLORS['nord-light'] = THEME_SEMANTIC_COLORS['nord']
+THEME_SEMANTIC_COLORS['graphite-dark'] = THEME_SEMANTIC_COLORS['graphite']
 
 
 @dataclass(slots=True)
@@ -419,6 +499,9 @@ class ThemeState:
     scale_percent: int
     colors: dict[str, str]
     font_family: str = ""
+    theme_mode: str = "light"
+    follow_system: bool = False
+    effective_mode: str = "light"
 
 
 class _TooltipProxyStyle(QtWidgets.QProxyStyle):
@@ -462,22 +545,173 @@ def detect_system_theme_mode() -> str:
         return 'light'
 
 
-def build_theme(theme_code: str, scale_percent: int, font_family: str = "") -> ThemeState:
-    normalized_theme = str(theme_code or 'system').strip().lower() or 'system'
-    if normalized_theme not in {'system', *THEME_COLOR_MAP.keys()}:
-        normalized_theme = 'system'
+def resolve_theme_colors(theme_code: str, mode: str) -> dict[str, str]:
+    normalized_family = normalize_ui_theme(theme_code)
+    normalized_mode = normalize_ui_theme_mode(mode)
+    variant_key = f'{normalized_family}-{normalized_mode}'
+    colors = dict(THEME_COLOR_MAP.get(variant_key, LIGHT_THEME_COLORS))
+    colors.update(THEME_SEMANTIC_COLORS.get(variant_key, THEME_SEMANTIC_COLORS['classic-light']))
+    return colors
+
+
+def build_theme(
+    theme_code: str,
+    scale_percent: int,
+    font_family: str = "",
+    *,
+    theme_mode: str | None = None,
+    follow_system: bool | None = None,
+    system_mode_override: str | None = None,
+) -> ThemeState:
+    resolved_family, resolved_mode, resolved_follow = resolve_ui_theme_preferences(
+        theme_code,
+        theme_mode,
+        follow_system,
+    )
     scale = max(80, min(int(scale_percent or 100), 200))
-    effective_theme = detect_system_theme_mode() if normalized_theme == 'system' else normalized_theme
-    resolved_theme = detect_system_theme_mode() if normalized_theme == 'system' else normalized_theme
-    colors = dict(THEME_COLOR_MAP.get(resolved_theme, LIGHT_THEME_COLORS))
-    colors.update(THEME_SEMANTIC_COLORS.get(resolved_theme, THEME_SEMANTIC_COLORS['light']))
+    if resolved_follow:
+        effective_mode = (
+            normalize_ui_theme_mode(system_mode_override)
+            if system_mode_override in {'light', 'dark'}
+            else detect_system_theme_mode()
+        )
+    else:
+        effective_mode = resolved_mode
+    effective_theme = f'{resolved_family}-{effective_mode}'
+    colors = resolve_theme_colors(resolved_family, effective_mode)
     return ThemeState(
-        theme_code=normalized_theme,
+        theme_code=resolved_family,
         effective_theme=effective_theme,
         scale_percent=scale,
         colors=colors,
         font_family=font_family,
+        theme_mode=resolved_mode,
+        follow_system=resolved_follow,
+        effective_mode=effective_mode,
     )
+
+
+def build_theme_preview_icon(
+    theme_code: str,
+    mode: str,
+    *,
+    diameter: int = 24,
+    gap: int = 4,
+    dpr: float = 2.0,
+) -> QtGui.QIcon:
+    """Render side-by-side light & dark circular 'Aa' swatches without state tinting."""
+    active_mode = normalize_ui_theme_mode(mode)
+    width = diameter * 2 + gap
+    height = diameter
+    pixmap = QtGui.QPixmap(max(16, int(round(width * dpr))), max(16, int(round(height * dpr))))
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(dpr)
+
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+
+    font = QtGui.QFont()
+    font.setFamily('Segoe UI')
+    font.setBold(True)
+    font.setPixelSize(max(9, int(round(diameter * 0.44))))
+    painter.setFont(font)
+    metrics = QtGui.QFontMetricsF(font)
+    width_upper = metrics.horizontalAdvance('A')
+    width_lower = metrics.horizontalAdvance('a')
+    total_width = width_upper + width_lower
+    baseline_y = (diameter + metrics.capHeight()) / 2.0
+
+    for idx, swatch_mode in enumerate(('light', 'dark')):
+        colors = resolve_theme_colors(theme_code, swatch_mode)
+        offset_x = idx * (diameter + gap)
+        is_active = swatch_mode == active_mode
+        pen_width = 1.6 if is_active else 1.0
+        margin = pen_width / 2.0 + 0.25
+        rect = QtCore.QRectF(offset_x + margin, margin, diameter - margin * 2.0, diameter - margin * 2.0)
+        border_color = colors['accent'] if is_active else colors['border']
+        painter.setBrush(QtGui.QColor(colors['card']))
+        painter.setPen(QtGui.QPen(QtGui.QColor(border_color), pen_width))
+        painter.drawEllipse(rect)
+
+        start_x = offset_x + (diameter - total_width) / 2.0
+        painter.setPen(QtGui.QColor(colors['ink']))
+        painter.drawText(QtCore.QPointF(start_x, baseline_y), 'A')
+        painter.setPen(QtGui.QColor(colors['accent']))
+        painter.drawText(QtCore.QPointF(start_x + width_upper, baseline_y), 'a')
+
+    painter.end()
+
+    icon = QtGui.QIcon()
+    for icon_mode in (
+        QtGui.QIcon.Mode.Normal,
+        QtGui.QIcon.Mode.Active,
+        QtGui.QIcon.Mode.Selected,
+        QtGui.QIcon.Mode.Disabled,
+    ):
+        icon.addPixmap(pixmap, icon_mode, QtGui.QIcon.State.Off)
+        icon.addPixmap(pixmap, icon_mode, QtGui.QIcon.State.On)
+    return icon
+
+
+def build_mode_toggle_icon(
+    effective_mode: str,
+    colors: dict[str, str],
+    *,
+    size: int = 18,
+    dpr: float = 2.0,
+) -> QtGui.QIcon:
+    """Render a crisp vector sun (in dark mode) or moon (in light mode) icon."""
+    import math
+
+    pixel_size = max(16, int(round(size * dpr)))
+    pixmap = QtGui.QPixmap(pixel_size, pixel_size)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(dpr)
+
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    stroke_color = QtGui.QColor(colors['ink'])
+    pen = QtGui.QPen(stroke_color, 1.5, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+
+    center = size / 2.0
+    if normalize_ui_theme_mode(effective_mode) == 'dark':
+        # Sun icon: click to switch to light mode
+        radius = size * 0.21
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QtCore.QPointF(center, center), radius, radius)
+        inner_r = size * 0.32
+        outer_r = size * 0.42
+        for index in range(8):
+            angle = index * (math.pi / 4.0)
+            x1 = center + math.cos(angle) * inner_r
+            y1 = center + math.sin(angle) * inner_r
+            x2 = center + math.cos(angle) * outer_r
+            y2 = center + math.sin(angle) * outer_r
+            painter.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
+    else:
+        # Crescent moon icon: click to switch to dark mode
+        outer_path = QtGui.QPainterPath()
+        r = size * 0.34
+        outer_path.addEllipse(QtCore.QPointF(center, center), r, r)
+        cut_path = QtGui.QPainterPath()
+        cut_path.addEllipse(QtCore.QPointF(center + r * 0.42, center - r * 0.32), r * 0.85, r * 0.85)
+        crescent = outer_path.subtracted(cut_path)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(stroke_color)
+        painter.drawPath(crescent)
+    painter.end()
+
+    icon = QtGui.QIcon()
+    for icon_mode in (
+        QtGui.QIcon.Mode.Normal,
+        QtGui.QIcon.Mode.Active,
+        QtGui.QIcon.Mode.Selected,
+        QtGui.QIcon.Mode.Disabled,
+    ):
+        icon.addPixmap(pixmap, icon_mode, QtGui.QIcon.State.Off)
+    return icon
 
 
 def scaled(theme: ThemeState, value: int, *, minimum: int = 0) -> int:

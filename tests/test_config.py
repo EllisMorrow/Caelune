@@ -137,7 +137,7 @@ class ConfigTests(unittest.TestCase):
 
         self.assertIsNotNone(loaded)
         assert loaded is not None
-        self.assertEqual(loaded.ui_theme, 'dark')
+        self.assertEqual(loaded.ui_theme, 'classic')
         self.assertEqual(loaded.ui_scale_percent, 200)
         self.assertFalse(loaded.ui_tooltips_enabled)
 

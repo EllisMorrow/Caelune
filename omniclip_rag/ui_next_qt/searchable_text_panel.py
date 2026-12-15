@@ -166,7 +166,7 @@ class SearchableTextPanel(QtWidgets.QWidget):
         self.search_edit = QtWidgets.QLineEdit(footer)
         self.search_edit.setObjectName('InlineSearchInput')
         self.search_edit.setMinimumWidth(220)
-        self.search_edit.returnPressed.connect(self.find_text)
+        self.search_edit.installEventFilter(self)
         self.search_edit.textEdited.connect(lambda _: self._reset_search_state(reapply=False))
         footer_layout.addWidget(self.search_edit)
 
@@ -261,8 +261,32 @@ class SearchableTextPanel(QtWidgets.QWidget):
         mode = self.text_edit.LineWrapMode
         self.text_edit.setLineWrapMode(mode.NoWrap if self.text_edit.lineWrapMode() == mode.WidgetWidth else mode.WidgetWidth)
 
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if watched is self.search_edit and event.type() == QtCore.QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
+                query = self.search_edit.text().strip()
+                if not query:
+                    self.find_text()
+                    return True
+                if self._active_search == query and self._matches:
+                    if event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier:
+                        self.find_previous()
+                    else:
+                        self.find_next()
+                else:
+                    self.find_text()
+                return True
+            if key == QtCore.Qt.Key.Key_Escape:
+                self.search_edit.clearFocus()
+                self.text_edit.setFocus()
+                return True
+        return super().eventFilter(watched, event)
+
     def set_theme(self, theme: ThemeState) -> None:
         self._theme = theme
+        vbar = self.text_edit.verticalScrollBar()
+        scroll_value = vbar.value() if vbar is not None else 0
         self._apply_reading_font()
         if self._highlighter is not None:
             self._highlighter.color = theme.colors['ink']
@@ -270,7 +294,9 @@ class SearchableTextPanel(QtWidgets.QWidget):
         if self._timestamps is not None:
             self._timestamps.color = theme.colors['muted']
             self._timestamps.rehighlight()
-        self._apply_highlights()
+        self._apply_highlights(navigate=False)
+        if vbar is not None:
+            vbar.setValue(scroll_value)
 
     def set_header_visible(self, visible: bool) -> None:
         self.header_widget.setVisible(visible)

@@ -79,7 +79,12 @@ def main(argv: list[str] | None = None) -> int:
         if int(args.worker_port or 0) > 0:
             from ..query_subprocess import DEFAULT_QUERY_WORKER_IDLE_SECONDS, run_query_worker_daemon
 
-            idle_seconds = float(args.idle_timeout or 0.0) or DEFAULT_QUERY_WORKER_IDLE_SECONDS
+            raw_idle = getattr(args, 'idle_timeout', None)
+            if raw_idle is None:
+                idle_seconds: float | None = DEFAULT_QUERY_WORKER_IDLE_SECONDS
+            else:
+                parsed_idle = float(raw_idle)
+                idle_seconds = None if parsed_idle <= 0 else parsed_idle
             return run_query_worker_daemon(
                 worker_port=int(args.worker_port),
                 idle_timeout=idle_seconds,

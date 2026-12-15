@@ -1472,6 +1472,7 @@ class OmniClipService:
         fts_rows_in_scope: int,
         vector_rows_in_scope: int,
         acceleration_payload: dict[str, object],
+        resolved_device: str | None = None,
     ) -> dict[str, object]:
         runtime_meta = self._runtime_trace_metadata()
         index_meta = self._index_trace_metadata()
@@ -1518,7 +1519,7 @@ class OmniClipService:
             'vector_rows_in_scope': int(vector_rows_in_scope),
             'embedding_model_id': self.config.vector_model,
             'reranker_model_id': getattr(self.config, 'reranker_model', ''),
-            'resolved_device': planned_vector_device(self.config, self.paths),
+            'resolved_device': resolved_device if resolved_device is not None else planned_vector_device(self.config, self.paths),
             'torch_cuda_build': str(acceleration_payload.get('torch_cuda_build') or ''),
             'cuda_is_available': bool(acceleration_payload.get('cuda_available')),
             'gpu_execution_state': str(acceleration_payload.get('gpu_execution_state') or ''),
@@ -1548,6 +1549,7 @@ class OmniClipService:
         fallback_reason: str,
         stage_ms: dict[str, int],
         vector_execution: dict[str, object],
+        resolved_device: str | None = None,
     ) -> dict[str, object]:
         fts_query = _build_fts_query(query_text)
         reranker_applied = bool(getattr(reranker_outcome, 'applied', False)) if reranker_outcome is not None else False
@@ -1567,7 +1569,10 @@ class OmniClipService:
             'vector_exception_class': vector_exception_class,
             'vector_exception_message': vector_exception_message,
             'vector_requested_device': str(vector_execution.get('requested_device') or (self.config.vector_device or 'auto')),
-            'vector_resolved_device': str(vector_execution.get('resolved_device') or planned_vector_device(self.config, self.paths)),
+            'vector_resolved_device': str(
+                vector_execution.get('resolved_device')
+                or (resolved_device if resolved_device is not None else planned_vector_device(self.config, self.paths))
+            ),
             'vector_model_device': str(vector_execution.get('model_device') or ''),
             'vector_actual_device': str(vector_execution.get('actual_device') or ''),
             'vector_cuda_peak_mem_before': int(vector_execution.get('cuda_peak_mem_before') or 0),
@@ -1718,6 +1723,8 @@ class OmniClipService:
 
         family_hits: dict[str, list[SearchHit]] = {}
         markdown_hits: list[SearchHit] = []
+        storage_candidates: list[dict[str, object]] = []
+        vector_candidates: dict[str, float] = {}
         runtime_warnings: list[str] = []
         page_block_patterns = _compile_page_blocklist_patterns(getattr(self.config, 'page_blocklist_rules', ''))
         trace_storage_candidates = 0
@@ -1912,6 +1919,11 @@ class OmniClipService:
             release_idle = getattr(self.vector_index, 'release_idle_encoder_if_needed', None)
             if rerank_limit > 1 and callable(release_idle):
                 release_idle()
+                last_execution_fn = getattr(self.vector_index, 'last_execution_report', None)
+                if callable(last_execution_fn):
+                    refreshed_exec = dict(last_execution_fn() or {})
+                    if refreshed_exec.get('encoder_release_reason'):
+                        vector_execution['encoder_release_reason'] = refreshed_exec['encoder_release_reason']
             with progress_scope(lambda data: _emit_query_progress(on_progress, 'rerank', percent=68, **data)):
                 reranked_hits, rerank_outcome = self.reranker.rerank(query_text, eligible_hits, rerank_limit)
         else:
@@ -1956,8 +1968,14 @@ class OmniClipService:
         insights.elapsed_ms = max(int((time.perf_counter() - started_at) * 1000), 0)
         insights.runtime_warnings = tuple(dict.fromkeys(runtime_warnings))
         insights.reranker = rerank_outcome
+        resolved_device = (
+            planned_vector_device(self.config, self.paths)
+            if (vector_query_planned or reranker_enabled)
+            else str(getattr(self.config, 'vector_device', 'cpu') or 'cpu')
+        )
+        post_diag_started_at = time.perf_counter()
         insights.recommendation = self._query_runtime_advisor.record_and_recommend(
-            resolved_device=planned_vector_device(self.config, self.paths),
+            resolved_device=resolved_device,
             query_limit=limit,
             elapsed_ms=insights.elapsed_ms,
             selected_hits=len(finalized_hits),
@@ -1992,6 +2010,7 @@ class OmniClipService:
             fts_rows_in_scope=fts_rows_in_scope,
             vector_rows_in_scope=vector_rows_in_scope,
             acceleration_payload=acceleration_payload,
+            resolved_device=resolved_device,
         )
         insights.query_stage = self._build_query_stage_payload(
             query_text=query_text,
@@ -2011,13 +2030,84 @@ class OmniClipService:
             fallback_reason=fallback_reason,
             stage_ms=stage_ms,
             vector_execution=vector_execution,
+            resolved_device=resolved_device,
         )
         if reported_extension_issues:
             insights.query_stage['extension_issues'] = reported_extension_issues
+        try:
+            from .vector_index import semantic_query_vector_cache_stats
+            insights.query_stage['query_vector_cache'] = semantic_query_vector_cache_stats()
+        except Exception:
+            pass
+        insights.query_stage['query_model_idle_minutes'] = int(getattr(self.config, 'query_model_idle_minutes', 0) or 0)
+        lexical_metrics = getattr(self.store, 'last_search_metrics', None)
+        if isinstance(lexical_metrics, dict):
+            stage_ms['fts'] = int(lexical_metrics.get('fts_ms', 0) or 0)
+            stage_ms['like'] = int(lexical_metrics.get('like_ms', 0) or 0)
+        insights.query_stage['candidate_funnel'] = {
+            'fts': int((lexical_metrics or {}).get('fts_candidates', 0) or 0),
+            'like': int((lexical_metrics or {}).get('like_candidates', 0) or 0),
+            'fused': len(fused_hits),
+            'after_threshold': len(filtered_hits),
+            'threshold_dropped': postfilter_drop_count,
+            'hydrated': int(getattr(insights, 'hydrated_candidates', 0) or 0),
+            'final_returned': len(finalized_hits),
+            'rerank_applied': bool(rerank_outcome.applied if rerank_outcome else False),
+        }
+        if os.environ.get('OMNICLIP_EVAL_CANDIDATE_HASHES') == '1':
+            def _hash_ids(ids) -> str:
+                return hashlib.sha256('\n'.join(str(x) for x in ids).encode('utf-8')).hexdigest()[:16]
+
+            vec_ids = sorted(vector_candidates.keys()) if isinstance(vector_candidates, dict) else []
+            insights.query_stage['candidate_hashes'] = {
+                'fts_ids_hash': str((lexical_metrics or {}).get('fts_ids_hash') or _hash_ids(())),
+                'like_ids_hash': str((lexical_metrics or {}).get('like_ids_hash') or _hash_ids(())),
+                'vector_ids_hash': _hash_ids(vec_ids),
+                'fused_ids_hash': _hash_ids(sorted(h.chunk_id for h in fused_hits)),
+                'rerank_input_order_hash': _hash_ids(h.chunk_id for h in eligible_hits[:rerank_limit]),
+                'final_order_hash': _hash_ids(h.chunk_id for h in finalized_hits),
+            }
+        if isinstance(vector_execution, dict):
+            insights.query_stage['vector_encode_ms'] = float(vector_execution.get('encode_ms', 0.0) or 0.0)
+            insights.query_stage['vector_model_load_ms'] = float(vector_execution.get('model_load_ms', 0.0) or 0.0)
+            insights.query_stage['vector_infer_ms'] = float(vector_execution.get('infer_ms', 0.0) or 0.0)
+            insights.query_stage['vector_model_cache_hit'] = bool(vector_execution.get('model_cache_hit', False))
+            insights.query_stage['vector_actual_device'] = str(vector_execution.get('actual_device') or vector_execution.get('resolved_device') or '')
+            insights.query_stage['lancedb_search_ms'] = float(vector_execution.get('lancedb_search_ms', 0.0) or 0.0)
+            insights.query_stage['query_vector_reused'] = bool(vector_execution.get('query_vector_reused', False))
+            if vector_execution.get('encoder_release_reason'):
+                insights.query_stage['encoder_release_reason'] = str(vector_execution.get('encoder_release_reason'))
+        if rerank_outcome is not None:
+            insights.query_stage['rerank_enabled'] = bool(getattr(rerank_outcome, 'enabled', False))
+            insights.query_stage['rerank_applied'] = bool(getattr(rerank_outcome, 'applied', False))
+            insights.query_stage['rerank_actual_device'] = str(getattr(rerank_outcome, 'actual_device', '') or getattr(rerank_outcome, 'resolved_device', '') or '')
+            insights.query_stage['rerank_skipped_reason'] = str(getattr(rerank_outcome, 'skipped_reason', '') or '')
+            insights.query_stage['rerank_fallback_reason'] = str(getattr(rerank_outcome, 'fallback_reason', '') or '')
+            insights.query_stage['rerank_degraded_to_cpu'] = bool(getattr(rerank_outcome, 'degraded_to_cpu', False))
+            insights.query_stage['rerank_oom_recovered'] = bool(getattr(rerank_outcome, 'oom_recovered', False))
+            insights.query_stage['rerank_error_class'] = str(getattr(rerank_outcome, 'error_class', '') or '')
+        rerank_timing = getattr(self.reranker, 'last_timing_report', None)
+        if isinstance(rerank_timing, dict) and rerank_outcome is not None and rerank_outcome.applied:
+            insights.query_stage['rerank_model_load_ms'] = float(rerank_timing.get('model_load_ms', 0.0) or 0.0)
+            insights.query_stage['rerank_infer_ms'] = float(rerank_timing.get('infer_ms', 0.0) or 0.0)
+            insights.query_stage['rerank_model_cache_hit'] = bool(rerank_timing.get('model_cache_hit', False))
+            insights.query_stage['rerank_batch_size'] = int(rerank_timing.get('batch_size', getattr(rerank_outcome, 'batch_size', 0)) or 0)
         insights.runtime_requirements = self._build_query_runtime_requirements(
             vector_execution=vector_execution,
             reranker_outcome=rerank_outcome,
         )
+        stage_ms['post_diagnostics'] = max(int((time.perf_counter() - post_diag_started_at) * 1000), 0)
+        context_started_at = time.perf_counter()
+        context_pack = self.compose_context_pack_text(query_text, finalized_hits, export_mode=getattr(self.config, 'context_export_mode', 'standard'), language=getattr(self.config, 'ui_language', 'zh-CN'))
+        stage_ms['context'] = max(int((time.perf_counter() - context_started_at) * 1000), 0)
+        total_ms = max(int((time.perf_counter() - started_at) * 1000), 0)
+        accounted_top_ms = sum(
+            int(stage_ms.get(key, 0) or 0)
+            for key in ('lexical', 'vector', 'fusion', 'rerank', 'finalize', 'post_diagnostics', 'context')
+        )
+        insights.query_stage['stage_ms'] = dict(stage_ms)
+        insights.query_stage['total_ms'] = total_ms
+        insights.query_stage['unaccounted_ms'] = max(total_ms - accounted_top_ms, 0)
         insights.trace_lines = (
             self._trace_json_line('QUERY_PLAN', insights.query_plan),
             self._trace_json_line('QUERY_FINGERPRINT', insights.query_fingerprint),
@@ -2027,7 +2117,6 @@ class OmniClipService:
             for line in insights.trace_lines:
                 LOGGER.info('%s', line)
         _emit_query_progress(on_progress, 'context', percent=96, hits=len(finalized_hits), limit=limit)
-        context_pack = self.compose_context_pack_text(query_text, finalized_hits, export_mode=getattr(self.config, 'context_export_mode', 'standard'), language=getattr(self.config, 'ui_language', 'zh-CN'))
         if copy_result:
             _emit_query_progress(on_progress, 'copy', percent=98, hits=len(finalized_hits), limit=limit)
             copy_text(context_pack)

@@ -199,6 +199,10 @@ class _IsolatedQueryWorker(QtCore.QObject):
         normalized_mode = str(request.get('query_mode') or 'hybrid').strip().lower()
         if use_resident and normalized_mode == 'hybrid':
             manager = self._worker_manager or get_resident_query_worker_manager()
+            cfg_payload = request.get('config') if isinstance(request.get('config'), dict) else {}
+            idle_minutes = int(cfg_payload.get('query_model_idle_minutes', 0) or 0)
+            if hasattr(manager, 'set_idle_timeout'):
+                manager.set_idle_timeout(None if idle_minutes <= 0 else float(idle_minutes) * 60.0)
             self._using_resident = True
             try:
                 return manager.run_query(

@@ -150,6 +150,11 @@ def semantic_query_session():
         _QUERY_SEMANTIC_STATE.vector_failure_reason = ''
         _QUERY_SEMANTIC_STATE.reranker_failure_reason = ''
         _QUERY_SEMANTIC_STATE.reranker_failure_message = ''
+        _QUERY_SEMANTIC_STATE.query_vectors = {}
+        _QUERY_SEMANTIC_STATE.query_vector_stats = {'hits': 0, 'misses': 0}
+        _QUERY_SEMANTIC_STATE.index_versions = {}
+        _QUERY_SEMANTIC_STATE.index_versions_snapshotted = False
+        _QUERY_SEMANTIC_STATE.rerank_pair_scores = {}
     _QUERY_SEMANTIC_STATE.depth = depth + 1
     try:
         yield
@@ -161,6 +166,142 @@ def semantic_query_session():
             _QUERY_SEMANTIC_STATE.vector_failure_reason = ''
             _QUERY_SEMANTIC_STATE.reranker_failure_reason = ''
             _QUERY_SEMANTIC_STATE.reranker_failure_message = ''
+            _QUERY_SEMANTIC_STATE.query_vectors = {}
+            _QUERY_SEMANTIC_STATE.query_vector_stats = {'hits': 0, 'misses': 0}
+            _QUERY_SEMANTIC_STATE.index_versions = {}
+            _QUERY_SEMANTIC_STATE.index_versions_snapshotted = False
+            _QUERY_SEMANTIC_STATE.rerank_pair_scores = {}
+
+
+def get_session_rerank_score(compat_key: tuple[object, ...], pair_key: tuple[str, str]) -> float | None:
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0):
+        return None
+    buckets = getattr(_QUERY_SEMANTIC_STATE, 'rerank_pair_scores', None)
+    if not isinstance(buckets, dict):
+        return None
+    bucket = buckets.get(compat_key)
+    if not isinstance(bucket, dict):
+        return None
+    val = bucket.get(pair_key)
+    return float(val) if val is not None else None
+
+
+def set_session_rerank_scores(compat_key: tuple[object, ...], entries: dict[tuple[str, str], float]) -> None:
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0) or not entries:
+        return
+    buckets = getattr(_QUERY_SEMANTIC_STATE, 'rerank_pair_scores', None)
+    if not isinstance(buckets, dict):
+        return
+    bucket = buckets.setdefault(compat_key, {})
+    for k, v in entries.items():
+        bucket[k] = float(v)
+
+
+_MISSING_INDEX_VERSION = object()
+
+
+def lancedb_table_version_token(table_dir: Path, table: object | None = None) -> tuple[object, ...] | None:
+    """Return a lightweight version token for a LanceDB table without scanning vault contents."""
+    try:
+        versions_dir = Path(table_dir) / '_versions'
+        if versions_dir.exists() and versions_dir.is_dir():
+            manifests = sorted(p.name for p in versions_dir.iterdir() if p.is_file())
+            if manifests:
+                return (('manifests', len(manifests), manifests[-1]),)
+    except OSError:
+        pass
+    if table is not None:
+        try:
+            raw_version = getattr(table, 'version', None)
+            if callable(raw_version):
+                raw_version = raw_version()
+            if raw_version is not None:
+                return (('version', int(raw_version)),)
+        except Exception:
+            pass
+    return None
+
+
+def snapshot_session_index_versions(table_dirs: Iterable[Path]) -> None:
+    """Pre-record baseline index versions for all vaults participating in the current query session."""
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0):
+        return
+    versions = getattr(_QUERY_SEMANTIC_STATE, 'index_versions', None)
+    if not isinstance(versions, dict):
+        return
+    _QUERY_SEMANTIC_STATE.index_versions_snapshotted = True
+    for table_dir in table_dirs:
+        key = str(table_dir)
+        if key not in versions:
+            token = lancedb_table_version_token(table_dir)
+            versions[key] = token if token is not None else _MISSING_INDEX_VERSION
+
+
+def check_session_index_unchanged(table_key: str, current_version: tuple[object, ...] | None) -> bool:
+    """Verify per-vault index version has not changed during this query session.
+
+    Explicitly distinguishes:
+    - unknown current version -> False (do not reuse)
+    - unknown baseline version (when pre-snapshotted) -> False (do not reuse)
+    - changed version -> False (do not reuse)
+    - known baseline == known current version -> True (safe to reuse)
+    """
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0) or not table_key or current_version is None:
+        return False
+    versions = getattr(_QUERY_SEMANTIC_STATE, 'index_versions', None)
+    if not isinstance(versions, dict):
+        return False
+    snapshotted = bool(getattr(_QUERY_SEMANTIC_STATE, 'index_versions_snapshotted', False))
+    baseline = versions.get(table_key, _MISSING_INDEX_VERSION)
+    if baseline is _MISSING_INDEX_VERSION:
+        if snapshotted:
+            return False
+        versions[table_key] = current_version
+        return True
+    if baseline == current_version:
+        return True
+    versions[table_key] = current_version
+    return False
+
+
+def get_session_query_vector(cache_key: tuple[object, ...]) -> tuple[list[float], dict[str, object]] | None:
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0):
+        return None
+    cache = getattr(_QUERY_SEMANTIC_STATE, 'query_vectors', None)
+    if not isinstance(cache, dict):
+        return None
+    cached = cache.get(cache_key)
+    if cached is not None:
+        stats = getattr(_QUERY_SEMANTIC_STATE, 'query_vector_stats', None)
+        if isinstance(stats, dict):
+            stats['hits'] = int(stats.get('hits', 0)) + 1
+        vec, report = cached
+        return list(vec), dict(report)
+    return None
+
+
+def set_session_query_vector(
+    cache_key: tuple[object, ...],
+    vector: list[float],
+    execution_report: dict[str, object] | None = None,
+) -> None:
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0) or not vector:
+        return
+    cache = getattr(_QUERY_SEMANTIC_STATE, 'query_vectors', None)
+    if isinstance(cache, dict):
+        cache[cache_key] = (list(vector), dict(execution_report or {}))
+    stats = getattr(_QUERY_SEMANTIC_STATE, 'query_vector_stats', None)
+    if isinstance(stats, dict):
+        stats['misses'] = int(stats.get('misses', 0)) + 1
+
+
+def semantic_query_vector_cache_stats() -> dict[str, int]:
+    if not getattr(_QUERY_SEMANTIC_STATE, 'depth', 0):
+        return {'hits': 0, 'misses': 0}
+    stats = getattr(_QUERY_SEMANTIC_STATE, 'query_vector_stats', None)
+    if isinstance(stats, dict):
+        return {'hits': int(stats.get('hits', 0)), 'misses': int(stats.get('misses', 0))}
+    return {'hits': 0, 'misses': 0}
 
 
 def semantic_query_cuda_memory_failed() -> bool:
@@ -1399,16 +1540,86 @@ class LanceDbVectorIndex:
             return set()
         return found
 
+    def _index_version_token(self) -> tuple[object, ...] | None:
+        table_obj = None
+        try:
+            table_obj = self._table()
+        except Exception:
+            table_obj = None
+        return lancedb_table_version_token(self._table_storage_path(), table=table_obj)
+
+    def _query_vector_cache_key(self, query_text: str) -> tuple[object, ...]:
+        return (
+            query_text,
+            str(getattr(self.config, 'vector_model', '') or ''),
+            str(get_local_model_dir(self.config, self.paths)),
+            str(getattr(self.config, 'vector_runtime', '') or ''),
+            str(self._embedding_device() or ''),
+            bool(getattr(self.config, 'vector_local_files_only', False)),
+            int(self._vector_dimension or 0),
+        )
+
     def search(self, query_text: str, limit: int, *, source_paths: set[str] | None = None) -> list[_VectorCandidate]:
         if (source_paths is not None and not source_paths) or not query_text.strip() or not self._table_exists():
             return []
-        raw_vector = self._encode([query_text])[0]
-        vector = self._coerce_vector(raw_vector)
-        query = self._table().search(vector)
-        if source_paths is not None:
-            quoted = ", ".join(f"'{self._escape(path)}'" for path in sorted(source_paths))
-            query = query.where(f"source_path IN ({quoted})", prefilter=True)
-        rows = query.limit(limit).to_list()
+        table_key = str(self._table_storage_path())
+        index_unchanged = check_session_index_unchanged(table_key, self._index_version_token())
+        cache_key = self._query_vector_cache_key(query_text)
+        cached = get_session_query_vector(cache_key) if index_unchanged else None
+        vector: list[float] | None = None
+        reused = False
+        encode_ms = 0.0
+        if cached is not None:
+            cached_vec, cached_report = cached
+            if not self._vector_dimension or len(cached_vec) == int(self._vector_dimension):
+                vector = cached_vec
+                reused = True
+                restored_report = dict(cached_report)
+                restored_report['query_vector_reused'] = True
+                restored_report['encode_ms'] = 0.0
+                restored_report['model_load_ms'] = 0.0
+                restored_report['infer_ms'] = 0.0
+                restored_report['model_cache_hit'] = True
+                restored_report.pop('encoder_release_reason', None)
+                restored_report.pop('encoder_release_gpu_free_mb', None)
+                restored_report.pop('encoder_release_ram_avail_mb', None)
+                self._last_execution_report = restored_report
+        if vector is None:
+            encode_started = time.perf_counter()
+            raw_vector = self._encode([query_text])[0]
+            encode_ms = round((time.perf_counter() - encode_started) * 1000.0, 2)
+            vector = self._coerce_vector(raw_vector)
+            self._last_execution_report = {
+                **dict(self._last_execution_report),
+                'query_vector_reused': False,
+                'encode_ms': encode_ms,
+            }
+            if index_unchanged:
+                set_session_query_vector(cache_key, vector, self._last_execution_report)
+
+        def _build_query():
+            q = self._table().search(vector)
+            if source_paths is not None:
+                quoted = ", ".join(f"'{self._escape(path)}'" for path in sorted(source_paths))
+                q = q.where(f"source_path IN ({quoted})", prefilter=True)
+            return q
+
+        search_started = time.perf_counter()
+        query = _build_query()
+        if hasattr(query, 'select'):
+            try:
+                rows = query.select(['chunk_id', '_distance']).limit(limit).to_list()
+            except (TypeError, ValueError, KeyError, AttributeError, RuntimeError):
+                rows = _build_query().limit(limit).to_list()
+        else:
+            rows = query.limit(limit).to_list()
+        lancedb_search_ms = round((time.perf_counter() - search_started) * 1000.0, 2)
+        self._last_execution_report = {
+            **dict(self._last_execution_report),
+            'query_vector_reused': reused,
+            'encode_ms': encode_ms,
+            'lancedb_search_ms': lancedb_search_ms,
+        }
         return [
             _VectorCandidate(chunk_id=row["chunk_id"], score=_distance_to_score(row.get("_distance", 1.0)))
             for row in rows
@@ -1663,11 +1874,16 @@ class LanceDbVectorIndex:
         }
         started_at = time.perf_counter()
         try:
+            load_started_at = time.perf_counter()
+            self._last_embedder_cache_hit = self._embedder is not None
             embedder = self._load_embedder()
+            report['model_load_ms'] = round((time.perf_counter() - load_started_at) * 1000.0, 2)
+            report['model_cache_hit'] = bool(getattr(self, '_last_embedder_cache_hit', False))
             report['model_device'] = str(getattr(embedder, 'device', '') or '')
             report['actual_device'] = str(getattr(embedder, 'device', '') or resolved_device)
             if self.config.fixed_gpu and not report['actual_device'].startswith(resolved_device):
                 raise RuntimeError('The loaded embedding model does not use the selected GPU.')
+            infer_started_at = time.perf_counter()
             if resolved_device == 'cuda':
                 with _runtime_import_environment(component_id='semantic-core'):
                     import torch
@@ -1695,6 +1911,7 @@ class LanceDbVectorIndex:
                     show_progress_bar=False,
                     normalize_embeddings=True,
                 )
+            report['infer_ms'] = round((time.perf_counter() - infer_started_at) * 1000.0, 2)
             report['elapsed_ms'] = max(int((time.perf_counter() - started_at) * 1000), 0)
             if self.config.vector_runtime == 'onnx':
                 report['actual_device'] = str(getattr(embedder, 'device', resolved_device))
@@ -1728,6 +1945,19 @@ class LanceDbVectorIndex:
             gpu = _cuda_free()
         if not any(x is not None and x < 4 * 1024**3 for x in (available, gpu)):
             return
+        release_reason = 'gpu_memory_pressure' if (gpu is not None and gpu < 4 * 1024**3) else 'memory_pressure'
+        LOGGER.info(
+            'Releasing idle vector encoder due to %s (gpu_free_mb=%s, ram_avail_mb=%s).',
+            release_reason,
+            round(gpu / (1024**2), 1) if gpu is not None else None,
+            round(available / (1024**2), 1) if available is not None else None,
+        )
+        self._last_execution_report = {
+            **dict(self._last_execution_report),
+            'encoder_release_reason': release_reason,
+            'encoder_release_gpu_free_mb': round(gpu / (1024**2), 1) if gpu is not None else None,
+            'encoder_release_ram_avail_mb': round(available / (1024**2), 1) if available is not None else None,
+        }
         for key in list(_EMBEDDER_CACHE):
             if _EMBEDDER_CACHE.get(key) is self._embedder:
                 _EMBEDDER_CACHE.pop(key, None)
@@ -1760,7 +1990,9 @@ class LanceDbVectorIndex:
         cache_key = (str(local_model_dir), runtime_name + (':fixed' if self.config.fixed_gpu else ''), resolved_device)
         cached = _EMBEDDER_CACHE.get(cache_key)
         if cached is not None:
+            self._last_embedder_cache_hit = True
             return cached
+        self._last_embedder_cache_hit = False
         if is_canary_vector_model(self.config.vector_model):
             embedder = _TorchCanaryEmbedder(device=resolved_device)
             _EMBEDDER_CACHE[cache_key] = embedder

@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import os
 import sys
 import time
 import weakref
@@ -28,6 +29,7 @@ from .vector_index import (
     build_repo_download_guidance_context,
     detect_acceleration,
     download_hf_repo_snapshot,
+    get_session_rerank_score,
     hf_repo_cache_dir,
     mark_semantic_query_cuda_memory_failure,
     mark_semantic_query_reranker_failure,
@@ -35,7 +37,23 @@ from .vector_index import (
     runtime_transformers_compatibility_issue,
     semantic_query_reranker_failure_message,
     semantic_query_reranker_failure_reason,
+    semantic_query_session_active,
+    set_session_rerank_scores,
 )
+
+RERANK_LENGTH_BUCKET_ENV = 'OMNICLIP_RERANK_LENGTH_BUCKET'
+RERANK_EXACT_DEDUP_ENV = 'OMNICLIP_RERANK_EXACT_DEDUP'
+
+
+def rerank_length_bucket_enabled() -> bool:
+    raw = os.environ.get(RERANK_LENGTH_BUCKET_ENV)
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {'0', 'false', 'off', 'no'}
+
+
+def rerank_exact_dedup_enabled() -> bool:
+    return str(os.environ.get(RERANK_EXACT_DEDUP_ENV, '0') or '0').strip() == '1'
 
 GIB = 1024**3
 MIB = 1024**2
@@ -349,6 +367,7 @@ class CrossEncoderReranker:
         }
 
     def rerank(self, query_text: str, hits: list[SearchHit], candidate_limit: int) -> tuple[list[SearchHit], RerankOutcome]:
+        self.last_timing_report = {}
         limit = max(min(int(candidate_limit or 0), len(hits)), 0)
         requested_device = (self.config.vector_device or 'auto').strip().lower() or 'auto'
         try:
@@ -547,24 +566,37 @@ class CrossEncoderReranker:
         )
         return rescored + suffix, outcome
 
-    def _predict(self, pairs: list[tuple[str, str]], device: str, batch_size: int) -> tuple[list[float], str, int, int, int, str]:
-        model = self._load_model(device)
-        model_device = _resolve_model_device(model, device)
-        if self.config.fixed_gpu and not model_device.startswith(device):
-            raise RuntimeError('The loaded reranker does not use the selected GPU.')
-        score_space = _resolve_model_score_space(model)
+    def _rerank_dedup_compat_key(self, *, device_str: str, score_space: str) -> tuple[object, ...]:
+        is_onnx = _onnx_rank(self.config)
+        return (
+            str(getattr(self.config, 'reranker_model', '') or ''),
+            str(get_local_reranker_dir(self.config, self.paths)),
+            'onnx' if is_onnx else 'torch',
+            str(device_str or ''),
+            str(getattr(self.config, 'onnx_reranker_precision', '') or '') if is_onnx else 'torch-default',
+            int(getattr(self.config, 'reranker_max_chars', 1200) or 1200),
+            str(score_space or ''),
+        )
+
+    def _run_model_predict(
+        self,
+        model,
+        pairs: list[tuple[str, str]],
+        device_str: str,
+        batch_size: int,
+    ) -> tuple[list[float], int, int, int]:
         cuda_before = 0
         cuda_after = 0
         cuda_delta = 0
-        if str(model_device or device).startswith('cuda'):
+        if device_str.startswith('cuda'):
             try:
                 with _runtime_import_environment(component_id='semantic-core'):
                     import torch
-                _torch_cuda_reset_peak_memory(torch, str(model_device or device))
-                cuda_before = _torch_cuda_peak_memory(torch, str(model_device or device))
+                _torch_cuda_reset_peak_memory(torch, device_str)
+                cuda_before = _torch_cuda_peak_memory(torch, device_str)
                 raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
-                _torch_cuda_synchronize(torch, str(model_device or device))
-                cuda_after = _torch_cuda_peak_memory(torch, str(model_device or device))
+                _torch_cuda_synchronize(torch, device_str)
+                cuda_after = _torch_cuda_peak_memory(torch, device_str)
                 cuda_delta = max(int(cuda_after) - int(cuda_before), 0)
             except Exception as exc:
                 if _is_oom_error(exc) or isinstance(exc, MemoryError):
@@ -572,14 +604,130 @@ class CrossEncoderReranker:
                 raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
         else:
             raw_scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
+        return [float(value) for value in raw_scores], cuda_before, cuda_after, cuda_delta
+
+    def _predict(self, pairs: list[tuple[str, str]], device: str, batch_size: int) -> tuple[list[float], str, int, int, int, str]:
+        load_started = time.perf_counter()
+        model = self._load_model(device)
+        load_ms = round((time.perf_counter() - load_started) * 1000.0, 2)
         model_device = _resolve_model_device(model, device)
-        return [float(value) for value in raw_scores], str(model_device or device), cuda_before, cuda_after, cuda_delta, score_space
+        if self.config.fixed_gpu and not model_device.startswith(device):
+            raise RuntimeError('The loaded reranker does not use the selected GPU.')
+        score_space = _resolve_model_score_space(model)
+        effective_device_str = str(model_device or device)
+
+        use_dedup = rerank_exact_dedup_enabled()
+        use_length_bucket = (
+            rerank_length_bucket_enabled()
+            and effective_device_str.startswith('cuda')
+            and not _onnx_rank(self.config)
+        )
+
+        # Fast-path when both optimizations are off: identical to original execution path.
+        if not use_dedup and not use_length_bucket:
+            infer_started = time.perf_counter()
+            scores, cuda_before, cuda_after, cuda_delta = self._run_model_predict(
+                model, pairs, effective_device_str, batch_size
+            )
+            infer_ms = round((time.perf_counter() - infer_started) * 1000.0, 2)
+            self.last_timing_report = {
+                'model_load_ms': load_ms,
+                'infer_ms': infer_ms,
+                'model_cache_hit': bool(getattr(self, '_last_model_cache_hit', False)),
+                'batch_size': int(batch_size),
+                'length_bucket_applied': False,
+                'dedup_reused_pairs': 0,
+            }
+            model_device = _resolve_model_device(model, device)
+            return scores, str(model_device or device), cuda_before, cuda_after, cuda_delta, score_space
+
+        compat_key = self._rerank_dedup_compat_key(device_str=effective_device_str, score_space=score_space)
+        session_active = semantic_query_session_active()
+        dedup_reused = 0
+        cached_map: dict[tuple[str, str], float] = {}
+        pairs_to_run: list[tuple[str, str]] = []
+
+        if use_dedup:
+            seen_to_run: set[tuple[str, str]] = set()
+            for p in pairs:
+                pkey = (p[0], p[1])
+                if pkey in cached_map:
+                    dedup_reused += 1
+                    continue
+                if session_active:
+                    hit_val = get_session_rerank_score(compat_key, pkey)
+                    if hit_val is not None:
+                        cached_map[pkey] = hit_val
+                        dedup_reused += 1
+                        continue
+                if pkey in seen_to_run:
+                    dedup_reused += 1
+                    continue
+                seen_to_run.add(pkey)
+                pairs_to_run.append(p)
+        else:
+            pairs_to_run = list(pairs)
+
+        cuda_before = 0
+        cuda_after = 0
+        cuda_delta = 0
+        bucket_applied = False
+        infer_started = time.perf_counter()
+
+        if pairs_to_run:
+            if use_length_bucket and len(pairs_to_run) > batch_size:
+                order = sorted(range(len(pairs_to_run)), key=lambda i: len(pairs_to_run[i][0]) + len(pairs_to_run[i][1]))
+                sorted_pairs = [pairs_to_run[i] for i in order]
+                sorted_scores, cuda_before, cuda_after, cuda_delta = self._run_model_predict(
+                    model, sorted_pairs, effective_device_str, batch_size
+                )
+                if len(sorted_scores) != len(pairs_to_run):
+                    raise RuntimeError('Reranker returned mismatched score count.')
+                computed_scores = [0.0] * len(pairs_to_run)
+                for pos, orig_idx in enumerate(order):
+                    computed_scores[orig_idx] = sorted_scores[pos]
+                bucket_applied = True
+            else:
+                computed_scores, cuda_before, cuda_after, cuda_delta = self._run_model_predict(
+                    model, pairs_to_run, effective_device_str, batch_size
+                )
+                if len(computed_scores) != len(pairs_to_run):
+                    raise RuntimeError('Reranker returned mismatched score count.')
+
+            if use_dedup:
+                newly_scored = {
+                    (p[0], p[1]): float(sc)
+                    for p, sc in zip(pairs_to_run, computed_scores, strict=True)
+                }
+                cached_map.update(newly_scored)
+                if session_active:
+                    set_session_rerank_scores(compat_key, newly_scored)
+                final_scores = [cached_map[(p[0], p[1])] for p in pairs]
+            else:
+                final_scores = computed_scores
+        else:
+            # 100% session cache hit: verify live model device/space without reusing historical state
+            final_scores = [cached_map[(p[0], p[1])] for p in pairs]
+
+        infer_ms = round((time.perf_counter() - infer_started) * 1000.0, 2)
+        self.last_timing_report = {
+            'model_load_ms': load_ms,
+            'infer_ms': infer_ms,
+            'model_cache_hit': bool(getattr(self, '_last_model_cache_hit', False)),
+            'batch_size': int(batch_size),
+            'length_bucket_applied': bucket_applied,
+            'dedup_reused_pairs': dedup_reused,
+        }
+        model_device = _resolve_model_device(model, device)
+        return final_scores, str(model_device or device), cuda_before, cuda_after, cuda_delta, score_space
 
     def _load_model(self, device: str):
         local_dir = get_local_reranker_dir(self.config, self.paths)
         cached = self._get_cached_model(local_dir, device)
         if cached is not None:
+            self._last_model_cache_hit = True
             return cached
+        self._last_model_cache_hit = False
         model = self._loader(local_dir, device)
         self._models[device] = model
         if self._uses_default_loader:
@@ -671,6 +819,7 @@ class CanaryTorchReranker:
         }
 
     def rerank(self, query_text: str, hits: list[SearchHit], candidate_limit: int) -> tuple[list[SearchHit], RerankOutcome]:
+        self.last_timing_report = {}
         limit = max(min(int(candidate_limit or 0), len(hits)), 0)
         requested_device = (self.config.vector_device or 'auto').strip().lower() or 'auto'
         resolved_device = resolve_vector_device(requested_device)
