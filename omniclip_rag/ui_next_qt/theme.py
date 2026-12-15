@@ -873,12 +873,23 @@ def build_stylesheet(theme: ThemeState) -> str:
         border-color: {colors['border']};
         color: {colors['disabled_fg']};
     }}
+    QPushButton:checked, QToolButton:checked {{
+        background: {colors['accent_soft']};
+        color: {colors['accent_dark']};
+        border-color: {colors['accent']};
+        font-weight: 600;
+    }}
     QPushButton[variant='secondary'], QToolButton[variant='secondary'] {{
         background: {colors['soft_2']};
+        border-color: {colors['border']};
     }}
     QPushButton[variant='ghost'], QToolButton[variant='ghost'] {{
         background: transparent;
         border-color: transparent;
+    }}
+    QPushButton[variant='ghost']:hover, QToolButton[variant='ghost']:hover {{
+        background: {colors['hover']};
+        border-color: {colors['border']};
     }}
     QPushButton[variant='primary'] {{
         background: {colors['accent']};
@@ -949,7 +960,7 @@ def build_stylesheet(theme: ThemeState) -> str:
         selection-color: {colors['ink']};
     }}
     QPlainTextEdit#SearchableTextBody, QTextEdit#SearchableTextBody {{
-        padding: {scaled(theme, 10, minimum=8)}px;
+        padding: {scaled(theme, 14, minimum=10)}px {scaled(theme, 16, minimum=12)}px;
     }}
     QScrollArea {{
         background: transparent;
@@ -971,8 +982,8 @@ def build_stylesheet(theme: ThemeState) -> str:
     QGroupBox {{
         border: 1px solid {colors['border']};
         border-radius: {radius}px;
-        margin-top: {scaled(theme, 10, minimum=8)}px;
-        padding-top: {scaled(theme, 8, minimum=6)}px;
+        margin-top: {scaled(theme, 12, minimum=10)}px;
+        padding: {scaled(theme, 12, minimum=8)}px {scaled(theme, 10, minimum=8)}px {scaled(theme, 10, minimum=8)}px {scaled(theme, 10, minimum=8)}px;
         font-weight: 600;
     }}
     QGroupBox::title {{
@@ -998,27 +1009,34 @@ def build_stylesheet(theme: ThemeState) -> str:
     }}
     QHeaderView::section {{
         background: {colors['tree_heading_bg']};
-        color: {colors['ink']};
+        color: {colors['muted']};
         border: none;
         border-bottom: 1px solid {colors['border']};
-        border-right: 1px solid {colors['border']};
-        padding: {scaled(theme, 9, minimum=7)}px;
+        border-right: 1px solid {colors['soft']};
+        padding: {scaled(theme, 8, minimum=6)}px {scaled(theme, 10, minimum=8)}px;
         font-weight: 600;
     }}
     QTableView {{
         background: {colors['tree_bg']};
-        gridline-color: {colors['border']};
+        gridline-color: transparent;
         selection-background-color: {colors['select']};
         selection-color: {colors['ink']};
         alternate-background-color: {colors['table_alt']};
         outline: none;
     }}
+    QTableView:focus {{
+        border: 2px solid {colors['focus']};
+    }}
     QTableView::item {{
-        padding: {scaled(theme, 7, minimum=5)}px;
-        border-bottom: 1px solid {colors['border']};
+        padding: {scaled(theme, 7, minimum=5)}px {scaled(theme, 8, minimum=6)}px;
+        border-bottom: 1px solid {colors['soft']};
     }}
     QTableView::item:hover {{
         background: {colors['table_hover']};
+    }}
+    QTableView::item:selected {{
+        background: {colors['select']};
+        color: {colors['ink']};
     }}
     QTableCornerButton::section {{
         background: {colors['tree_heading_bg']};
@@ -1111,7 +1129,7 @@ def build_stylesheet(theme: ThemeState) -> str:
     QFrame#HeaderCard {{
         background: {colors['card']};
         border: 1px solid {colors['border']};
-        border-left: 4px solid {colors['accent']};
+        border-left: 3px solid {colors['accent']};
         padding: {header_padding}px;
     }}
     QFrame#ConfigHeaderCard {{
@@ -1119,13 +1137,13 @@ def build_stylesheet(theme: ThemeState) -> str:
         border-left: 3px solid {colors['brand_gold']};
     }}
     QFrame#SearchCard {{
-        border-top: 3px solid {colors['accent']};
+        border-top: 2px solid {colors['accent']};
     }}
     QFrame#ResultsCard {{
-        border-top: 3px solid {colors['brand_gold']};
+        border-top: 2px solid {colors['brand_gold']};
     }}
     QFrame#ActivityLogCard {{
-        border-top: 3px solid {colors['muted']};
+        border-top: 2px solid {colors['border']};
     }}
     QToolButton#HeaderToggleButton {{
         color: {colors['muted']};
@@ -1170,6 +1188,17 @@ def build_stylesheet(theme: ThemeState) -> str:
     QProgressBar::chunk {{
         background: {colors['accent']};
         border-radius: {max(control_radius - 3, 4)}px;
+    }}
+    QProgressBar#QueryProgressBar {{
+        background: {colors['soft']};
+        border: none;
+        border-radius: {scaled(theme, 4, minimum=3)}px;
+        min-height: {scaled(theme, 7, minimum=6)}px;
+        max-height: {scaled(theme, 8, minimum=6)}px;
+    }}
+    QProgressBar#QueryProgressBar::chunk {{
+        background: {colors['accent']};
+        border-radius: {scaled(theme, 4, minimum=3)}px;
     }}
     QFrame#QueryStatusBanner[mode='idle'] {{
         background: {colors['query_idle_bg']};

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## V0.7.3 - 2026-12-15
+
+### Desktop updates
+
+**Windows 10/11 x64** · Download **Caelune-v0.7.3-WIN-EXE.zip**.
+
+1. **Keep your place while reading.** Switching between light and dark themes preserves your position even in a long paragraph. Reading view centers the text on wide screens and gives headings, lists and paragraphs more space. When switching views, the reader tries to keep your selection, including text after emoji. If hiding a Markdown link makes the selection ambiguous, you may need to select the text again.
+2. **See what a search is doing.** A progress strip shows the current stage, elapsed time and library number during multi-library searches. A reminder identifies results from the previous search while you wait. The cancel button is easier to spot.
+3. **Copy the current context with Ctrl+Shift+C** when no search is running. Ctrl+C still copies selected text. Result cards now separate the score, title, excerpt and source, and the appearance settings group the apply and layout reset buttons together.
+
+**Upgrade from 0.7.2** · Close Caelune, extract the entire ZIP into a new folder and run `Caelune-v0.7.3/Caelune.exe`. Select your existing data directory. This desktop update does not require rebuilding your index or changing your models.
+
+**Other downloads** · Choose the MCP ZIP for manual setup or the .mcpb bundle for compatible clients. Use .sha256 to verify the bundle. The app reads latest.json to check for updates.
+
+### 桌面版更新
+
+**Windows 10/11 64 位** · 桌面用户下载 **Caelune-v0.7.3-WIN-EXE.zip**。
+
+1. **切换明暗主题时保留阅读位置。** 即使读到长段落中间，切换主题也能接着读。宽屏阅读视图将正文居中，标题、列表和段落间距更清晰。切换原文和阅读视图时会尝试保留选区，包括表情符号之后的文字。隐藏 Markdown 链接后，若原选区无法准确定位，可能需要重新选择。
+2. **查看查询进度。** 查询时显示当前阶段、已用时间和多库查询进度。等待期间若仍显示上次结果，界面会提示。取消按钮也更醒目。
+3. **按 Ctrl+Shift+C 复制当前上下文。** 查询空闲时即可使用，Ctrl+C 仍用于复制选中文字。摘要卡片分层显示评分、标题、摘要及来源，外观设置中的应用和重置布局按钮也集中到同一行。
+
+**从 0.7.2 升级** · 退出旧版，将整个压缩包解压到新文件夹，运行 `Caelune-v0.7.3/Caelune.exe`，选择原数据目录即可。本次桌面更新无需重建索引或更换模型。
+
+**其他下载** · 手动接入 MCP 可选 MCP ZIP，兼容客户端可用 .mcpb，.sha256 用于校验该文件。软件通过 latest.json 检查更新。
+
 ## V0.7.2 - 2026-12-15
 
 ### Desktop updates

@@ -185,9 +185,45 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_hint_label = QtWidgets.QLabel(self._tr('query_hint'), self.search_card)
         self.query_hint_label.setProperty('role', 'guide')
         self.query_hint_label.setWordWrap(True)
-        self.query_hint_label.setText('Enter · Search    Ctrl+Enter · Search and copy    Ctrl+K · Focus' if self._en
-                                      else 'Enter 查询    Ctrl+Enter 查询并复制    Ctrl+K 聚焦输入框')
+        self.query_hint_label.setText('Enter · Search    Ctrl+Enter · Search and copy    Ctrl+K · Focus    Ctrl+Shift+C · Copy context' if self._en
+                                      else 'Enter 查询    Ctrl+Enter 查询并复制    Ctrl+K 聚焦输入框    Ctrl+Shift+C 复制上下文')
         self.search_card_layout.addWidget(self.query_hint_label)
+
+        self.query_progress_panel = QtWidgets.QFrame(self.search_card)
+        self.query_progress_panel.setObjectName('QueryStatusBanner')
+        self.query_progress_panel.setProperty('mode', 'running')
+        progress_layout = QtWidgets.QVBoxLayout(self.query_progress_panel)
+        progress_layout.setContentsMargins(
+            scaled(self._theme, 12, minimum=10),
+            scaled(self._theme, 8, minimum=6),
+            scaled(self._theme, 12, minimum=10),
+            scaled(self._theme, 8, minimum=6),
+        )
+        progress_layout.setSpacing(scaled(self._theme, 6, minimum=4))
+        progress_top = QtWidgets.QHBoxLayout()
+        progress_top.setContentsMargins(0, 0, 0, 0)
+        progress_top.setSpacing(scaled(self._theme, 8, minimum=6))
+        self.query_progress_title = QtWidgets.QLabel('', self.query_progress_panel)
+        self.query_progress_title.setObjectName('QueryStatusTitle')
+        self.query_progress_title.setProperty('mode', 'running')
+        progress_top.addWidget(self.query_progress_title, 1)
+        self.query_progress_elapsed = QtWidgets.QLabel('', self.query_progress_panel)
+        self.query_progress_elapsed.setObjectName('QueryStatusDetail')
+        self.query_progress_elapsed.setProperty('mode', 'running')
+        progress_top.addWidget(self.query_progress_elapsed, 0, QtCore.Qt.AlignmentFlag.AlignRight)
+        progress_layout.addLayout(progress_top)
+        self.query_progress_bar = QtWidgets.QProgressBar(self.query_progress_panel)
+        self.query_progress_bar.setObjectName('QueryProgressBar')
+        self.query_progress_bar.setTextVisible(False)
+        self.query_progress_bar.setRange(0, 100)
+        progress_layout.addWidget(self.query_progress_bar)
+        self.query_progress_detail = QtWidgets.QLabel('', self.query_progress_panel)
+        self.query_progress_detail.setObjectName('QueryStatusDetail')
+        self.query_progress_detail.setProperty('mode', 'running')
+        self.query_progress_detail.setWordWrap(True)
+        progress_layout.addWidget(self.query_progress_detail)
+        self.query_progress_panel.hide()
+        self.search_card_layout.addWidget(self.query_progress_panel)
 
         self.query_row_host = QtWidgets.QWidget(self.search_card)
         self.query_row_host.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
@@ -222,10 +258,12 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._set_button_variant(self.query_status_button, 'secondary')
         query_row.addWidget(self.query_status_button)
         self.cancel_query_button = QtWidgets.QPushButton('Cancel' if self._en else '取消查询')
+        self._set_button_variant(self.cancel_query_button, 'danger')
         self.cancel_query_button.hide()
         self.cancel_query_button.clicked.connect(self.cancel_query)
         query_row.addWidget(self.cancel_query_button)
         self.history_button = QtWidgets.QPushButton('History' if self._en else '历史')
+        self._set_button_variant(self.history_button, 'secondary')
         self.history_button.clicked.connect(lambda: local_history.show_history(self))
         query_row.addWidget(self.history_button)
 
@@ -246,7 +284,7 @@ class QueryWorkspace(QtWidgets.QWidget):
 
 
         self.copy_context_button = QtWidgets.QPushButton(self._tr('copy_context_button'), self.search_card)
-        self.copy_context_button.setToolTip(self._tip('copy_context'))
+        self.copy_context_button.setToolTip(f"{self._tip('copy_context')}\nCtrl+Shift+C".strip())
         self._set_button_variant(self.copy_context_button, 'secondary')
         self.copy_context_button.clicked.connect(self.copy_current_context)
         self.copy_context_button.setEnabled(False)
@@ -1276,6 +1314,78 @@ class QueryWorkspace(QtWidgets.QWidget):
         self.query_status_button.setEnabled(mode == 'done')
         self.query_status_button.setText(chip_text)
         self.query_status_button.update()
+        self._update_query_progress_panel(mode=mode, detail=detail)
+
+    def _friendly_running_stage_title(self, payload: dict[str, object]) -> str:
+        if self._cancelling:
+            return 'Cancelling query...' if self._en else '正在取消查询…'
+        res_state = str(payload.get('resource_state') or '').strip().lower()
+        if res_state == 'waiting':
+            return 'Waiting for available memory...' if self._en else '正在等待可用资源…'
+        stage_status = str(payload.get('stage_status') or '').strip().lower()
+        stage_map = (
+            {
+                'prepare': 'Preparing query...',
+                'lexical': 'Searching keywords...',
+                'vector': 'Running semantic retrieval...',
+                'rerank': 'Reranking candidate passages...',
+                'finalize': 'Organizing results...',
+                'context': 'Preparing context pack...',
+                'query_vault': 'Searching knowledge base...',
+            }
+            if self._en
+            else {
+                'prepare': '正在准备查询',
+                'lexical': '正在检索关键词',
+                'vector': '正在进行语义检索',
+                'rerank': '正在对候选内容进行重排',
+                'finalize': '正在整理查询结果',
+                'context': '正在组装上下文',
+                'query_vault': '正在检索知识库',
+            }
+        )
+        if stage_status in stage_map:
+            return stage_map[stage_status]
+        fallback = query_progress_stage_label(payload, translate=self._tr, compact=False)
+        return fallback or ('Searching...' if self._en else '正在查询…')
+
+    def _update_query_progress_panel(self, *, mode: str, detail: str) -> None:
+        if mode != 'running':
+            self.query_progress_panel.hide()
+            return
+        payload = self._query_progress_payload or {}
+        percent = float(payload.get('overall_percent') or 0.0)
+        res_state = str(payload.get('resource_state') or '').strip().lower()
+        self.query_progress_title.setText(self._friendly_running_stage_title(payload))
+        if self._query_started_monotonic is not None:
+            elapsed = max(time.monotonic() - self._query_started_monotonic, 0.0)
+            self.query_progress_elapsed.setText(
+                f'Elapsed {elapsed:.1f}s' if self._en else f'已用时 {elapsed:.1f} 秒'
+            )
+            self.query_progress_elapsed.show()
+        else:
+            self.query_progress_elapsed.hide()
+        if self._cancelling or res_state == 'waiting' or percent <= 0.0:
+            self.query_progress_bar.setRange(0, 0)
+        else:
+            self.query_progress_bar.setRange(0, 100)
+            self.query_progress_bar.setValue(min(max(int(round(percent)), 1), 100))
+        detail_parts: list[str] = []
+        vault_total = int(payload.get('vault_total') or 0)
+        vault_index = int(payload.get('vault_index') or 0)
+        if vault_total > 1 and vault_index > 0:
+            detail_parts.append(
+                f'Vault {vault_index}/{vault_total}' if self._en else f'知识库 {vault_index}/{vault_total}'
+            )
+        clean_detail = str(detail or '').strip()
+        if clean_detail:
+            detail_parts.append(clean_detail)
+        if self.results_model.rowCount() > 0:
+            detail_parts.append(
+                'Showing previous results until ready' if self._en else '新结果返回前暂保留上次结果'
+            )
+        self.query_progress_detail.setText('  ·  '.join(detail_parts))
+        self.query_progress_panel.show()
 
     def _refresh_query_status_banner(self) -> None:
         self.query_status_banner.setVisible(False)

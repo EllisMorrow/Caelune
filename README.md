@@ -43,7 +43,9 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 | Connect an AI client through MCP | [MCP Integration](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | Diagnose a problem safely | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-**Upgrading from 0.7.1?** Keep your data directory, model and runtime to reuse the index. [See what changed in 0.7.2](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.2).
+**Upgrading from 0.7.2?** Keep your data directory, model and runtime to reuse the index. [See what changed in 0.7.3](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.3).
+
+**Reading and copying** · Use Reading view for a centered text column on wide screens. Press Ctrl+F to search within a panel. Ctrl+C copies selected text. Ctrl+Shift+C copies the current context when the search is idle.
 
 **Search and appearance** · The desktop app keeps query models loaded by default. Choose **30 minutes** in model settings to release them after an idle period. Memory pressure can still trigger an earlier release. In appearance settings, preview both modes of each of ten themes. The sun/moon button switches mode and turns off system tracking.
 
@@ -106,7 +108,7 @@ Caelune is local-first, not a promise that every possible workflow is permanentl
 - Source files are read for indexing; normal build and source-removal operations do not delete or rewrite the original notes or documents.
 - Downloads of Runtime components, models, Java or Tika use the network.
 - **Update checks are off by default.** Under **Config → Appearance & reading**, check manually or enable a background check about 30 seconds after startup and at most once per 24 hours while running. A small link in Config opens [GitHub Releases](https://github.com/EllisMorrow/Caelune/releases/latest) for manual download. No automatic installation.
-- Since v0.7.1, both modes query GitHub’s latest release API. For automatic checks only, a local marker limits requests for each release’s version-specific `latest.json` to one attempt per Windows installation across restarts and user accounts. The marker is an empty file named after the release under `%ProgramData%\Caelune\release-checks`. If the marker cannot be created, the manifest request is skipped. A failed attempt is not repeated. Clearing markers or reinstalling Windows can repeat a count. Published v0.6.0 clients may still fetch the file daily. No notes, queries, paths or unique device IDs are sent. GitHub and its download infrastructure receive normal network metadata such as IP address, request time and a generic client name. The asset download count can indicate check volume, including repeat or automated downloads. It cannot measure unique users.
+- Since v0.7.2, both modes query GitHub’s latest release API. For automatic checks only, a local marker limits requests for each release’s version-specific `latest.json` to one attempt per Windows installation across restarts and user accounts. The marker is an empty file named after the release under `%ProgramData%\Caelune\release-checks`. If the marker cannot be created, the manifest request is skipped. A failed attempt is not repeated. Clearing markers or reinstalling Windows can repeat a count. Published v0.6.0 clients may still fetch the file daily. No notes, queries, paths or unique device IDs are sent. GitHub and its download infrastructure receive normal network metadata such as IP address, request time and a generic client name. The asset download count can indicate check volume, including repeat or automated downloads. It cannot measure unique users.
 - Retrieved text leaves the app only when you copy it, export it, or explicitly let an MCP client request it.
 - Third-party AI clients and anything you paste into them remain subject to their own privacy policies.
 

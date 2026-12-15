@@ -16,6 +16,7 @@ class LayoutControls(QtCore.QObject):
         self.config = window.config_workspace
         self.config.reset_layout.clicked.connect(self.reset)
         shortcut(window, 'Ctrl+K', self.focus_query)
+        shortcut(window, 'Ctrl+Shift+C', self.copy_context)
         for key in ('Ctrl+Return', 'Ctrl+Enter'):
             shortcut(w.query_edit, key, w.search_and_copy)
         for panel, step in ((w.preview_panel, w._step_preview), (w.context_panel, w._step_context)):
@@ -44,6 +45,11 @@ class LayoutControls(QtCore.QObject):
         self.window.main_tabs.setCurrentWidget(self.w)
         self.w.query_edit.setFocus()
         self.w.query_edit.selectAll()
+
+    def copy_context(self):
+        if self.w._busy:
+            return
+        self.w.copy_current_context()
 
     @staticmethod
     def focus_find(panel):

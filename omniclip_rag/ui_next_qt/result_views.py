@@ -21,23 +21,72 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         style = opt.widget.style()
         style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
         painter.save()
-        rect = opt.rect.intersected(opt.widget.viewport().rect()).adjusted(10, 4, -12, -4)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        viewport_rect = opt.widget.viewport().rect()
+        # Use full available width to the right edge of the viewport in card mode
+        full_rect = QtCore.QRect(opt.rect.left(), opt.rect.top(), max(opt.rect.width(), viewport_rect.right() - opt.rect.left()), opt.rect.height())
+        rect = full_rect.intersected(viewport_rect).adjusted(12, 7, -14, -7)
         painter.setClipRect(rect)
-        selected = opt.state & QtWidgets.QStyle.StateFlag.State_Selected
-        painter.setPen(opt.palette.highlightedText().color() if selected else opt.palette.text().color())
-        font = QtGui.QFont(opt.font)
-        title = f"{hit.score:.1f}   {hit.title}"
+        selected = bool(opt.state & QtWidgets.QStyle.StateFlag.State_Selected)
+        base_color = opt.palette.highlightedText().color() if selected else opt.palette.text().color()
+
+        title_font = QtGui.QFont(opt.font)
+        title_font.setBold(True)
+        body_font = QtGui.QFont(opt.font)
+        meta_font = QtGui.QFont(opt.font)
+        if meta_font.pointSize() > 8:
+            meta_font.setPointSize(max(meta_font.pointSize() - 1, 8))
+
+        title_metrics = QtGui.QFontMetrics(title_font)
+        body_metrics = QtGui.QFontMetrics(body_font)
+        meta_metrics = QtGui.QFontMetrics(meta_font)
+
+        # Row 1: Score pill + bold title
+        score_text = f'{hit.score:.1f}'
+        pill_pad_x = 7
+        pill_w = title_metrics.horizontalAdvance(score_text) + pill_pad_x * 2
+        pill_h = title_metrics.height()
+        pill_rect = QtCore.QRectF(rect.left(), rect.top(), pill_w, pill_h)
+        pill_bg = QtGui.QColor(opt.palette.highlight().color() if not selected else opt.palette.base().color())
+        pill_bg.setAlpha(190 if not selected else 160)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(pill_bg)
+        painter.drawRoundedRect(pill_rect, 5, 5)
+        painter.setPen(base_color)
+        painter.setFont(title_font)
+        painter.drawText(pill_rect, QtCore.Qt.AlignmentFlag.AlignCenter, score_text)
+
+        title_left = int(rect.left() + pill_w + 10)
+        title_avail = max(rect.right() - title_left, 20)
+        painter.drawText(
+            title_left,
+            rect.top() + title_metrics.ascent(),
+            title_metrics.elidedText(hit.title or '', QtCore.Qt.TextElideMode.ElideRight, title_avail),
+        )
+
+        # Row 2: Body snippet
+        body = ' '.join((hit.preview_text or hit.display_text or hit.rendered_text or '')[:600].split())
+        y_body = rect.top() + title_metrics.lineSpacing() + 3
+        painter.setFont(body_font)
+        painter.setPen(base_color)
+        painter.setOpacity(0.92)
+        painter.drawText(
+            rect.left(),
+            y_body + body_metrics.ascent(),
+            body_metrics.elidedText(body, QtCore.Qt.TextElideMode.ElideRight, rect.width()),
+        )
+
+        # Row 3: Muted metadata
         source = '  ·  '.join(filter(None, (Path(hit.source_vault_path or '').name,
                                             hit.source_family, hit.reason, hit.anchor)))
-        body = ' '.join((hit.preview_text or hit.display_text or hit.rendered_text or '')[:600].split())
-        for i, line in enumerate((title, body, source)):
-            font.setBold(i == 0)
-            painter.setFont(font)
-            metrics = painter.fontMetrics()
-            if i == 2:
-                painter.setOpacity(.8)
-            painter.drawText(rect.left(), rect.top() + metrics.ascent() + i * metrics.lineSpacing(),
-                             metrics.elidedText(line, QtCore.Qt.TextElideMode.ElideRight, rect.width()))
+        y_meta = y_body + body_metrics.lineSpacing() + 2
+        painter.setFont(meta_font)
+        painter.setOpacity(0.68)
+        painter.drawText(
+            rect.left(),
+            y_meta + meta_metrics.ascent(),
+            meta_metrics.elidedText(source, QtCore.Qt.TextElideMode.ElideRight, rect.width()),
+        )
         painter.restore()
 
 
@@ -61,6 +110,7 @@ class ResultViews(QtWidgets.QWidget):
         self.minimum.setToolTip('Minimum score' if en else '仅筛选当前结果的相关性')
         self.summary = QtWidgets.QLabel()
         self.visible_button = QtWidgets.QPushButton()
+        self.visible_button.setProperty('variant', 'secondary')
         self.en = en
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 6)
@@ -70,6 +120,7 @@ class ResultViews(QtWidgets.QWidget):
         self.include = IncludeDelegate(self.table)
         self.table.setItemDelegateForColumn(1, self.include)
         self.card_sort = QtWidgets.QPushButton('Sort' if en else '排序')
+        self.card_sort.setProperty('variant', 'secondary')
         menu = QtWidgets.QMenu(self.card_sort)
         for col in range(self.model.columnCount()):
             title = self.model.headerData(col, QtCore.Qt.Orientation.Horizontal)
@@ -113,7 +164,9 @@ class ResultViews(QtWidgets.QWidget):
         table.clearSpans()
         table.setItemDelegateForColumn(2, self.card if cards else None)
         height = table.fontMetrics().lineSpacing()
-        table.verticalHeader().setDefaultSectionSize(height * 3 + 16 if cards else height + (7 if mode else 18))
+        table.verticalHeader().setDefaultSectionSize(height * 3 + 24 if cards else height + (8 if mode else 18))
+        header = table.horizontalHeader()
+        header.setStretchLastSection(cards)
         if cards:
             for row in range(self.model.rowCount()):
                 table.setSpan(row, 2, 1, self.model.columnCount() - 2)
