@@ -310,6 +310,66 @@ class RuntimeInstallScriptTests(unittest.TestCase):
         self.assertFalse((runtime_dir / 'torch').exists())
         self.assertTrue((semantic_root / 'numpy' / '__init__.py').exists())
 
+    def test_powershell_51_registry_update_preserves_cpu_fields_without_argument_shifting(self) -> None:
+        ps_exe = shutil.which('powershell.exe')
+        if not ps_exe:
+            self.skipTest('Windows PowerShell 5.1 is not available on this platform')
+        script_text = SCRIPT.read_text(encoding='utf-8')
+        start_marker = '$registryTempPath = Join-Path $payloadTarget \'_registry_tmp.json\''
+        end_marker = 'if ($LASTEXITCODE -ne 0) { throw "Runtime registry update failed." }'
+        self.assertIn(start_marker, script_text)
+        self.assertIn(end_marker, script_text)
+        snippet = script_text[script_text.index(start_marker):script_text.index(end_marker) + len(end_marker)]
+
+        runtime_dir = TEST_ROOT / 'ps51_registry' / 'runtime'
+        payload_target = runtime_dir / 'components' / 'semantic-core-cpu'
+        payload_target.mkdir(parents=True, exist_ok=True)
+        registry_path = runtime_dir / '_runtime_components.json'
+        result_path = TEST_ROOT / 'ps51_registry' / 'result.json'
+        result_path.write_text(
+            json.dumps(
+                {
+                    'status': 'ok',
+                    'profile': 'cpu',
+                    'component': 'semantic-core',
+                    'selected_source': 'official',
+                    'torch_version': '2.10.0+cpu',
+                    'torch_cuda_build': '',
+                    'manifest_sha256': 'deadbeef1234567890',
+                }
+            ),
+            encoding='utf-8',
+        )
+
+        harness = (
+            f"$pythonExe = '{sys.executable}'\n"
+            "$pythonPrefix = @()\n"
+            f"$componentRegistryPath = '{registry_path}'\n"
+            "$normalizedRequestedComponent = 'semantic-core'\n"
+            f"$target = '{runtime_dir}'\n"
+            f"$payloadTarget = '{payload_target}'\n"
+            "$effectiveProfile = 'cpu'\n"
+            "$effectiveSource = 'official'\n"
+            f"$resultPath = '{result_path}'\n"
+            + snippet
+        )
+        harness_path = TEST_ROOT / 'ps51_registry' / 'run_registry_update.ps1'
+        harness_path.write_text(harness, encoding='utf-8-sig')
+
+        completed = subprocess.run(
+            [ps_exe, '-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', str(harness_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, msg=completed.stdout + '\n' + completed.stderr)
+        registry = json.loads(registry_path.read_text(encoding='utf-8'))
+        entry = registry['semantic-core']
+        self.assertEqual(entry['profile'], 'cpu')
+        self.assertEqual(entry['torch_version'], '2.10.0+cpu')
+        self.assertNotIn('torch_cuda_build', entry)
+        self.assertEqual(entry['manifest_sha256'], 'deadbeef1234567890')
+
 
 if __name__ == "__main__":
     unittest.main()

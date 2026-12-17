@@ -504,10 +504,107 @@ class ThemeState:
     effective_mode: str = "light"
 
 
+def _srgb_channel_luminance(channel_0_to_255: int) -> float:
+    srgb = max(0.0, min(1.0, channel_0_to_255 / 255.0))
+    return srgb / 12.92 if srgb <= 0.03928 else ((srgb + 0.055) / 1.055) ** 2.4
+
+
+def color_contrast_ratio(first: str | QtGui.QColor, second: str | QtGui.QColor) -> float:
+    c1 = first if isinstance(first, QtGui.QColor) else QtGui.QColor(str(first))
+    c2 = second if isinstance(second, QtGui.QColor) else QtGui.QColor(str(second))
+    l1 = 0.2126 * _srgb_channel_luminance(c1.red()) + 0.7152 * _srgb_channel_luminance(c1.green()) + 0.0722 * _srgb_channel_luminance(c1.blue())
+    l2 = 0.2126 * _srgb_channel_luminance(c2.red()) + 0.7152 * _srgb_channel_luminance(c2.green()) + 0.0722 * _srgb_channel_luminance(c2.blue())
+    lighter, darker = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _blend_hex_colors(base_hex: str, target_hex: str, ratio: float) -> str:
+    c1 = QtGui.QColor(base_hex)
+    c2 = QtGui.QColor(target_hex)
+    t = max(0.0, min(1.0, float(ratio)))
+    r = int(round(c1.red() + (c2.red() - c1.red()) * t))
+    g = int(round(c1.green() + (c2.green() - c1.green()) * t))
+    b = int(round(c1.blue() + (c2.blue() - c1.blue()) * t))
+    return QtGui.QColor(r, g, b).name()
+
+
+def _ensure_min_contrast(
+    candidate_hex: str,
+    target_hex: str,
+    backgrounds: tuple[str, ...],
+    min_ratio: float,
+) -> str:
+    valid_bgs = [bg for bg in backgrounds if bg]
+    if not valid_bgs:
+        return candidate_hex
+    if min(color_contrast_ratio(candidate_hex, bg) for bg in valid_bgs) >= min_ratio:
+        return candidate_hex
+    for step in range(1, 21):
+        blended = _blend_hex_colors(candidate_hex, target_hex, step / 20.0)
+        if min(color_contrast_ratio(blended, bg) for bg in valid_bgs) >= min_ratio:
+            return blended
+    return target_hex
+
+
+def resolve_checkbox_colors(colors: dict[str, str]) -> dict[str, str]:
+    ink = colors.get('ink', '#16202A')
+    muted = colors.get('muted', '#667085')
+    card = colors.get('card', '#FFFFFF')
+    tree_bg = colors.get('tree_bg', card)
+    table_alt = colors.get('table_alt', card)
+    select_bg = colors.get('select', card)
+    input_bg = colors.get('input_bg', card)
+    accent = colors.get('accent', '#0F7B6C')
+    accent_dark = colors.get('accent_dark', accent)
+    accent_soft = colors.get('accent_soft', select_bg)
+    accent_contrast = colors.get('accent_contrast', '#FFFFFF')
+    disabled_bg = colors.get('disabled_bg', colors.get('soft', card))
+    disabled_fg = colors.get('disabled_fg', muted)
+
+    border = _ensure_min_contrast(muted, ink, (card, tree_bg, table_alt, input_bg), 3.5)
+    border_selected = _ensure_min_contrast(border, ink, (select_bg, input_bg), 3.8)
+    hover_border = _ensure_min_contrast(accent, ink, (card, tree_bg, table_alt, accent_soft), 3.5)
+
+    check_fg = accent_contrast
+    if color_contrast_ratio(check_fg, accent) < 4.5:
+        white_ratio = color_contrast_ratio('#FFFFFF', accent)
+        dark_ratio = color_contrast_ratio('#0B1218', accent)
+        check_fg = '#FFFFFF' if white_ratio >= dark_ratio else '#0B1218'
+
+    checked_hover_fg = check_fg
+    if color_contrast_ratio(checked_hover_fg, accent_dark) < 4.5:
+        white_ratio = color_contrast_ratio('#FFFFFF', accent_dark)
+        dark_ratio = color_contrast_ratio('#0B1218', accent_dark)
+        checked_hover_fg = '#FFFFFF' if white_ratio >= dark_ratio else '#0B1218'
+
+    return {
+        'checkbox_bg': input_bg,
+        'checkbox_border': border,
+        'checkbox_border_selected': border_selected,
+        'checkbox_hover_bg': accent_soft,
+        'checkbox_hover_border': hover_border,
+        'checkbox_checked_bg': accent,
+        'checkbox_checked_hover_bg': accent_dark,
+        'checkbox_checked_border': accent,
+        'checkbox_check_fg': check_fg,
+        'checkbox_checked_hover_fg': checked_hover_fg,
+        'checkbox_disabled_bg': disabled_bg,
+        'checkbox_disabled_border': disabled_fg,
+        'checkbox_disabled_check': disabled_fg,
+    }
+
+
 class _TooltipProxyStyle(QtWidgets.QProxyStyle):
-    def __init__(self, base: QtWidgets.QStyle, *, wakeup_delay_ms: int = 120) -> None:
+    def __init__(
+        self,
+        base: QtWidgets.QStyle,
+        *,
+        wakeup_delay_ms: int = 120,
+        theme: ThemeState | None = None,
+    ) -> None:
         super().__init__(base)
         self._wakeup_delay_ms = max(0, int(wakeup_delay_ms))
+        self._theme = theme
 
     def styleHint(
         self,
@@ -519,6 +616,128 @@ class _TooltipProxyStyle(QtWidgets.QProxyStyle):
         if hint == QtWidgets.QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
             return self._wakeup_delay_ms
         return super().styleHint(hint, option, widget, returnData)
+
+    def _indicator_extent(self) -> int:
+        if self._theme is None:
+            return 17
+        return scaled(self._theme, 17, minimum=15)
+
+    def pixelMetric(
+        self,
+        metric: QtWidgets.QStyle.PixelMetric,
+        option: QtWidgets.QStyleOption | None = None,
+        widget: QtWidgets.QWidget | None = None,
+    ) -> int:
+        if metric in (
+            QtWidgets.QStyle.PixelMetric.PM_IndicatorWidth,
+            QtWidgets.QStyle.PixelMetric.PM_IndicatorHeight,
+        ):
+            return self._indicator_extent()
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(
+        self,
+        element: QtWidgets.QStyle.PrimitiveElement,
+        option: QtWidgets.QStyleOption,
+        painter: QtGui.QPainter,
+        widget: QtWidgets.QWidget | None = None,
+    ) -> None:
+        if (
+            self._theme is not None
+            and element
+            in (
+                QtWidgets.QStyle.PrimitiveElement.PE_IndicatorCheckBox,
+                QtWidgets.QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+            )
+        ):
+            self._draw_themed_checkbox(option, painter)
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+    def _draw_themed_checkbox(
+        self,
+        option: QtWidgets.QStyleOption,
+        painter: QtGui.QPainter,
+    ) -> None:
+        assert self._theme is not None
+        colors = self._theme.colors
+        rect = option.rect
+        if not rect.isValid() or rect.width() <= 0 or rect.height() <= 0:
+            return
+
+        state = option.state
+        enabled = bool(state & QtWidgets.QStyle.StateFlag.State_Enabled)
+        checked = bool(state & QtWidgets.QStyle.StateFlag.State_On)
+        partial = bool(state & QtWidgets.QStyle.StateFlag.State_NoChange)
+        hovered = enabled and bool(state & QtWidgets.QStyle.StateFlag.State_MouseOver)
+        selected = bool(state & QtWidgets.QStyle.StateFlag.State_Selected)
+
+        target_size = min(float(self._indicator_extent()), float(min(rect.width(), rect.height())))
+        side = max(12.0, target_size - 1.0)
+        cx = rect.center().x() + 0.5
+        cy = rect.center().y() + 0.5
+        box = QtCore.QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
+        pen_width = 1.8 if (hovered or (selected and not checked and not partial)) else 1.5
+        inset = pen_width / 2.0
+        draw_box = box.adjusted(inset, inset, -inset, -inset)
+        corner_radius = max(3.0, min(5.0, side * 0.22))
+
+        if not enabled:
+            fill_color = QtGui.QColor(colors['checkbox_disabled_bg'])
+            border_color = QtGui.QColor(colors['checkbox_disabled_border'])
+            mark_color = QtGui.QColor(colors['checkbox_disabled_check'])
+        elif checked or partial:
+            fill_color = QtGui.QColor(colors['checkbox_checked_hover_bg'] if hovered else colors['checkbox_checked_bg'])
+            border_color = QtGui.QColor(colors['checkbox_checked_hover_bg'] if hovered else colors['checkbox_checked_border'])
+            mark_color = QtGui.QColor(colors['checkbox_checked_hover_fg'] if hovered else colors['checkbox_check_fg'])
+        else:
+            fill_color = QtGui.QColor(colors['checkbox_hover_bg'] if hovered else colors['checkbox_bg'])
+            border_color = QtGui.QColor(
+                colors['checkbox_hover_border']
+                if hovered
+                else (colors['checkbox_border_selected'] if selected else colors['checkbox_border'])
+            )
+            mark_color = QtGui.QColor(colors['checkbox_check_fg'])
+
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(fill_color)
+        painter.setPen(QtGui.QPen(border_color, pen_width, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin))
+        painter.drawRoundedRect(draw_box, corner_radius, corner_radius)
+
+        if checked:
+            stroke = max(1.8, side * 0.14)
+            check_pen = QtGui.QPen(
+                mark_color,
+                stroke,
+                QtCore.Qt.PenStyle.SolidLine,
+                QtCore.Qt.PenCapStyle.RoundCap,
+                QtCore.Qt.PenJoinStyle.RoundJoin,
+            )
+            painter.setPen(check_pen)
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            p1 = QtCore.QPointF(box.left() + box.width() * 0.24, box.top() + box.height() * 0.53)
+            p2 = QtCore.QPointF(box.left() + box.width() * 0.43, box.top() + box.height() * 0.72)
+            p3 = QtCore.QPointF(box.left() + box.width() * 0.77, box.top() + box.height() * 0.30)
+            path = QtGui.QPainterPath(p1)
+            path.lineTo(p2)
+            path.lineTo(p3)
+            painter.drawPath(path)
+        elif partial:
+            stroke = max(1.8, side * 0.14)
+            dash_pen = QtGui.QPen(
+                mark_color,
+                stroke,
+                QtCore.Qt.PenStyle.SolidLine,
+                QtCore.Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(dash_pen)
+            y_mid = box.center().y()
+            painter.drawLine(
+                QtCore.QPointF(box.left() + box.width() * 0.25, y_mid),
+                QtCore.QPointF(box.left() + box.width() * 0.75, y_mid),
+            )
+        painter.restore()
 
 
 class _TooltipVisibilityFilter(QtCore.QObject):
@@ -551,6 +770,7 @@ def resolve_theme_colors(theme_code: str, mode: str) -> dict[str, str]:
     variant_key = f'{normalized_family}-{normalized_mode}'
     colors = dict(THEME_COLOR_MAP.get(variant_key, LIGHT_THEME_COLORS))
     colors.update(THEME_SEMANTIC_COLORS.get(variant_key, THEME_SEMANTIC_COLORS['classic-light']))
+    colors.update(resolve_checkbox_colors(colors))
     return colors
 
 
@@ -742,7 +962,7 @@ def apply_application_style(
 ) -> None:
     colors = theme.colors
     base_style = QtWidgets.QStyleFactory.create('Fusion') or app.style()
-    app.setStyle(_TooltipProxyStyle(base_style))
+    app.setStyle(_TooltipProxyStyle(base_style, theme=theme))
     available = set(QtGui.QFontDatabase.families())
     families = [family for family in (
         theme.font_family, 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI',
@@ -969,7 +1189,7 @@ def build_stylesheet(theme: ThemeState) -> str:
     QScrollArea > QWidget > QWidget {{
         background: transparent;
     }}
-    QCheckBox::indicator, QRadioButton::indicator {{
+    QRadioButton::indicator {{
         width: {scaled(theme, 17, minimum=15)}px;
         height: {scaled(theme, 17, minimum=15)}px;
     }}

@@ -91,6 +91,8 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._current_query_text = ''
         self._current_context = ''
         self._context_sections: list[dict[str, object]] = []
+        self._context_hit_targets: dict[str, dict[str, int]] = {}
+        self._programmatic_table_sync = False
         self._log_lines: list[str] = []
         self._log_groups = []
         self._task_number = 0
@@ -1005,16 +1007,71 @@ class QueryWorkspace(QtWidgets.QWidget):
         self._refresh_page_sort_button()
 
     def _handle_table_clicked(self, index: QtCore.QModelIndex) -> None:
+        if not index.isValid():
+            return
         if index.column() == QueryResultsTableModel.COLUMN_INCLUDE:
             current = self.results_model.data(index, QtCore.Qt.ItemDataRole.CheckStateRole)
             next_state = QtCore.Qt.CheckState.Unchecked if current == QtCore.Qt.CheckState.Checked else QtCore.Qt.CheckState.Checked
             self.results_model.setData(index, next_state, QtCore.Qt.ItemDataRole.CheckStateRole)
+            return
+        if self._is_context_tab_active():
+            self._sync_context_to_row(index.row())
 
     def _on_table_selection_changed(self, *_args) -> None:
         row = self._selected_row()
         if row is None:
             return
         self._show_preview_for_row(row)
+        if self._is_context_tab_active() and not self._programmatic_table_sync:
+            self._sync_context_to_row(row)
+
+    def _is_context_tab_active(self) -> bool:
+        return self.detail_tabs.currentWidget() is self.context_panel
+
+    def _rebuild_context_hit_targets(self) -> None:
+        targets: dict[str, dict[str, int]] = {}
+        for section_index, section in enumerate(self._context_sections):
+            frag_lines = list(section.get('fragment_lines') or [])
+            frag_end_lines = list(section.get('fragment_end_lines') or [])
+            frag_hit_keys = list(section.get('fragment_hit_keys') or [])
+            for frag_index, hit_keys in enumerate(frag_hit_keys):
+                if frag_index >= len(frag_lines):
+                    break
+                line_no = int(frag_lines[frag_index] or 1)
+                end_line_no = int(frag_end_lines[frag_index]) if frag_index < len(frag_end_lines) else line_no
+                target_entry = {
+                    'section_index': section_index,
+                    'fragment_index': frag_index,
+                    'line': line_no,
+                    'end_line': max(end_line_no, line_no),
+                }
+                for key in hit_keys:
+                    if key and key not in targets:
+                        targets[key] = target_entry
+        self._context_hit_targets = targets
+
+    def _sync_context_to_row(self, row: int, *, notify_excluded: bool = True) -> bool:
+        if not self._is_context_tab_active() or self._programmatic_table_sync:
+            return False
+        hit = self.results_model.hit_at(row)
+        if hit is None:
+            return False
+        target = self._context_hit_targets.get(result_key(hit))
+        if target is None:
+            self.context_panel.clear_target_highlight()
+            if notify_excluded and self._context_sections:
+                title = str(getattr(hit, 'title', '') or '').strip() or self._tr('none_value')
+                self.statusMessageChanged.emit(self._tr('context_jump_not_included', title=title))
+            return False
+        self.context_panel.scroll_to_line(target['line'])
+        self.context_panel.highlight_line_range(target['line'], target['end_line'])
+        section_index = target['section_index']
+        if 0 <= section_index < self.context_jump_combo.count():
+            self.context_jump_combo.blockSignals(True)
+            self.context_jump_combo.setCurrentIndex(section_index)
+            self.context_jump_combo.blockSignals(False)
+        self.outline.sync()
+        return True
 
     def _on_context_selection_changed(self) -> None:
         self._refresh_context_selection_summary()
@@ -1049,9 +1106,14 @@ class QueryWorkspace(QtWidgets.QWidget):
             self.preview_panel.set_text(self._tr('preview_empty'))
             return
         model_index = self.results_model.index(row, QueryResultsTableModel.COLUMN_TITLE)
-        self.table_view.setCurrentIndex(model_index)
-        self.table_view.selectRow(row)
-        self._show_preview_for_row(row)
+        previous_guard = self._programmatic_table_sync
+        self._programmatic_table_sync = True
+        try:
+            self.table_view.setCurrentIndex(model_index)
+            self.table_view.selectRow(row)
+            self._show_preview_for_row(row)
+        finally:
+            self._programmatic_table_sync = previous_guard
 
     def _show_preview_for_row(self, row: int) -> None:
         hit = self.results_model.hit_at(row)
@@ -1106,6 +1168,7 @@ class QueryWorkspace(QtWidgets.QWidget):
 
     def _refresh_context_jump_controls(self) -> None:
         label_context_sections(self._context_sections, translate=self._tr)
+        self._rebuild_context_hit_targets()
         self.outline.rebuild(self._context_sections)
         total_notes = len(self._context_sections)
         total_fragments = sum(int(section.get('fragments') or 0) for section in self._context_sections)

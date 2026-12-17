@@ -393,6 +393,21 @@ payload_target_path = Path(sys.argv[4]).resolve()
 profile_name = sys.argv[5].strip()
 source_name = sys.argv[6].strip()
 created_at = sys.argv[7].strip()
+result_path = Path(sys.argv[8]).resolve() if len(sys.argv) > 8 and sys.argv[8].strip() else None
+
+torch_version = ''
+torch_cuda_build = ''
+manifest_sha256 = ''
+if result_path is not None and result_path.exists():
+    try:
+        result_data = json.loads(result_path.read_text(encoding='utf-8'))
+        if isinstance(result_data, dict):
+            torch_version = str(result_data.get('torch_version') or '').strip()
+            torch_cuda_build = str(result_data.get('torch_cuda_build') or '').strip()
+            manifest_sha256 = str(result_data.get('manifest_sha256') or '').strip()
+    except Exception:
+        pass
+
 registry = {}
 if registry_path.exists():
     try:
@@ -408,15 +423,22 @@ try:
 except Exception:
     payload_target = str(payload_target_path)
 for component_name in component_names:
-    registry[component_name] = {
+    entry = {
         'path': payload_target,
         'profile': profile_name,
         'source': source_name,
         'created_at': created_at,
         'validated': True,
     }
+    if torch_version:
+        entry['torch_version'] = torch_version
+    if torch_cuda_build:
+        entry['torch_cuda_build'] = torch_cuda_build
+    if manifest_sha256:
+        entry['manifest_sha256'] = manifest_sha256
+    registry[component_name] = entry
 registry_path.write_text(json.dumps(registry, ensure_ascii=True, indent=2), encoding='utf-8')
-"@ | & $pythonExe @pythonPrefix -I - $componentRegistryPath $(if ($normalizedRequestedComponent -eq 'all') { 'semantic-core,vector-store' } else { $normalizedRequestedComponent }) $target $payloadTarget $effectiveProfile $effectiveSource (Get-Date).ToString('o')
+"@ | & $pythonExe @pythonPrefix -I - $componentRegistryPath $(if ($normalizedRequestedComponent -eq 'all') { 'semantic-core,vector-store' } else { $normalizedRequestedComponent }) $target $payloadTarget $effectiveProfile $effectiveSource (Get-Date).ToString('o') $resultPath
 if ($LASTEXITCODE -ne 0) { throw "Runtime registry update failed." }
 
 Write-Host "Runtime validation succeeded."

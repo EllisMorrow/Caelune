@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## V0.7.4 - 2026-12-17
+
+### Desktop updates
+
+**Windows 10/11 x64** · Download **Caelune-v0.7.4-WIN-EXE.zip**.
+
+1. **Fix CUDA runtime installation, validation, and recovery (#14).** Previously, installing or repairing CUDA acceleration on a machine that already had the CPU runtime could reuse the existing CPU PyTorch build and still record the runtime as CUDA, leaving GPU acceleration unavailable even after repeated repairs. Caelune now checks the actual installed PyTorch build before incremental repair, falls back to a full CUDA install whenever the build does not match, verifies the installed PyTorch build after installation before marking it valid, and leaves existing working runtimes untouched if a repair fails. The Runtime page also clearly distinguishes between a CPU build mismatch, an unavailable CUDA driver/device, and a failed GPU execution check.
+   - **Recovering an affected CUDA setup:** After upgrading to 0.7.4, open **Config → Runtime**, find **NVIDIA / CUDA acceleration (optional)**, click **Repair / install**, and restart Caelune. You do not need to delete your data directory, remove models, or rebuild your indexes.
+2. **Accurate index status for PDF, Tika, and mixed libraries (#17).** Libraries that only indexed PDF or Tika documents no longer show a Markdown "semantic vectors still missing" warning when the Markdown library is empty. The Libraries overview now aggregates Markdown, PDF, and Tika sources together, displays ready document counts, separates empty indexes from missing semantic vectors, and reports partial readiness when an enabled source still needs indexing or repair.
+3. **Jump directly to the matching snippet in Full Context (#16).** When **Full Context** is open in Results and Details, clicking a search result (including clicking the currently selected row again) or moving through results with the keyboard scrolls directly to that snippet, syncs the outline and section selector, and lightly highlights the target heading without rebuilding the context or changing which results are checked. Clicking an unchecked result shows a brief status hint instead of auto-checking it.
+4. **Stop forcing the Activity Log tab during model downloads (#13).** Background model download progress, heartbeats, source fallbacks, and completion updates now write to the Activity Log without pulling you away from the page you are working on. Opening the Activity Log manually still works as before.
+5. **Clearer checkboxes across all light and dark themes (#15).** Checkboxes in settings, source directory tables, extension lists, and query result tables now use high-contrast themed borders and checkmarks across all ten light and dark themes, including selected rows, disabled states, partial selection, and 100%–200% UI scaling.
+
+**Upgrade from 0.7.3** · Close Caelune, extract the entire ZIP into a new folder, and run `Caelune-v0.7.4/Caelune.exe`. Select your existing data directory to keep your indexes and models. If you previously installed CUDA acceleration and saw it stay on CPU, run **Repair / install** on **NVIDIA / CUDA acceleration (optional)** under **Config → Runtime** and restart.
+
+**Other downloads** · Choose `Caelune-MCP-v0.7.4-win64.zip` for manual MCP setup or `caelune-mcp-win-x64-v0.7.4.mcpb` for compatible clients. Use `caelune-mcp-win-x64-v0.7.4.mcpb.sha256` to verify the bundle. The desktop app reads `latest.json` to check for updates.
+
+### 桌面版更新
+
+**Windows 10/11 64 位** · 桌面用户下载 **Caelune-v0.7.4-WIN-EXE.zip**。
+
+1. **修复 CUDA 运行时安装、校验与旧异常环境恢复（#14）。** 此前在已安装 CPU 运行时的电脑上安装或修复 CUDA 加速组件时，增量修复可能误复用原有 CPU 版 PyTorch 却仍登记为 CUDA，导致反复修复后依然无法启用 GPU。现在程序在增量修复前会检查实际已安装的 PyTorch 构建类型，不匹配时自动回退为完整 CUDA 安装；安装完成后会校验实际 PyTorch 构建与目标清单一致再写入通过标记，且修复失败时不会破坏原有可用环境。运行组件页面也会更清楚地区分“实际为 CPU 构建”“CUDA 驱动或设备不可用”和“GPU 执行验证失败”。
+   - **已遇到该问题的旧版用户如何恢复：** 升级到 0.7.4 后，打开 **配置 → 运行组件**，找到 **N卡 / CUDA 加速（可选）**，点击 **修复 / 下载**，完成后重启 Caelune 即可。无需手动删除数据目录、模型或重新建库。
+2. **修正 PDF、Tika 与混合知识库的索引状态显示（#17）。** 仅使用 PDF 或 Tika 建库、Markdown 为空时，知识库页面不再误报「索引已建立（待补建语义向量）」。现在会综合汇总 Markdown、PDF 和 Tika 三个已启用来源的实际状态，直接显示已就绪文档数，区分空索引与缺失语义向量，并在部分已启用来源尚未建库或异常时准确提示「部分索引未就绪」。
+3. **点击查询结果时，完整上下文精准跟随定位（#16）。** 在「查询台 → 结果与详情」打开「完整上下文」标签时，点击上方查询结果（含再次点击已选中行）或使用键盘上下切换，下方会自动滚动定位到对应片段并同步目录与轻量高亮，不重建上下文、不抢占焦点，也不会自动改动勾选状态；点击未纳入上下文的结果时会给出轻量提示。
+4. **模型下载期间不再反复强制跳转活动日志（#13）。** 后台下载进度、心跳与状态同步仅实时写入活动日志，不再打断你在配置页或其他页面的操作；主动点击查看日志仍可正常跳转。
+5. **优化全部明暗主题下的复选框可见性（#15）。** 统一增强设置页、来源目录表格、扩展来源列表和查询结果表格中的复选框边框与勾选标记对比度，覆盖全部 10 套主题的明暗模式、选中行、禁用态、部分选中态以及 100%–200% 界面缩放。
+
+**从 0.7.3 升级** · 退出旧版，将整个压缩包解压到新文件夹，运行 `Caelune-v0.7.4/Caelune.exe`，选择原数据目录即可复用已有索引和模型。此前安装 CUDA 后仍实际走 CPU 的用户，升级后在 **配置 → 运行组件 → N卡 / CUDA 加速（可选）** 重新点击 **修复 / 下载** 并重启即可恢复。
+
+**其他下载** · 手动接入 MCP 可选 `Caelune-MCP-v0.7.4-win64.zip`，兼容客户端可用 `caelune-mcp-win-x64-v0.7.4.mcpb`，`caelune-mcp-win-x64-v0.7.4.mcpb.sha256` 用于校验该文件。软件通过 `latest.json` 检查更新。
+
 ## V0.7.3 - 2026-12-15
 
 ### Desktop updates

@@ -43,9 +43,9 @@
 | 通过 MCP 连接 AI 客户端 | [MCP 接入](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | 安全排查故障 | [故障排查](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-**从 0.7.2 升级** · 沿用原数据目录、模型和运行时即可继续使用已有索引。[查看 0.7.3 的改进](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.3)。
+**从 0.7.3 升级** · 沿用原数据目录、模型和运行时即可继续使用已有索引。此前安装 CUDA 加速后仍实际走 CPU 的用户，升级后在 **配置 → 运行组件 → N卡 / CUDA 加速（可选）** 点击 **修复 / 下载** 并重启即可。[查看 0.7.4 的改进](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.4)。
 
-**阅读与复制** · 宽屏下开启阅读视图，正文会居中显示。按 Ctrl+F 在当前面板内搜索。Ctrl+C 复制选中文字，查询空闲时可用 Ctrl+Shift+C 复制当前上下文。
+**阅读与复制** · 宽屏下开启阅读视图，正文会居中显示。打开「完整上下文」时，点击或上下键切换查询结果可直接定位到对应片段。按 Ctrl+F 在当前面板内搜索。Ctrl+C 复制选中文字，查询空闲时可用 Ctrl+Shift+C 复制当前上下文。
 
 **查询与外观** · 桌面端默认持续驻留查询模型。需要腾出资源时，可在模型设置中选择「30 分钟（推荐）」，空闲到期后释放。内存或显存紧张时仍可能提前释放。在「外观与阅读」中可预览 10 套主题的明暗配色。右上角日月按钮可切换明暗，同时停止跟随系统。
 

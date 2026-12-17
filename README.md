@@ -43,9 +43,9 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 | Connect an AI client through MCP | [MCP Integration](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | Diagnose a problem safely | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-**Upgrading from 0.7.2?** Keep your data directory, model and runtime to reuse the index. [See what changed in 0.7.3](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.3).
+**Upgrading from 0.7.3?** Keep your data directory, model and runtime to reuse the index. If you previously installed CUDA acceleration and still ran on CPU, open **Config → Runtime → NVIDIA / CUDA acceleration (optional)** and click **Repair / install**, then restart. [See what changed in 0.7.4](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.4).
 
-**Reading and copying** · Use Reading view for a centered text column on wide screens. Press Ctrl+F to search within a panel. Ctrl+C copies selected text. Ctrl+Shift+C copies the current context when the search is idle.
+**Reading and copying** · Use Reading view for a centered text column on wide screens. When **Full Context** is open, clicking or arrowing through search results jumps directly to the matching snippet. Press Ctrl+F to search within a panel. Ctrl+C copies selected text. Ctrl+Shift+C copies the current context when the search is idle.
 
 **Search and appearance** · The desktop app keeps query models loaded by default. Choose **30 minutes** in model settings to release them after an idle period. Memory pressure can still trigger an earlier release. In appearance settings, preview both modes of each of ten themes. The sun/moon button switches mode and turns off system tracking.
 

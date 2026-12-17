@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -60,7 +61,9 @@ def _utc_now() -> str:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp_path = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp_path, path)
 
 
 def _sha256(path: Path) -> str:
@@ -239,6 +242,176 @@ def _runtime_payload_was_validated(root: Path) -> bool:
     return isinstance(payload, dict) and bool(payload.get('validated'))
 
 
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _manifest_sha256(manifest: dict[str, Any]) -> str:
+    manifest_path_raw = str(manifest.get('manifest_path') or '').strip()
+    if manifest_path_raw:
+        manifest_path = Path(manifest_path_raw)
+        if manifest_path.exists() and manifest_path.is_file():
+            try:
+                return _sha256(manifest_path)
+            except OSError:
+                pass
+    canonical = json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def _manifest_expected_torch_spec(manifest: dict[str, Any]) -> dict[str, Any]:
+    profile = str(manifest.get('profile') or '').strip().lower()
+    required_modules = {str(item).strip().lower() for item in (manifest.get('required_modules') or []) if str(item).strip()}
+    expected_version = ''
+    for collection_key in ('requirements', 'artifacts'):
+        for entry in (manifest.get(collection_key) or []):
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get('name') or '').strip().lower().replace('_', '-')
+            requirement = str(entry.get('requirement') or '').strip()
+            if not name and '==' in requirement:
+                name = requirement.split('==', 1)[0].strip().lower().replace('_', '-')
+            if name != 'torch':
+                continue
+            version = str(entry.get('version') or '').strip()
+            if not version and '==' in requirement:
+                version = requirement.split('==', 1)[1].strip()
+            if version:
+                expected_version = version
+                break
+        if expected_version:
+            break
+    torch_required = bool(expected_version or 'torch' in required_modules)
+    expected_flavor = ''
+    lowered_version = expected_version.lower()
+    if '+cu' in lowered_version:
+        expected_flavor = 'cuda'
+    elif '+cpu' in lowered_version:
+        expected_flavor = 'cpu'
+    elif torch_required and profile in {'cuda', 'cpu'}:
+        expected_flavor = profile
+    return {
+        'required': torch_required,
+        'version': expected_version,
+        'flavor': expected_flavor,
+        'profile': profile,
+    }
+
+
+def _parse_torch_version_py(version_py: Path) -> tuple[str, str]:
+    if not version_py.exists() or not version_py.is_file():
+        return '', ''
+    try:
+        text = version_py.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return '', ''
+    version_match = re.search(r'''^\s*__version__\s*=\s*['"]([^'"]+)['"]''', text, re.MULTILINE)
+    cuda_match = re.search(r'''^\s*cuda\s*=\s*(?:['"]([^'"]+)['"]|(None))''', text, re.MULTILINE)
+    version = version_match.group(1).strip() if version_match else ''
+    cuda_build = ''
+    if cuda_match and cuda_match.group(1):
+        cuda_build = cuda_match.group(1).strip()
+    return version, cuda_build
+
+
+def _inspect_torch_dist_info_version(root: Path) -> str:
+    dist_dirs = sorted(
+        (item for item in root.glob('torch-*.dist-info') if item.is_dir()),
+        key=lambda item: item.name,
+    )
+    for dist_dir in dist_dirs:
+        metadata_path = dist_dir / 'METADATA'
+        if metadata_path.exists() and metadata_path.is_file():
+            try:
+                for line in metadata_path.read_text(encoding='utf-8', errors='replace').splitlines():
+                    if line.lower().startswith('version:'):
+                        version = line.split(':', 1)[1].strip()
+                        if version:
+                            return version
+            except OSError:
+                pass
+        match = re.match(r'^torch-(.+)\.dist-info$', dist_dir.name, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+    return ''
+
+
+def _inspect_installed_torch(root: Path) -> dict[str, str]:
+    file_version, file_cuda = _parse_torch_version_py(root / 'torch' / 'version.py')
+    dist_version = _inspect_torch_dist_info_version(root)
+    version = file_version or dist_version
+    cuda_build = file_cuda
+    lowered = version.lower()
+    if not cuda_build and '+cu' in lowered:
+        cuda_match = re.search(r'\+cu([0-9]+)', lowered)
+        if cuda_match:
+            cuda_build = cuda_match.group(1)
+    flavor = ''
+    if cuda_build or '+cu' in lowered:
+        flavor = 'cuda'
+    elif version:
+        flavor = 'cpu'
+    return {
+        'version': version,
+        'cuda_build': cuda_build,
+        'dist_version': dist_version,
+        'flavor': flavor,
+    }
+
+
+def _check_repair_compatibility(
+    manifest: dict[str, Any],
+    *,
+    runtime_root: Path,
+    source_root: Path,
+    inherit_component: str,
+) -> tuple[bool, str]:
+    target_profile = str(manifest.get('profile') or '').strip().lower()
+    torch_spec = _manifest_expected_torch_spec(manifest)
+
+    validation_meta = _read_json_dict(source_root / '_runtime_validation.json')
+    manifest_meta = _read_json_dict(source_root / '_runtime_manifest.json')
+    registry = _read_json_dict(runtime_root / '_runtime_components.json')
+    registry_entry = registry.get(inherit_component) if isinstance(registry.get(inherit_component), dict) else {}
+
+    recorded_profiles = [
+        ('validation', str(validation_meta.get('profile') or '').strip().lower()),
+        ('manifest', str(manifest_meta.get('profile') or '').strip().lower()),
+        ('registry', str(registry_entry.get('profile') or '').strip().lower()),
+    ]
+    if target_profile in {'cpu', 'cuda'}:
+        for label, recorded in recorded_profiles:
+            if recorded in {'cpu', 'cuda'} and recorded != target_profile:
+                return False, f"existing {label} profile '{recorded}' does not match target profile '{target_profile}'"
+
+    if torch_spec['required']:
+        installed_torch = _inspect_installed_torch(source_root)
+        actual_version = installed_torch['version']
+        actual_dist_version = installed_torch['dist_version']
+        actual_flavor = installed_torch['flavor']
+        expected_version = str(torch_spec['version'] or '').strip()
+        expected_flavor = str(torch_spec['flavor'] or '').strip()
+
+        if not actual_version:
+            return False, 'unable to determine installed torch version in existing runtime'
+        if expected_version and actual_version.lower() != expected_version.lower():
+            return False, f"installed torch '{actual_version}' does not match target '{expected_version}'"
+        if expected_version and actual_dist_version and actual_dist_version.lower() != expected_version.lower():
+            return False, f"installed torch dist-info '{actual_dist_version}' does not match target '{expected_version}'"
+        if expected_flavor == 'cuda' and actual_flavor != 'cuda':
+            return False, f"installed torch '{actual_version}' is not a CUDA build"
+        if expected_flavor == 'cpu' and actual_flavor != 'cpu':
+            return False, f"installed torch '{actual_version}' is not a CPU build"
+
+    return True, ''
+
+
 def _copy_or_link_file(source: str, destination: str) -> str:
     try:
         os.link(source, destination)
@@ -248,7 +421,15 @@ def _copy_or_link_file(source: str, destination: str) -> str:
 
 
 def _clone_runtime_payload(source_root: Path, payload_target: Path) -> None:
-    excluded = {'.pending', 'components', '_downloads', '_runtime_components.json'}
+    excluded = {
+        '.pending',
+        'components',
+        '_downloads',
+        '_runtime_components.json',
+        '_runtime_manifest.json',
+        '_runtime_bootstrap.json',
+        '_runtime_validation.json',
+    }
     payload_target.mkdir(parents=True, exist_ok=True)
     for source in source_root.iterdir():
         if source.name in excluded:
@@ -301,7 +482,17 @@ def _prepare_repair_payload(
     if not _runtime_payload_has_modules(source_root, minimum_modules):
         return manifest, {'install_mode': 'full'}
     if bool(repair.get('require_validated_existing')) and not _runtime_payload_was_validated(source_root):
-        return manifest, {'install_mode': 'full'}
+        return manifest, {'install_mode': 'full', 'repair_fallback_reason': 'existing runtime is not validated'}
+
+    compatible, reason = _check_repair_compatibility(
+        manifest,
+        runtime_root=runtime_root,
+        source_root=source_root,
+        inherit_component=inherit_component,
+    )
+    if not compatible:
+        _print(f"[修复检查] 现有运行时不满足增量修复条件（{reason}），自动回退为完整安装。")
+        return manifest, {'install_mode': 'full', 'repair_fallback_reason': reason}
 
     _clone_runtime_payload(source_root, payload_target)
     _clear_payload_patterns(
@@ -723,9 +914,48 @@ def _is_under_runtime(runtime_root: Path, candidate: Path) -> bool:
         return False
 
 
-def _validate_runtime(payload_target: Path, manifest: dict[str, Any], dll_dir: Path | None) -> None:
-    required = [str(item).strip() for item in (manifest.get('required_modules') or []) if str(item).strip()]
-    candidate_paths = _runtime_candidate_paths(payload_target, dll_dir)
+_VALIDATION_SUBPROCESS_SCRIPT = r"""
+import importlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+
+def _collect_origins(module):
+    origins = []
+    module_file = getattr(module, '__file__', None)
+    if module_file:
+        origins.append(Path(str(module_file)).resolve())
+    module_path = getattr(module, '__path__', None)
+    if module_path:
+        for entry in module_path:
+            origins.append(Path(str(entry)).resolve())
+    unique = []
+    for origin in origins:
+        if origin not in unique:
+            unique.append(origin)
+    return unique
+
+
+def _is_under_runtime(runtime_root, candidate):
+    try:
+        candidate.resolve().relative_to(runtime_root.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def main():
+    raw_stdin = sys.stdin.buffer.read().decode('utf-8')
+    spec = json.loads(raw_stdin)
+    payload_target = Path(spec['payload_target']).resolve()
+    candidate_paths = [Path(item).resolve() for item in spec['candidate_paths']]
+    probes = spec['probes']
+    required = spec['required_modules']
+    torch_spec = spec['torch_spec']
+
     for candidate in reversed(candidate_paths):
         sys.path.insert(0, str(candidate))
         if hasattr(os, 'add_dll_directory'):
@@ -736,34 +966,142 @@ def _validate_runtime(payload_target: Path, manifest: dict[str, Any], dll_dir: P
     if candidate_paths:
         os.environ['PATH'] = os.pathsep.join([str(item) for item in candidate_paths] + [os.environ.get('PATH', '')])
 
-    failures: list[str] = []
+    failures = []
+    validated_modules = []
+    torch_version = ''
+    torch_cuda_build = ''
+    torch_module = None
+
     for module_name in required:
-        probe = PROBES.get(module_name, {'import_name': module_name, 'required_entries': [], 'submodules': []})
+        probe = probes.get(module_name, {'import_name': module_name, 'required_entries': [], 'submodules': []})
         package_root = payload_target / module_name
+        missing_entry = ''
         for required_entry in probe.get('required_entries', []):
             if not (package_root / str(required_entry)).exists():
-                failures.append(f'{module_name}: staged files are incomplete (missing {required_entry})')
+                missing_entry = str(required_entry)
                 break
-        else:
-            try:
-                module = importlib.import_module(str(probe['import_name']))
-                origins = _collect_origins(module)
-                if not getattr(module, '__file__', None):
-                    raise ImportError('imported without __file__')
-                if not origins or not all(_is_under_runtime(payload_target, origin) for origin in origins):
-                    raise ImportError('module resolved outside staged runtime payload')
-                required_attr = str(probe.get('attribute') or '').strip()
-                if required_attr and not getattr(module, required_attr, None):
-                    raise ImportError(f'missing required attribute {required_attr}')
-                for submodule_name in probe.get('submodules', []):
-                    submodule = importlib.import_module(str(submodule_name))
-                    submodule_origins = _collect_origins(submodule)
-                    if not submodule_origins or not all(_is_under_runtime(payload_target, origin) for origin in submodule_origins):
-                        raise ImportError(f'{submodule_name} resolved outside staged runtime payload')
-            except Exception as exc:
-                failures.append(f'{module_name}: {type(exc).__name__}: {exc}')
+        if missing_entry:
+            failures.append(f'{module_name}: staged files are incomplete (missing {missing_entry})')
+            continue
+        try:
+            module = importlib.import_module(str(probe['import_name']))
+            origins = _collect_origins(module)
+            if not getattr(module, '__file__', None):
+                raise ImportError('imported without __file__')
+            if not origins or not all(_is_under_runtime(payload_target, origin) for origin in origins):
+                raise ImportError('module resolved outside staged runtime payload')
+            required_attr = str(probe.get('attribute') or '').strip()
+            if required_attr and not getattr(module, required_attr, None):
+                raise ImportError(f'missing required attribute {required_attr}')
+            for submodule_name in probe.get('submodules', []):
+                submodule = importlib.import_module(str(submodule_name))
+                submodule_origins = _collect_origins(submodule)
+                if not submodule_origins or not all(_is_under_runtime(payload_target, origin) for origin in submodule_origins):
+                    raise ImportError(f'{submodule_name} resolved outside staged runtime payload')
+            validated_modules.append(module_name)
+            if module_name == 'torch':
+                torch_module = module
+        except Exception as exc:
+            failures.append(f'{module_name}: {type(exc).__name__}: {exc}')
+
+    if torch_spec.get('required') and torch_module is None and not any(item.startswith('torch:') for item in failures):
+        try:
+            torch_module = importlib.import_module('torch')
+            origins = _collect_origins(torch_module)
+            if not origins or not all(_is_under_runtime(payload_target, origin) for origin in origins):
+                raise ImportError('torch resolved outside staged runtime payload')
+        except Exception as exc:
+            failures.append(f'torch: {type(exc).__name__}: {exc}')
+
+    if torch_module is not None:
+        torch_version = str(getattr(torch_module, '__version__', '') or '').strip()
+        torch_version_info = getattr(torch_module, 'version', None)
+        torch_cuda_build = str(getattr(torch_version_info, 'cuda', '') or '').strip()
+        expected_version = str(torch_spec.get('version') or '').strip()
+        expected_flavor = str(torch_spec.get('flavor') or '').strip()
+        lowered_actual = torch_version.lower()
+
+        if expected_version and lowered_actual != expected_version.lower():
+            failures.append(
+                f"torch: version mismatch (expected '{expected_version}', got '{torch_version or 'unknown'}')"
+            )
+        if expected_flavor == 'cuda':
+            if not torch_cuda_build or '+cpu' in lowered_actual:
+                failures.append(
+                    f"torch: CUDA build required (expected '{expected_version or 'cuda'}', got version='{torch_version}', cuda='{torch_cuda_build or 'None'}')"
+                )
+        elif expected_flavor == 'cpu':
+            if torch_cuda_build or '+cu' in lowered_actual:
+                failures.append(
+                    f"torch: CPU build required (expected '{expected_version or 'cpu'}', got version='{torch_version}', cuda='{torch_cuda_build or 'None'}')"
+                )
+
+    result = {
+        'ok': not failures,
+        'failures': failures,
+        'validated_modules': validated_modules,
+        'torch_version': torch_version,
+        'torch_cuda_build': torch_cuda_build,
+    }
+    print(json.dumps(result, ensure_ascii=True))
+
+
+if __name__ == '__main__':
+    main()
+"""
+
+
+def _validate_runtime(payload_target: Path, manifest: dict[str, Any], dll_dir: Path | None) -> dict[str, Any]:
+    required = [str(item).strip() for item in (manifest.get('required_modules') or []) if str(item).strip()]
+    candidate_paths = _runtime_candidate_paths(payload_target, dll_dir)
+    torch_spec = _manifest_expected_torch_spec(manifest)
+    torch_dist_version = _inspect_torch_dist_info_version(payload_target) if torch_spec['required'] else ''
+
+    spec_payload = {
+        'payload_target': str(payload_target.resolve()),
+        'candidate_paths': [str(item) for item in candidate_paths],
+        'probes': PROBES,
+        'required_modules': required,
+        'torch_spec': torch_spec,
+    }
+    completed = subprocess.run(
+        [sys.executable, '-I', '-c', _VALIDATION_SUBPROCESS_SCRIPT],
+        input=json.dumps(spec_payload, ensure_ascii=True).encode('utf-8'),
+        capture_output=True,
+        timeout=300,
+        env=_merged_env(),
+    )
+    stdout_text = (completed.stdout or b'').decode('utf-8', errors='replace')
+    stderr_text = (completed.stderr or b'').decode('utf-8', errors='replace')
+    if completed.returncode != 0:
+        detail = (stderr_text or stdout_text or '').strip()
+        raise RuntimeError(f'Runtime validation subprocess failed (exit {completed.returncode}): {detail}')
+
+    raw_output = stdout_text.strip().splitlines()
+    if not raw_output:
+        raise RuntimeError('Runtime validation subprocess produced no output.')
+    try:
+        report = json.loads(raw_output[-1])
+    except Exception as exc:
+        raise RuntimeError(f'Runtime validation subprocess returned invalid JSON: {stdout_text!r}') from exc
+
+    failures = [str(item) for item in (report.get('failures') or []) if str(item).strip()]
+    expected_version = str(torch_spec.get('version') or '').strip()
+    if torch_spec['required'] and expected_version and torch_dist_version:
+        if torch_dist_version.lower() != expected_version.lower():
+            failures.append(
+                f"torch: dist-info version mismatch (expected '{expected_version}', got '{torch_dist_version}')"
+            )
+
     if failures:
         raise RuntimeError('Runtime validation failed:\n' + '\n'.join(failures))
+
+    return {
+        'validated_modules': list(report.get('validated_modules') or []),
+        'torch_version': str(report.get('torch_version') or ''),
+        'torch_cuda_build': str(report.get('torch_cuda_build') or ''),
+        'torch_dist_version': torch_dist_version,
+    }
 
 
 def _write_bootstrap_metadata(payload_target: Path) -> dict[str, Any]:
@@ -777,13 +1115,30 @@ def _write_bootstrap_metadata(payload_target: Path) -> dict[str, Any]:
         'python_home': str(Path(sys.executable).resolve().parent),
     }
     _write_json(payload_target / '_runtime_bootstrap.json', payload)
-    _write_json(
-        payload_target / '_runtime_validation.json',
-        {
-            'validated': True,
-            'validated_at': _utc_now(),
-        },
-    )
+    return payload
+
+
+def _write_validation_metadata(
+    payload_target: Path,
+    *,
+    profile: str,
+    component: str,
+    manifest_sha256: str,
+    install_mode: str,
+    validation_info: dict[str, Any],
+) -> dict[str, Any]:
+    payload = {
+        'validated': True,
+        'validated_at': _utc_now(),
+        'profile': profile,
+        'component': component,
+        'manifest_sha256': manifest_sha256,
+        'install_mode': install_mode,
+        'torch_version': str(validation_info.get('torch_version') or ''),
+        'torch_cuda_build': str(validation_info.get('torch_cuda_build') or ''),
+        'torch_dist_version': str(validation_info.get('torch_dist_version') or ''),
+    }
+    _write_json(payload_target / '_runtime_validation.json', payload)
     return payload
 
 
@@ -831,13 +1186,15 @@ def main(argv: list[str] | None = None) -> int:
     tracker = DiagnosticsTracker(diagnostics_path, diagnostics)
     try:
         tracker.stage('read_manifest')
-        manifest = _load_manifest(manifest_path)
+        full_manifest = _load_manifest(manifest_path)
+        manifest_digest = _manifest_sha256(full_manifest)
         diagnostics['manifest'] = {
-            'schema_version': manifest.get('schema_version'),
-            'profile': manifest.get('profile'),
-            'component': manifest.get('component'),
-            'python_tag': manifest.get('python_tag'),
-            'platform_tag': manifest.get('platform_tag'),
+            'schema_version': full_manifest.get('schema_version'),
+            'profile': full_manifest.get('profile'),
+            'component': full_manifest.get('component'),
+            'python_tag': full_manifest.get('python_tag'),
+            'platform_tag': full_manifest.get('platform_tag'),
+            'sha256': manifest_digest,
         }
         tracker.flush()
 
@@ -845,8 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(payload_target, ignore_errors=True)
         payload_target.mkdir(parents=True, exist_ok=True)
 
-        manifest, install_context = _prepare_repair_payload(
-            manifest,
+        effective_manifest, install_context = _prepare_repair_payload(
+            full_manifest,
             runtime_root=runtime_root,
             payload_target=payload_target,
         )
@@ -855,7 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
         wheelhouse.mkdir(parents=True, exist_ok=True)
 
         artifacts, selected_source = _prepare_exact_wheelhouse(
-            manifest=manifest,
+            manifest=effective_manifest,
             requested_source=args.source,
             wheelhouse=wheelhouse,
             tracker=tracker,
@@ -863,7 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
         diagnostics['selected_source'] = selected_source
         tracker.flush()
 
-        completed = _offline_install(payload_target=payload_target, wheelhouse=wheelhouse, manifest=manifest, tracker=tracker)
+        completed = _offline_install(payload_target=payload_target, wheelhouse=wheelhouse, manifest=effective_manifest, tracker=tracker)
         diagnostics['install_stdout'] = completed.stdout
         diagnostics['install_stderr'] = completed.stderr
         diagnostics['install_returncode'] = completed.returncode
@@ -877,6 +1234,8 @@ def main(argv: list[str] | None = None) -> int:
 
         tracker.stage('validate')
         _print('[验证] 正在校验模块是否能从目标 runtime 目录正确导入…')
+        # Remove any inherited validation marker before running fresh validation.
+        (payload_target / '_runtime_validation.json').unlink(missing_ok=True)
         bootstrap_payload = _write_bootstrap_metadata(payload_target)
         _write_json(
             payload_target / '_runtime_manifest.json',
@@ -885,12 +1244,23 @@ def main(argv: list[str] | None = None) -> int:
                 'component': args.component,
                 'selected_source': selected_source,
                 'manifest_path': str(manifest_path),
-                'requirements': list(manifest.get('requirements') or []),
-                'artifacts': list(manifest.get('artifacts') or []),
+                'manifest_sha256': manifest_digest,
+                'install_mode': install_context.get('install_mode', 'full'),
+                'requirements': list(full_manifest.get('requirements') or []),
+                'artifacts': list(full_manifest.get('artifacts') or []),
                 'downloaded_artifacts': artifacts,
             },
         )
-        _validate_runtime(payload_target, manifest, Path(str(bootstrap_payload['dll_dir'])).resolve())
+        validation_info = _validate_runtime(payload_target, full_manifest, Path(str(bootstrap_payload['dll_dir'])).resolve())
+        validation_payload = _write_validation_metadata(
+            payload_target,
+            profile=args.profile,
+            component=args.component,
+            manifest_sha256=manifest_digest,
+            install_mode=str(install_context.get('install_mode') or 'full'),
+            validation_info=validation_info,
+        )
+        diagnostics['validation'] = validation_payload
         result_payload = {
             'status': 'ok',
             'profile': args.profile,
@@ -900,10 +1270,14 @@ def main(argv: list[str] | None = None) -> int:
             'payload_target': str(payload_target),
             'wheelhouse': str(wheelhouse),
             'manifest_path': str(manifest_path),
-            'cleanup_patterns': list(manifest.get('cleanup_patterns') or []),
-            'required_modules': list(manifest.get('required_modules') or []),
+            'manifest_sha256': manifest_digest,
+            'torch_version': validation_payload['torch_version'],
+            'torch_cuda_build': validation_payload['torch_cuda_build'],
+            'cleanup_patterns': list(full_manifest.get('cleanup_patterns') or []),
+            'required_modules': list(full_manifest.get('required_modules') or []),
             'downloaded_artifacts': artifacts,
             'bootstrap': bootstrap_payload,
+            'validation': validation_payload,
             **install_context,
         }
         tracker.finish_ok()

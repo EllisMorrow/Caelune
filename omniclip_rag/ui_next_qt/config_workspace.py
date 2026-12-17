@@ -2648,19 +2648,172 @@ class ConfigWorkspace(QtWidgets.QWidget):
         if not model_ready and not self._vector_backend_enabled():
             self.model_chip.setText('Keyword search · no model needed' if en else '关键词检索 · 无需向量模型')
         self._set_chip_style(self.model_chip, ok=model_ready, warn=not model_ready and self._vector_backend_enabled())
-        index_state = self._current_index_state()
+        label_text, ok_flag, warn_flag, tooltip_text = self._summarize_knowledge_base_index_status()
+        self.index_chip.setText(label_text)
+        self.index_chip.setToolTip(tooltip_text)
+        self._set_chip_style(self.index_chip, ok=ok_flag, warn=warn_flag)
+
+    def _summarize_knowledge_base_index_status(self) -> tuple[str, bool, bool, str]:
+        en = self._language_code.startswith('en')
+        vector_enabled = self._vector_backend_enabled()
+        md_state = self._current_index_state()
+        snapshot = self._status_snapshot if isinstance(self._status_snapshot, dict) else {}
+        raw_snapshot_state = str(snapshot.get('index_state') or '').strip().lower()
+        stats = snapshot.get('stats') if isinstance(snapshot.get('stats'), dict) else {}
+        has_md_stats = (
+            raw_snapshot_state != 'checking'
+            and bool(stats)
+            and ('files' in stats or 'chunks' in stats)
+        )
+        md_files = int(stats.get('files', 0) or 0) if has_md_stats else 0
+        md_chunks = int(stats.get('chunks', 0) or 0) if has_md_stats else 0
+        md_has_data = (md_files > 0 or md_chunks > 0) if has_md_stats else (md_state == 'ready')
+        md_is_empty = md_state == 'ready' and has_md_stats and md_files == 0 and md_chunks == 0
         vector_table_ready = self._semantic_vector_table_ready()
-        if index_state == 'ready' and not self._vector_backend_enabled():
-            self.index_chip.setText(self._tr('index_ready_lexical_only'))
-            self._set_chip_style(self.index_chip, warn=True)
-        elif index_state == 'ready' and vector_table_ready is False:
-            self.index_chip.setText(self._tr('index_ready_semantic_missing'))
-            self._set_chip_style(self.index_chip, warn=True)
+        md_semantic_missing = md_state == 'ready' and md_has_data and vector_enabled and vector_table_ready is False
+
+        ext_state = getattr(self, '_extension_state', None)
+        pdf_cfg = getattr(ext_state, 'pdf_config', None)
+        tika_cfg = getattr(ext_state, 'tika_config', None)
+        ext_snapshot = getattr(ext_state, 'snapshot', None)
+        pdf_status = getattr(ext_snapshot, 'pdf', None)
+        tika_status = getattr(ext_snapshot, 'tika', None)
+
+        def _ext_info(cfg, status) -> dict[str, object]:
+            if cfg is None or status is None or not bool(getattr(cfg, 'enabled', False)):
+                return {
+                    'enabled': False,
+                    'configured': False,
+                    'building': False,
+                    'ready': False,
+                    'has_data': False,
+                    'docs': 0,
+                    'error': False,
+                    'unbuilt': False,
+                    'vector_ready': False,
+                }
+            selected_sources = [item for item in (getattr(cfg, 'source_directories', None) or []) if getattr(item, 'selected', False)]
+            configured = bool(selected_sources)
+            idx_state = getattr(status, 'index_state', ExtensionIndexState.NOT_BUILT)
+            docs = int(getattr(status, 'indexed_document_count', 0) or 0)
+            building = bool(getattr(status, 'build_in_progress', False)) or idx_state in {
+                ExtensionIndexState.BUILDING,
+                ExtensionIndexState.CANCELLING,
+            }
+            has_error = bool(getattr(status, 'last_error', '')) or idx_state in {
+                ExtensionIndexState.ERROR,
+                ExtensionIndexState.INTERRUPTED,
+                ExtensionIndexState.RESUMABLE,
+                ExtensionIndexState.PAUSED,
+                ExtensionIndexState.STALE,
+            }
+            ready = (not has_error) and idx_state in {ExtensionIndexState.READY, ExtensionIndexState.WATCHING}
+            has_data = ready and (docs > 0 or bool(getattr(status, 'query_ready', False)))
+            unbuilt = configured and (not building) and (not has_error) and (not has_data)
+            return {
+                'enabled': True,
+                'configured': configured,
+                'building': building,
+                'ready': ready,
+                'has_data': has_data,
+                'docs': docs,
+                'error': has_error,
+                'unbuilt': unbuilt,
+                'vector_ready': bool(getattr(status, 'vector_ready', False)),
+            }
+
+        pdf = _ext_info(pdf_cfg, pdf_status)
+        tika = _ext_info(tika_cfg, tika_status)
+
+        tooltip_lines: list[str] = []
+        if md_state == 'ready' and md_has_data:
+            if has_md_stats:
+                tooltip_lines.append(
+                    f"Markdown: {md_files} files / {md_chunks} chunks" if en else f"Markdown：{md_files} 个文件 / {md_chunks} 个片段"
+                )
+            else:
+                tooltip_lines.append('Markdown: ready' if en else 'Markdown：已就绪')
+        elif md_is_empty:
+            tooltip_lines.append('Markdown: 0 files / 0 chunks' if en else 'Markdown：0 个文件 / 0 个片段（空）')
+        elif md_state == 'pending':
+            tooltip_lines.append('Markdown: pending rebuild' if en else 'Markdown：待完成建库')
+        elif md_state == 'checking':
+            tooltip_lines.append('Markdown: checking' if en else 'Markdown：检测中')
         else:
-            self.index_chip.setText(self._tr(f'index_{index_state}'))
-            self._set_chip_style(self.index_chip, ok=index_state == 'ready', warn=index_state == 'pending')
-        if index_state == 'checking':
-            self._set_chip_style(self.index_chip)
+            tooltip_lines.append('Markdown: not built' if en else 'Markdown：尚未建库')
+
+        if pdf['enabled']:
+            pdf_label, _, _ = self._extension_pipeline_status('pdf', pdf_cfg, pdf_status)
+            pdf_count = int(pdf['docs'])
+            tooltip_lines.append(
+                f"PDF: {pdf_label} ({pdf_count} docs)" if (en and pdf_count > 0) else (
+                    f"PDF：{pdf_label}（{pdf_count} 个文档）" if (not en and pdf_count > 0) else f"PDF：{pdf_label}"
+                )
+            )
+        if tika['enabled']:
+            tika_label, _, _ = self._extension_pipeline_status('tika', tika_cfg, tika_status)
+            tika_count = int(tika['docs'])
+            tooltip_lines.append(
+                f"Tika: {tika_label} ({tika_count} docs)" if (en and tika_count > 0) else (
+                    f"Tika：{tika_label}（{tika_count} 个文档）" if (not en and tika_count > 0) else f"Tika：{tika_label}"
+                )
+            )
+        tooltip = '\n'.join(tooltip_lines)
+
+        any_building = bool(pdf['building']) or bool(tika['building'])
+        any_ext_error = bool(pdf['error']) or bool(tika['error'])
+        any_ext_unbuilt = bool(pdf['unbuilt']) or bool(tika['unbuilt'])
+        pdf_ready = bool(pdf['has_data'])
+        tika_ready = bool(tika['has_data'])
+        pdf_semantic_missing = pdf_ready and vector_enabled and not bool(pdf['vector_ready'])
+        tika_semantic_missing = tika_ready and vector_enabled and not bool(tika['vector_ready'])
+        md_ready = md_state == 'ready' and md_has_data
+
+        if any_building:
+            return self._tr('index_building'), False, True, tooltip
+        if md_state == 'pending':
+            return self._tr('index_pending'), False, True, tooltip
+        if md_state == 'checking' and not pdf_ready and not tika_ready:
+            return self._tr('index_checking'), False, False, tooltip
+
+        # Extension-only ready cases (no Markdown indexed data, so do not show Markdown semantic-missing warnings).
+        if not md_ready and pdf_ready and not tika_ready:
+            if any_ext_error or any_ext_unbuilt:
+                return self._tr('index_partial_unready'), False, True, tooltip
+            if pdf_semantic_missing:
+                return self._tr('index_pdf_ready_semantic_missing'), False, True, tooltip
+            pdf_docs = int(pdf['docs'])
+            label = self._tr('index_pdf_ready_count', count=pdf_docs) if pdf_docs > 0 else self._tr('index_pdf_ready')
+            return label, True, False, tooltip
+        if not md_ready and tika_ready and not pdf_ready:
+            if any_ext_error or any_ext_unbuilt:
+                return self._tr('index_partial_unready'), False, True, tooltip
+            if tika_semantic_missing:
+                return self._tr('index_tika_ready_semantic_missing'), False, True, tooltip
+            tika_docs = int(tika['docs'])
+            label = self._tr('index_tika_ready_count', count=tika_docs) if tika_docs > 0 else self._tr('index_tika_ready')
+            return label, True, False, tooltip
+        if not md_ready and pdf_ready and tika_ready:
+            if any_ext_error or any_ext_unbuilt:
+                return self._tr('index_partial_unready'), False, True, tooltip
+            if pdf_semantic_missing or tika_semantic_missing:
+                return self._tr('index_ready_semantic_missing'), False, True, tooltip
+            return self._tr('index_ready'), True, False, tooltip
+
+        if md_ready:
+            if any_ext_error or any_ext_unbuilt:
+                return self._tr('index_partial_unready'), False, True, tooltip
+            if not vector_enabled:
+                return self._tr('index_ready_lexical_only'), False, True, tooltip
+            if md_semantic_missing or pdf_semantic_missing or tika_semantic_missing:
+                return self._tr('index_ready_semantic_missing'), False, True, tooltip
+            return self._tr('index_ready'), True, False, tooltip
+
+        if any_ext_error:
+            return self._tr('index_partial_unready'), False, True, tooltip
+        if md_is_empty:
+            return self._tr('index_empty'), False, True, tooltip
+        return self._tr('index_missing'), False, False, tooltip
     def _refresh_device_options(self, payload: dict[str, object] | None = None) -> None:
         if isinstance(payload, dict):
             self._acceleration_payload = dict(payload)
@@ -2714,6 +2867,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
         if not self._backend_enabled_value(getattr(config, 'vector_backend', 'disabled')):
             return False
         if self._current_index_state(snapshot) != 'ready':
+            return False
+        source = snapshot if isinstance(snapshot, dict) else (self._status_snapshot if isinstance(self._status_snapshot, dict) else {})
+        stats = source.get('stats') if isinstance(source.get('stats'), dict) else {}
+        if stats and ('files' in stats or 'chunks' in stats) and int(stats.get('files', 0) or 0) == 0 and int(stats.get('chunks', 0) or 0) == 0:
             return False
         return self._semantic_vector_table_ready(snapshot) is False
 
@@ -3168,11 +3325,32 @@ class ConfigWorkspace(QtWidgets.QWidget):
         )
         if normalized_component == 'gpu-acceleration':
             gpu_present = bool(context.get('gpu_present'))
+            base_state = dict(runtime_component_status('semantic-core'))
+            semantic_profile = str(base_state.get('profile') or '').strip().lower()
+            actual_profile = str(base_state.get('actual_profile') or '').strip().lower()
+            actual_torch_version = str(base_state.get('actual_torch_version') or '').strip()
+            actual_torch_cuda_build = str(base_state.get('actual_torch_cuda_build') or '').strip()
+            torch_available = bool(context.get('torch_available'))
+            cuda_available = bool(context.get('cuda_available'))
+            torch_version = str(context.get('torch_version') or actual_torch_version).strip()
+            torch_cuda_build = str(context.get('torch_cuda_build') or actual_torch_cuda_build).strip()
+            torch_error = str(context.get('torch_error') or '').strip()
+
+            confirmed_cuda_build = bool(torch_cuda_build) or actual_profile == 'cuda' or '+cu' in torch_version.lower()
+            confirmed_cpu_build = (
+                not confirmed_cuda_build
+                and (
+                    actual_profile == 'cpu'
+                    or '+cpu' in torch_version.lower()
+                    or (torch_available and not cuda_available and not runtime_probe_deferred)
+                )
+            )
             if not gpu_present:
-                base_state = dict(runtime_component_status('semantic-core'))
-                semantic_profile = str(base_state.get('profile') or '').strip().lower()
                 usage = runtime_component_usage('semantic-core', 'cuda')
-                has_cuda_payload = bool(base_state.get('installed_count')) and semantic_profile == 'cuda'
+                has_cuda_payload = (
+                    bool(base_state.get('installed_count'))
+                    and (confirmed_cuda_build or (not confirmed_cpu_build and semantic_profile == 'cuda'))
+                )
                 missing_items = [
                     self._tr('runtime_missing_gpu_no_hardware_installed' if has_cuda_payload else 'runtime_missing_not_needed_gpu')
                 ]
@@ -3190,30 +3368,48 @@ class ConfigWorkspace(QtWidgets.QWidget):
                     'probe_state': 'not-needed',
                     'execution_state': 'not-needed',
                     'execution_verified': False,
-                    'profile': semantic_profile,
+                    'profile': actual_profile or semantic_profile,
                 }
-            base_state = dict(runtime_component_status('semantic-core'))
-            semantic_profile = str(base_state.get('profile') or '').strip().lower()
-            torch_cuda_build = str(context.get('torch_cuda_build') or '').strip()
             install_state = str(base_state.get('status') or 'missing').strip().lower() or 'missing'
-            # Treat the runtime registry "profile" as a hint: the only hard indicator is whether
-            # we have a CUDA build in the live runtime. Otherwise the GPU row can become red even
-            # when CUDA is actually usable (e.g. registry drift or older manifests).
-            install_ok = bool(base_state.get('ready')) and (semantic_profile == 'cuda' or bool(torch_cuda_build))
+            # Never trust a stale "cuda" registry profile when actual on-disk or live probe
+            # evidence confirms a CPU-only PyTorch build. When probe is deferred and the
+            # actual build is not yet known, allow the pending-verification state instead of
+            # misclassifying it as CPU.
+            if confirmed_cuda_build:
+                build_matches_cuda = True
+            elif confirmed_cpu_build:
+                build_matches_cuda = False
+            else:
+                build_matches_cuda = semantic_profile == 'cuda' and (cuda_available or runtime_probe_deferred or not torch_available)
+            install_ok = bool(base_state.get('ready')) and build_matches_cuda
             missing_items = [str(item).strip() for item in list(base_state.get('missing_items') or []) if str(item).strip()]
             if bool(base_state.get('ready')) and not install_ok:
-                missing_items.append(self._tr('runtime_missing_gpu_semantic_profile_cpu'))
+                if confirmed_cpu_build and semantic_profile == 'cuda':
+                    missing_items.append(
+                        self._tr('runtime_missing_gpu_registry_mismatch_cpu', version=torch_version or 'CPU')
+                    )
+                else:
+                    missing_items.append(self._tr('runtime_missing_gpu_semantic_profile_cpu'))
             probe_state_raw = str(context.get('gpu_probe_state') or 'not-run').strip().lower() or 'not-run'
             probe_verified = bool(context.get('gpu_probe_verified'))
             probe_state = 'ready' if probe_verified else probe_state_raw
             probe_reason = str(context.get('gpu_probe_reason') or '').strip()
             probe_error = str(context.get('gpu_probe_error_message') or '').strip()
             if install_ok and not probe_verified:
-                if probe_state_raw in {'not-run', 'stale'}:
-                    missing_items.append(self._tr('runtime_missing_gpu_probe_unverified'))
-                elif probe_state_raw in {'failed', 'blocked'}:
-                    detail = probe_error or probe_reason or self._tr('runtime_missing_unknown')
+                if probe_state_raw in {'failed', 'blocked'}:
+                    detail = probe_error or probe_reason or torch_error or self._tr('runtime_missing_unknown')
                     missing_items.append(self._tr('runtime_missing_gpu_probe_failed', detail=detail))
+                elif confirmed_cuda_build and torch_available and not cuda_available:
+                    detail = probe_error or torch_error or probe_reason or 'torch.cuda.is_available() == False'
+                    missing_items.append(
+                        self._tr(
+                            'runtime_missing_gpu_cuda_device_unavailable',
+                            version=torch_version or f'CUDA {torch_cuda_build}',
+                            detail=detail,
+                        )
+                    )
+                elif probe_state_raw in {'not-run', 'stale'}:
+                    missing_items.append(self._tr('runtime_missing_gpu_probe_unverified'))
             execution_state_raw = str(context.get('gpu_execution_state') or 'not-run').strip().lower() or 'not-run'
             execution_verified = bool(context.get('gpu_execution_verified'))
             # Keep the raw execution_state (e.g. 'verified') for diagnostics/tests.
@@ -3239,7 +3435,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
             state['execution_verified'] = execution_verified
             state['execution_reason'] = execution_reason
             state['execution_error'] = execution_error
-            state['profile'] = semantic_profile
+            state['profile'] = actual_profile or semantic_profile
             state['ready'] = install_ok and probe_verified and execution_verified
             if install_state == 'pending':
                 state['status'] = 'pending'
@@ -5326,6 +5522,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
         tika_count = sum(1 for item in self._extension_state.tika_config.selected_formats if item.enabled)
         self.ext_tika_formats_chip.setText(self._tr('extensions_tika_formats_chip', count=tika_count))
         self._set_chip_style(self.ext_tika_formats_chip, ok=tika_count > 0, warn=self._extension_state.tika_config.enabled and tika_count == 0)
+        if hasattr(self, 'index_chip'):
+            self._refresh_overview_chips()
 
     def _extension_pipeline_status(self, pipeline: str, config, status) -> tuple[str, bool, bool]:
         selected_sources = [item for item in config.source_directories if item.selected]
@@ -6087,7 +6285,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
                     creationflags=creationflags,
                 )
             except Exception as exc:
-                self._append_log(self._tr('download_terminal_launch_failed', error=str(exc), path=str(log_path)), focus_log=True)
+                self._append_log(self._tr('download_terminal_launch_failed', error=str(exc), path=str(log_path)), focus_log=False)
                 return None
         try:
             command = [powershell, '-NoExit', '-Command', script]
@@ -6103,7 +6301,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 creationflags=creationflags,
             )
         except Exception as exc:
-            self._append_log(self._tr('download_terminal_launch_failed', error=str(exc), path=str(log_path)), focus_log=True)
+            self._append_log(self._tr('download_terminal_launch_failed', error=str(exc), path=str(log_path)), focus_log=False)
             return None
 
     def _clear_download_sidecar_files(self, *paths: Path) -> None:
@@ -6164,10 +6362,10 @@ class ConfigWorkspace(QtWidgets.QWidget):
             return False
         lines = [self._strip_download_log_prefix(line) for line in chunk.splitlines() if self._strip_download_log_prefix(line)]
         has_material_progress = False
-        for index, line in enumerate(lines):
+        for line in lines:
             if not self._is_download_heartbeat_line(line):
                 has_material_progress = True
-            self._append_log(line, focus_log=index == len(lines) - 1)
+            self._append_log(line, focus_log=False)
         if lines:
             last_status_line = next((line for line in reversed(lines) if self._is_download_status_line(line)), '')
             if last_status_line:
@@ -6398,7 +6596,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self.statusMessageChanged.emit(self._tr('status_failed', label=self._tr(state.label_key or 'refresh_button')))
         self._append_download_log_entries(
             [traceback_text.strip() or message or self._tr('none_value')],
-            focus_log=True,
+            focus_log=False,
         )
         QtWidgets.QMessageBox.critical(self, self._tr(state.label_key or 'refresh_button'), message or traceback_text)
 
@@ -6408,7 +6606,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 self._tr('download_log_switch_official'),
                 self._tr('download_log_source', source=self._tr('model_source_official')),
             ],
-            focus_log=True,
+            focus_log=False,
         )
         self.statusMessageChanged.emit(self._tr('status_download_switch_official'))
         stopped = self._terminate_download_worker(state)
@@ -8567,7 +8765,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _handle_model_download_failure(self, config: AppConfig, paths, message: str, traceback_text: str, log_path: Path | None) -> None:
         detail = traceback_text.strip() or message or self._tr('none_value')
         self.statusMessageChanged.emit(self._tr('status_model_download_failed_terminal'))
-        self._append_download_log_entries([detail], focus_log=True)
+        self._append_download_log_entries([detail], focus_log=False)
         QtWidgets.QMessageBox.warning(
             self,
             self._bootstrap_button_text(),
@@ -8582,7 +8780,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
     def _handle_reranker_download_failure(self, config: AppConfig, paths, message: str, traceback_text: str, log_path: Path | None) -> None:
         detail = traceback_text.strip() or message or self._tr('none_value')
         self.statusMessageChanged.emit(self._tr('status_reranker_download_failed_terminal'))
-        self._append_download_log_entries([detail], focus_log=True)
+        self._append_download_log_entries([detail], focus_log=False)
         QtWidgets.QMessageBox.warning(
             self,
             self._tr('bootstrap_reranker_button'),

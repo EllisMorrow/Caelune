@@ -2414,6 +2414,13 @@ def runtime_component_status(component_id: str) -> dict[str, object]:
     if pending_match and not live_ready:
         status = 'pending'
     package_versions = _runtime_component_package_versions(runtime_dir, normalized_component)
+    actual_torch = _inspect_runtime_torch_build(runtime_dir, normalized_component) if normalized_component == 'semantic-core' else {
+        'torch_version': '',
+        'torch_cuda_build': '',
+        'actual_profile': '',
+    }
+    actual_profile = str(actual_torch.get('actual_profile') or '').strip().lower()
+    profile_mismatch = bool(component_profile in {'cpu', 'cuda'} and actual_profile in {'cpu', 'cuda'} and component_profile != actual_profile)
     compatibility_issues: list[str] = []
     transformers_version = str(package_versions.get('transformers') or '')
     if normalized_component == 'semantic-core' and transformers_version in _KNOWN_INCOMPATIBLE_TRANSFORMERS_VERSIONS:
@@ -2429,9 +2436,72 @@ def runtime_component_status(component_id: str) -> dict[str, object]:
         'total_count': total_count,
         'cleanup_patterns': tuple(component.get('cleanup_patterns', ())),
         'profile': component_profile,
+        'actual_profile': actual_profile,
+        'actual_torch_version': str(actual_torch.get('torch_version') or ''),
+        'actual_torch_cuda_build': str(actual_torch.get('torch_cuda_build') or ''),
+        'profile_mismatch': profile_mismatch,
         'package_versions': package_versions,
         'compatible': not compatibility_issues,
         'compatibility_issues': compatibility_issues,
+    }
+
+
+def _inspect_runtime_torch_build(runtime_dir: Path, component_id: str) -> dict[str, str]:
+    torch_version = ''
+    torch_cuda_build = ''
+    roots = runtime_component_live_roots(runtime_dir, component_id)
+    for root in roots:
+        root_path = Path(root)
+        version_py = root_path / 'torch' / 'version.py'
+        if version_py.exists() and version_py.is_file():
+            try:
+                text = version_py.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                text = ''
+            if text:
+                ver_match = re.search(r'''^\s*__version__\s*=\s*['"]([^'"]+)['"]''', text, re.MULTILINE)
+                cuda_match = re.search(r'''^\s*cuda\s*=\s*(?:['"]([^'"]+)['"]|(None))''', text, re.MULTILINE)
+                if ver_match and not torch_version:
+                    torch_version = ver_match.group(1).strip()
+                if cuda_match and cuda_match.group(1) and not torch_cuda_build:
+                    torch_cuda_build = cuda_match.group(1).strip()
+        if not torch_version:
+            for dist_info in sorted(root_path.glob('torch-*.dist-info'), key=lambda item: item.name):
+                if not dist_info.is_dir():
+                    continue
+                metadata_path = dist_info / 'METADATA'
+                if metadata_path.exists() and metadata_path.is_file():
+                    try:
+                        for line in metadata_path.read_text(encoding='utf-8', errors='replace').splitlines():
+                            if line.lower().startswith('version:'):
+                                candidate = line.split(':', 1)[1].strip()
+                                if candidate:
+                                    torch_version = candidate
+                                    break
+                    except OSError:
+                        pass
+                if not torch_version:
+                    match = re.match(r'^torch-(.+)\.dist-info$', dist_info.name, re.IGNORECASE)
+                    if match:
+                        torch_version = match.group(1).strip()
+                if torch_version:
+                    break
+        if torch_version or torch_cuda_build:
+            break
+    lowered = torch_version.lower()
+    if not torch_cuda_build and '+cu' in lowered:
+        cu_match = re.search(r'\+cu([0-9]+)', lowered)
+        if cu_match:
+            torch_cuda_build = cu_match.group(1)
+    actual_profile = ''
+    if torch_cuda_build or '+cu' in lowered:
+        actual_profile = 'cuda'
+    elif torch_version:
+        actual_profile = 'cpu'
+    return {
+        'torch_version': torch_version,
+        'torch_cuda_build': torch_cuda_build,
+        'actual_profile': actual_profile,
     }
 
 
@@ -2439,7 +2509,23 @@ def _runtime_component_package_versions(runtime_dir: Path, component_id: str) ->
     versions: dict[str, str] = {}
     roots = runtime_component_live_roots(runtime_dir, component_id)
     for root in roots:
-        manifest_path = Path(root) / '_runtime_manifest.json'
+        root_path = Path(root)
+        # Prefer actual on-disk package metadata over manifest claims so stale or
+        # mismatched registrations (e.g. CPU torch under a CUDA registry) are surfaced accurately.
+        for package_name in ('transformers', 'sentence-transformers', 'tokenizers', 'torch'):
+            if package_name in versions:
+                continue
+            normalized = package_name.replace('-', '_')
+            for dist_info in sorted(root_path.glob(f'{normalized}-*.dist-info'), key=lambda item: item.name):
+                match = re.match(rf'^{re.escape(normalized)}-(.+)\.dist-info$', dist_info.name, re.IGNORECASE)
+                if match:
+                    versions[package_name] = match.group(1)
+                    break
+        if 'torch' not in versions:
+            torch_info = _inspect_runtime_torch_build(runtime_dir, component_id)
+            if torch_info['torch_version']:
+                versions['torch'] = torch_info['torch_version']
+        manifest_path = root_path / '_runtime_manifest.json'
         if manifest_path.exists():
             try:
                 payload = json.loads(manifest_path.read_text(encoding='utf-8'))
@@ -2450,17 +2536,8 @@ def _runtime_component_package_versions(runtime_dir: Path, component_id: str) ->
                     continue
                 name = str(entry.get('name') or '').strip().lower().replace('_', '-')
                 version = str(entry.get('version') or '').strip()
-                if name and version:
+                if name and version and name not in versions:
                     versions[name] = version
-        for package_name in ('transformers', 'sentence-transformers', 'tokenizers', 'torch'):
-            if package_name in versions:
-                continue
-            normalized = package_name.replace('-', '_')
-            for dist_info in Path(root).glob(f'{normalized}-*.dist-info'):
-                match = re.match(rf'^{re.escape(normalized)}-(.+)\.dist-info$', dist_info.name, re.IGNORECASE)
-                if match:
-                    versions[package_name] = match.group(1)
-                    break
     return dict(sorted(versions.items()))
 
 

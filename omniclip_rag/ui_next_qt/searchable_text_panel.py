@@ -673,10 +673,44 @@ class SearchableTextPanel(QtWidgets.QWidget):
             return
         self.text_edit.align_block_to_top(block)
 
+    def highlight_line_range(self, start_line: int, end_line: int | None = None) -> None:
+        doc = self.text_edit.document()
+        start_block = doc.findBlockByNumber(max(int(start_line) - 1, 0))
+        if not start_block.isValid():
+            self.clear_target_highlight()
+            return
+        resolved_end = max(int(end_line) if end_line is not None else int(start_line), int(start_line))
+        self._target_highlight_range = (int(start_line), resolved_end)
+        self._apply_highlights(navigate=False)
+
+    def clear_target_highlight(self) -> None:
+        if getattr(self, '_target_highlight_range', None) is not None:
+            self._target_highlight_range = None
+            self._apply_highlights(navigate=False)
+
+    def _target_extra_selections(self) -> list[QtWidgets.QTextEdit.ExtraSelection]:
+        target_range = getattr(self, '_target_highlight_range', None)
+        if not target_range:
+            return []
+        start_line, _end_line = target_range
+        block = self.text_edit.document().findBlockByNumber(max(start_line - 1, 0))
+        if not block.isValid():
+            return []
+        cursor = QtGui.QTextCursor(block)
+        selection = QtWidgets.QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        fmt = QtGui.QTextCharFormat()
+        fmt.setBackground(QtGui.QColor(self._theme.colors['accent_soft']))
+        fmt.setForeground(QtGui.QColor(self._theme.colors['accent_dark']))
+        fmt.setProperty(QtGui.QTextFormat.Property.FullWidthSelection, True)
+        selection.format = fmt
+        return [selection]
+
     def _reset_search_state(self, *, reapply: bool, navigate: bool = True) -> None:
         self._active_search = ''
         self._matches = []
         self._current_match_index = -1
+        self._target_highlight_range = None
         self.search_status_label.setText(self._tr('text_search_empty'))
         if reapply and self.search_edit.text().strip():
             self.find_text(navigate=navigate)
@@ -705,14 +739,18 @@ class SearchableTextPanel(QtWidgets.QWidget):
         return selection
 
     def _apply_highlights(self, *, navigate: bool = True) -> None:
+        target_selections = self._target_extra_selections()
         if not self._matches:
-            self.text_edit.setExtraSelections([])
+            self.text_edit.setExtraSelections(target_selections)
             if self.search_edit.text().strip():
                 self.search_status_label.setText(self._tr('text_search_none'))
             return
         selections = [
-            self._selection(start, end, background=self._theme.colors['accent_soft'])
-            for start, end in self._matches
+            *target_selections,
+            *(
+                self._selection(start, end, background=self._theme.colors['accent_soft'])
+                for start, end in self._matches
+            ),
         ]
         current_index = max(self._current_match_index, 0)
         current_index = min(current_index, len(self._matches) - 1)

@@ -2225,19 +2225,32 @@ class OmniClipService:
         total_groups = len(grouped)
         for page_index, ((title, _source_path), page_hits) in enumerate(grouped.items()):
             lines.append('')
-            deduped_fragments = _collect_context_fragments(page_hits)
+            deduped_entries = _collect_context_fragments_with_hits(page_hits)
             if sections is not None:
                 markers: list[int] = []
-                sections.append({'title': title, 'line': mark_line(), 'fragments': len(deduped_fragments),
-                                 'fragment_lines': markers, 'source_path': _source_path,
-                                 'vault': ' · '.join(dict.fromkeys(getattr(h, 'source_vault_path', '') or '' for h in page_hits))})
+                end_markers: list[int] = []
+                hit_key_groups: list[list[str]] = []
+                sections.append({
+                    'title': title,
+                    'line': mark_line(),
+                    'fragments': len(deduped_entries),
+                    'fragment_lines': markers,
+                    'fragment_end_lines': end_markers,
+                    'fragment_hit_keys': hit_key_groups,
+                    'source_path': _source_path,
+                    'vault': ' · '.join(dict.fromkeys(getattr(h, 'source_vault_path', '') or '' for h in page_hits)),
+                })
             lines.append(f'# 笔记名：{title}')
 
-            for fragment_index, fragment in enumerate(deduped_fragments, start=1):
+            for fragment_index, (fragment, hit_keys) in enumerate(deduped_entries, start=1):
                 if sections is not None:
-                    markers.append(mark_line())
+                    start_line = mark_line()
+                    markers.append(start_line)
+                    hit_key_groups.append(list(hit_keys))
                 lines.append(f'笔记片段{fragment_index}：')
                 lines.append(fragment)
+                if sections is not None:
+                    end_markers.append(max(start_line, mark_line() - 1))
                 lines.append('')
             if page_index < total_groups - 1:
                 lines.extend(['---', ''])
@@ -4272,7 +4285,25 @@ def _fragment_is_covered(fragment: str, other: str) -> bool:
     return True
 
 
-def _collect_context_fragments(page_hits: list[SearchHit]) -> list[str]:
+def _context_hit_key(hit: SearchHit) -> str:
+    chunk = str(getattr(hit, 'chunk_id', '') or '')
+    vault = str(getattr(hit, 'source_vault_path', '') or '')
+    if not chunk or not vault:
+        return chunk
+    return json.dumps(
+        [vault, str(getattr(hit, 'source_family', '') or ''), str(getattr(hit, 'source_path', '') or ''), chunk],
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def _merge_unique_keys(target: list[str], extra: list[str]) -> None:
+    for key in extra:
+        if key and key not in target:
+            target.append(key)
+
+
+def _collect_context_fragments_with_hits(page_hits: list[SearchHit]) -> list[tuple[str, list[str]]]:
     grouped: dict[tuple[str, ...], list[tuple[SearchHit, str]]] = {}
     ordered_keys: list[tuple[str, ...]] = []
     for hit in page_hits:
@@ -4285,29 +4316,44 @@ def _collect_context_fragments(page_hits: list[SearchHit]) -> list[str]:
             ordered_keys.append(key)
         grouped[key].append((hit, fragment))
 
-    merged_fragments: list[str] = []
+    merged_entries: list[tuple[str, list[str]]] = []
     for key in ordered_keys:
-        merged_fragments.extend(_merge_context_group(grouped[key]))
+        merged_entries.extend(_merge_context_group_with_hits(grouped[key]))
 
-    deduped_fragments: list[str] = []
-    for fragment in merged_fragments:
+    deduped_entries: list[tuple[str, list[str]]] = []
+    for fragment, hit_keys in merged_entries:
         skip_fragment = False
-        for index, existing in enumerate(deduped_fragments):
+        for index, (existing, existing_keys) in enumerate(deduped_entries):
             if fragment == existing or fragment in existing or _fragment_is_covered(fragment, existing):
+                _merge_unique_keys(existing_keys, hit_keys)
                 skip_fragment = True
                 break
             if existing in fragment or _fragment_is_covered(existing, fragment):
-                deduped_fragments[index] = fragment
+                combined_keys = list(existing_keys)
+                _merge_unique_keys(combined_keys, hit_keys)
+                deduped_entries[index] = (fragment, combined_keys)
                 skip_fragment = True
                 break
         if not skip_fragment:
-            deduped_fragments.append(fragment)
+            deduped_entries.append((fragment, list(hit_keys)))
 
-    return [
-        fragment
-        for fragment in deduped_fragments
-        if not any(fragment != other and _fragment_is_covered(fragment, other) for other in deduped_fragments)
-    ]
+    kept: list[tuple[str, list[str]]] = []
+    dropped: list[tuple[str, list[str]]] = []
+    for fragment, hit_keys in deduped_entries:
+        if any(fragment != other and _fragment_is_covered(fragment, other) for other, _ in deduped_entries):
+            dropped.append((fragment, hit_keys))
+        else:
+            kept.append((fragment, list(hit_keys)))
+    for fragment, hit_keys in dropped:
+        for other_fragment, other_keys in kept:
+            if _fragment_is_covered(fragment, other_fragment):
+                _merge_unique_keys(other_keys, hit_keys)
+                break
+    return kept
+
+
+def _collect_context_fragments(page_hits: list[SearchHit]) -> list[str]:
+    return [fragment for fragment, _ in _collect_context_fragments_with_hits(page_hits)]
 
 
 def _context_sibling_group_key(hit: SearchHit, fragment: str) -> tuple[str, ...]:
@@ -4322,33 +4368,50 @@ def _context_sibling_group_key(hit: SearchHit, fragment: str) -> tuple[str, ...]
     return ('single', hit.source_path, hit.chunk_id)
 
 
-def _merge_context_group(items: list[tuple[SearchHit, str]]) -> list[str]:
+def _merge_context_group_with_hits(items: list[tuple[SearchHit, str]]) -> list[tuple[str, list[str]]]:
     if not items:
         return []
-    unique_fragments: list[str] = []
-    for _hit, fragment in items:
-        if any(fragment == existing or fragment in existing for existing in unique_fragments):
+    unique_entries: list[tuple[str, list[str]]] = []
+    all_keys: list[str] = []
+    for hit, fragment in items:
+        hit_key = _context_hit_key(hit)
+        if hit_key and hit_key not in all_keys:
+            all_keys.append(hit_key)
+        matched_existing = False
+        for existing, existing_keys in unique_entries:
+            if fragment == existing or fragment in existing:
+                _merge_unique_keys(existing_keys, [hit_key])
+                matched_existing = True
+                break
+        if matched_existing:
             continue
         replaced = False
-        for index, existing in enumerate(unique_fragments):
+        for index, (existing, existing_keys) in enumerate(unique_entries):
             if existing in fragment:
-                unique_fragments[index] = fragment
+                combined_keys = list(existing_keys)
+                _merge_unique_keys(combined_keys, [hit_key])
+                unique_entries[index] = (fragment, combined_keys)
                 replaced = True
                 break
         if not replaced:
-            unique_fragments.append(fragment)
+            unique_entries.append((fragment, [hit_key] if hit_key else []))
 
-    if len(unique_fragments) <= 1:
-        return unique_fragments
+    if len(unique_entries) <= 1:
+        return unique_entries
 
+    unique_fragments = [fragment for fragment, _ in unique_entries]
     longest = max(unique_fragments, key=len)
     if all(fragment == longest or _fragment_is_covered(fragment, longest) for fragment in unique_fragments):
-        return [longest]
+        return [(longest, all_keys)]
 
     merged = _merge_sibling_fragments(unique_fragments)
     if merged:
-        return [merged]
-    return unique_fragments
+        return [(merged, all_keys)]
+    return unique_entries
+
+
+def _merge_context_group(items: list[tuple[SearchHit, str]]) -> list[str]:
+    return [fragment for fragment, _ in _merge_context_group_with_hits(items)]
 
 
 def _merge_sibling_fragments(fragments: list[str]) -> str:
