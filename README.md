@@ -47,7 +47,7 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 
 **Reading and copying** · Use Reading view for a centered text column on wide screens. When **Full Context** is open, clicking or arrowing through search results jumps directly to the matching snippet. Press Ctrl+F to search within a panel. Ctrl+C copies selected text. Ctrl+Shift+C copies the current context when the search is idle.
 
-**Search and appearance** · The desktop app keeps query models loaded by default. Choose **30 minutes** in model settings to release them after an idle period. Memory pressure can still trigger an earlier release. In appearance settings, preview both modes of each of ten themes. The sun/moon button switches mode and turns off system tracking.
+**Search and appearance** · Selecting a single query source in the Query Console is usually noticeably faster than querying multiple sources at once. The desktop app keeps query models loaded by default. Choose **30 minutes** in model settings to release them after an idle period. Memory pressure can still trigger an earlier release. In appearance settings, preview both modes of each of ten themes. The sun/moon button switches mode and turns off system tracking.
 
 **Optional GPU acceleration** · NVIDIA users can start with Torch + CUDA. ONNX + DirectML lets compatible AMD and Intel GPUs accelerate semantic indexing, search and reranking. [Set up and verify acceleration](https://github.com/EllisMorrow/Caelune/wiki/Runtime-and-Models#onnx-acceleration)
 
