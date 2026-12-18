@@ -43,7 +43,7 @@ The desktop app manages data roots, Runtime components, models, knowledge-base b
 | Connect an AI client through MCP | [MCP Integration](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | Diagnose a problem safely | [Troubleshooting](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-**Upgrading from 0.7.3?** Keep your data directory, model and runtime to reuse the index. If you previously installed CUDA acceleration and still ran on CPU, open **Config → Runtime → NVIDIA / CUDA acceleration (optional)** and click **Repair / install**, then restart. [See what changed in 0.7.4](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.4).
+**Upgrading from 0.7.4?** Keep your data directory, model and runtime to reuse the index. If a previous runtime or CUDA install was interrupted, open **Config → Runtime** and run **Repair / install** again on that component — fully downloaded packages that pass SHA256 verification are reused from the local cache when intact, with no need to delete models or rebuild indexes. [See what changed in 0.7.5](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.5).
 
 **Reading and copying** · Use Reading view for a centered text column on wide screens. When **Full Context** is open, clicking or arrowing through search results jumps directly to the matching snippet. Press Ctrl+F to search within a panel. Ctrl+C copies selected text. Ctrl+Shift+C copies the current context when the search is idle.
 

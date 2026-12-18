@@ -465,6 +465,78 @@ class _StartupActivityFilter(QtCore.QObject):
         return super().eventFilter(watched, event)
 
 
+def _read_json_file_shared(path: Path) -> dict[str, object] | None:
+    """Read a JSON file without blocking Windows atomic os.replace() writers.
+
+    Python's built-in open() on Windows omits FILE_SHARE_DELETE, which can cause
+    os.replace() in a concurrent installer process to fail with WinError 5.
+    """
+    if not path.exists():
+        return None
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x00000080
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        kernel32.ReadFile.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.CreateFileW(
+            str(path),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            return None
+        chunks: list[bytes] = []
+        buf = ctypes.create_string_buffer(65536)
+        read_count = wintypes.DWORD(0)
+        try:
+            while True:
+                ok = kernel32.ReadFile(handle, buf, len(buf), ctypes.byref(read_count), None)
+                if not ok or read_count.value == 0:
+                    break
+                chunks.append(buf.raw[:read_count.value])
+        finally:
+            kernel32.CloseHandle(handle)
+        raw_text = b''.join(chunks).decode('utf-8', errors='replace')
+    else:
+        raw_text = path.read_text(encoding='utf-8')
+    try:
+        payload = json.loads(raw_text)
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 class ConfigWorkspace(QtWidgets.QWidget):
     onnxChecked = QtCore.Signal(str, str)
     statusMessageChanged = QtCore.Signal(str)
@@ -577,6 +649,11 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._device_probe_worker: FunctionWorker | None = None
         self._runtime_refresh_worker: RuntimeProbeWorker | None = None
         self._runtime_verify_worker: RuntimeProbeWorker | None = None
+        self._runtime_repair_prepare_worker: RuntimeProbeWorker | None = None
+        self._runtime_repair_prepare_token: int = 0
+        self._runtime_repair_pending_component: str = ''
+        self._runtime_install_process: subprocess.Popen | None = None
+        self._closing = False
         self._runtime_install_monitor_timer = QtCore.QTimer(self)
         self._runtime_install_monitor_timer.setInterval(1000)
         self._runtime_install_monitor_timer.timeout.connect(self._poll_runtime_install_progress)
@@ -3219,6 +3296,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._runtime_install_result_path = None
         self._runtime_install_started_at = 0.0
         self._runtime_install_component_label = ''
+        self._runtime_install_process = None
         if clear_ui:
             self._set_runtime_install_progress('', '')
 
@@ -3253,26 +3331,130 @@ class ConfigWorkspace(QtWidgets.QWidget):
             detail_parts.append(self._tr('runtime_install_progress_elapsed', elapsed=format_duration(elapsed)))
         return summary, '\n'.join(detail_parts)
 
+    def _verify_runtime_registration_on_disk(
+        self,
+        result_payload: dict[str, object] | None,
+    ) -> bool | None:
+        """Verify whether _runtime_components.json on disk reflects the installed payload.
+
+        Returns:
+            True  - Confirmed registered on disk matching component, profile, and payload_target.
+            False - Registry is readable and confirmed NOT to contain this validated payload.
+            None  - Unable to reliably confirm (missing metadata or unreadable registry).
+        """
+        if not isinstance(result_payload, dict):
+            return None
+        runtime_root_raw = str(result_payload.get('runtime_root') or '').strip()
+        payload_target_raw = str(result_payload.get('payload_target') or '').strip()
+        profile_expected = str(result_payload.get('profile') or '').strip().lower()
+        component_raw = str(result_payload.get('component') or '').strip().lower()
+        if not runtime_root_raw or not payload_target_raw or not component_raw:
+            return None
+        runtime_root = Path(runtime_root_raw)
+        registry_path = runtime_root / '_runtime_components.json'
+        if not registry_path.exists():
+            return False
+        registry = _read_json_file_shared(registry_path)
+        if not isinstance(registry, dict):
+            return None
+        aliases = {'compute-core': 'semantic-core', 'model-stack': 'semantic-core'}
+        normalized = aliases.get(component_raw, component_raw)
+        expected_components = ['semantic-core', 'vector-store'] if normalized == 'all' else [normalized]
+        try:
+            expected_target_resolved = Path(payload_target_raw).resolve()
+        except OSError:
+            return None
+        for comp in expected_components:
+            entry = registry.get(comp)
+            if not isinstance(entry, dict):
+                return False
+            if entry.get('validated') is not True:
+                return False
+            if profile_expected and str(entry.get('profile') or '').strip().lower() != profile_expected:
+                return False
+            raw_path = str(entry.get('path') or '').strip()
+            if not raw_path:
+                return False
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = runtime_root / candidate
+            try:
+                if candidate.resolve() != expected_target_resolved:
+                    return False
+            except OSError:
+                return None
+        return True
+
     def _poll_runtime_install_progress(self) -> None:
         diagnostics_path = self._runtime_install_diagnostics_path
         result_path = self._runtime_install_result_path
         diagnostics: dict[str, object] | None = None
         if diagnostics_path is not None and diagnostics_path.exists():
             try:
-                diagnostics = json.loads(diagnostics_path.read_text(encoding='utf-8'))
+                diagnostics = _read_json_file_shared(diagnostics_path)
             except Exception:
                 diagnostics = None
         if isinstance(diagnostics, dict):
             summary, detail = self._render_runtime_install_progress(diagnostics)
             self._set_runtime_install_progress(summary, detail)
-        if result_path is None or not result_path.exists():
-            return
-        try:
-            result_payload = json.loads(result_path.read_text(encoding='utf-8'))
-        except Exception:
-            result_payload = {}
-        status = str(result_payload.get('status') or '').strip().lower()
+
+        result_payload: dict[str, object] | None = None
+        if result_path is not None and result_path.exists():
+            try:
+                result_payload = _read_json_file_shared(result_path)
+            except Exception:
+                result_payload = None
+
+        status = str((result_payload or {}).get('status') or '').strip().lower()
         if status == 'ok':
+            registration_completed = (result_payload or {}).get('registration_completed')
+            if registration_completed is not True:
+                # Only an explicit boolean registration_completed=True confirms that
+                # both driver validation and PowerShell _runtime_components.json
+                # registration completed. Missing, False, or non-bool values remain
+                # pending until the installer finishes or exits.
+                component_label = self._runtime_install_component_label or self._tr('runtime_component_all')
+                self._set_runtime_install_progress(
+                    self._tr('runtime_install_progress_registering', component=component_label),
+                    self._tr('runtime_install_progress_result_path', path=str(result_path)),
+                )
+                proc = self._runtime_install_process
+                if proc is not None:
+                    exit_code = proc.poll()
+                    if exit_code is not None:
+                        verified_on_disk = self._verify_runtime_registration_on_disk(result_payload)
+                        diagnostics_hint = str(diagnostics_path or '').strip()
+                        if verified_on_disk is True:
+                            notice = self._tr('runtime_install_registered_notify_failed', component=component_label)
+                            detail = self._tr('runtime_install_progress_result_path', path=str(result_path))
+                            self._set_runtime_install_progress(notice, detail)
+                            self.statusMessageChanged.emit(notice)
+                            self._append_log(notice)
+                        elif verified_on_disk is None or exit_code == 2:
+                            notice = self._tr('runtime_install_status_unconfirmed', code=exit_code)
+                            detail = (
+                                f"{notice}\n{self._tr('runtime_install_progress_result_path', path=diagnostics_hint)}"
+                                if diagnostics_hint
+                                else notice
+                            )
+                            self._set_runtime_install_progress(notice, detail)
+                            self.statusMessageChanged.emit(notice)
+                            self._append_log(notice)
+                        else:
+                            error_message = self._tr('runtime_install_registration_incomplete', code=exit_code)
+                            detail = self._tr('runtime_install_progress_failed', error=error_message)
+                            if diagnostics_hint:
+                                detail = f"{detail}\n{self._tr('runtime_install_progress_result_path', path=diagnostics_hint)}"
+                            self._set_runtime_install_progress(
+                                self._tr('runtime_install_progress_failed_title', component=component_label),
+                                detail,
+                            )
+                            failure_msg = self._tr('runtime_install_failed_detail', error=error_message)
+                            self.statusMessageChanged.emit(failure_msg)
+                            self._append_log(failure_msg)
+                        self._stop_runtime_install_progress_monitor(clear_ui=False)
+                        self._request_runtime_management_refresh()
+                return
             self._set_runtime_install_progress(
                 self._tr('runtime_install_progress_done', component=self._runtime_install_component_label or self._tr('runtime_component_all')),
                 self._tr('runtime_install_progress_result_path', path=str(result_path)),
@@ -3282,8 +3464,8 @@ class ConfigWorkspace(QtWidgets.QWidget):
             self._request_runtime_management_refresh()
             return
         if status == 'error':
-            error_message = str(result_payload.get('error_message') or '').strip() or self._tr('runtime_missing_unknown')
-            diagnostics_hint = str(result_payload.get('diagnostics_path') or diagnostics_path or '').strip()
+            error_message = str((result_payload or {}).get('error_message') or '').strip() or self._tr('runtime_missing_unknown')
+            diagnostics_hint = str((result_payload or {}).get('diagnostics_path') or diagnostics_path or '').strip()
             detail = self._tr('runtime_install_progress_failed', error=error_message)
             if diagnostics_hint:
                 detail = f"{detail}\n{self._tr('runtime_install_progress_result_path', path=diagnostics_hint)}"
@@ -3291,11 +3473,33 @@ class ConfigWorkspace(QtWidgets.QWidget):
                 self._tr('runtime_install_progress_failed_title', component=self._runtime_install_component_label or self._tr('runtime_component_all')),
                 detail,
             )
-            self.statusMessageChanged.emit(self._tr('runtime_repair_auto_failed', error=error_message))
-            self._append_log(self._tr('runtime_repair_auto_failed', error=error_message))
+            failure_msg = self._tr('runtime_install_failed_detail', error=error_message)
+            self.statusMessageChanged.emit(failure_msg)
+            self._append_log(failure_msg)
             self._stop_runtime_install_progress_monitor(clear_ui=False)
-        layout.addStretch(1)
-        self._refresh_runtime_management_ui()
+            self._request_runtime_management_refresh()
+            return
+
+        proc = self._runtime_install_process
+        if proc is not None:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                # Installer process exited without writing a valid ok/error result file.
+                error_message = self._tr('runtime_install_process_exited_no_result', code=exit_code)
+                diagnostics_hint = str(diagnostics_path or '').strip()
+                detail = self._tr('runtime_install_progress_failed', error=error_message)
+                if diagnostics_hint:
+                    detail = f"{detail}\n{self._tr('runtime_install_progress_result_path', path=diagnostics_hint)}"
+                self._set_runtime_install_progress(
+                    self._tr('runtime_install_progress_failed_title', component=self._runtime_install_component_label or self._tr('runtime_component_all')),
+                    detail,
+                )
+                failure_msg = self._tr('runtime_install_failed_detail', error=error_message)
+                self.statusMessageChanged.emit(failure_msg)
+                self._append_log(failure_msg)
+                self._stop_runtime_install_progress_monitor(clear_ui=False)
+                self._request_runtime_management_refresh()
+                return
 
     def _runtime_component_descriptors(self) -> list[dict[str, str]]:
         return [
@@ -3936,33 +4140,125 @@ class ConfigWorkspace(QtWidgets.QWidget):
             'plain_text': plain_text,
         }
 
+    def _runtime_repair_in_progress(self) -> bool:
+        return (
+            self._runtime_repair_prepare_worker is not None
+            or self._runtime_install_monitor_timer.isActive()
+        )
+
     def _open_runtime_component_repair(self, component_id: str) -> None:
+        if self._runtime_repair_in_progress():
+            return
         component_name, _component_description = self._runtime_component_display(component_id)
-        state = self._runtime_component_state(component_id if component_id != 'all' else 'semantic-core', force_refresh=True) if component_id == 'all' else self._runtime_component_state(component_id, force_refresh=True)
+        preparing_text = self._tr('runtime_repair_preparing', component=component_name)
+        self.statusMessageChanged.emit(preparing_text)
+        self._set_runtime_install_progress(preparing_text, '')
+
+        # Reuse an in-memory acceleration snapshot only if it is a completed probe
+        # (not a deferred safe_mode startup placeholder).
+        has_fresh_probe = (
+            isinstance(self._acceleration_payload, dict)
+            and bool(self._acceleration_payload)
+            and not bool(self._acceleration_payload.get('safe_mode'))
+            and str(self._acceleration_payload.get('runtime_status') or '').strip().lower() != 'deferred'
+        )
+        if has_fresh_probe:
+            context = self._current_runtime_repair_context(force_refresh=False)
+            self._continue_runtime_component_repair(component_id, context=context)
+            return
+
+        # Otherwise run the probe asynchronously in an isolated subprocess worker.
+        self._runtime_repair_prepare_token += 1
+        token = self._runtime_repair_prepare_token
+        self._runtime_repair_pending_component = component_id
+        if hasattr(self, 'runtime_refresh_button'):
+            self.runtime_refresh_button.setEnabled(False)
+        worker = RuntimeProbeWorker(
+            probe_kind='refresh',
+            data_root=str(self._paths.global_root),
+        )
+        self._runtime_repair_prepare_worker = worker
+        worker.succeeded.connect(lambda payload, tok=token, cid=component_id: self._handle_runtime_repair_prepare_success(tok, cid, payload))
+        worker.failed.connect(lambda message, tb, tok=token: self._handle_runtime_repair_prepare_failure(tok, message, tb))
+        worker.cancelled.connect(lambda tok=token: self._handle_runtime_repair_prepare_cancelled(tok))
+        worker.finished.connect(lambda tok=token: self._on_runtime_repair_prepare_finished(tok))
+        worker.start()
+
+    def _handle_runtime_repair_prepare_success(self, token: int, component_id: str, payload: object) -> None:
+        if getattr(self, '_closing', False) or token != self._runtime_repair_prepare_token:
+            return
+        self._runtime_repair_prepare_worker = None
+        self._runtime_repair_pending_component = ''
+        if hasattr(self, 'runtime_refresh_button'):
+            self.runtime_refresh_button.setEnabled(True)
+        payload_dict = dict(payload or {}) if isinstance(payload, dict) else {}
+        if payload_dict:
+            self._acceleration_payload = payload_dict
+            self._refresh_device_options(payload_dict)
+        context = self._current_runtime_repair_context(force_refresh=False)
+        self._refresh_runtime_management_ui(force_refresh=False, context=context)
+        self._continue_runtime_component_repair(component_id, context=context)
+
+    def _handle_runtime_repair_prepare_failure(self, token: int, message: str, _traceback_text: str) -> None:
+        if getattr(self, '_closing', False) or token != self._runtime_repair_prepare_token:
+            return
+        self._runtime_repair_prepare_worker = None
+        self._runtime_repair_pending_component = ''
+        if hasattr(self, 'runtime_refresh_button'):
+            self.runtime_refresh_button.setEnabled(True)
+        text_value = str(message or '').strip() or self._tr('runtime_missing_unknown')
+        self._set_runtime_install_progress('', '')
+        self.statusMessageChanged.emit(self._tr('runtime_refresh_failed', error=text_value))
+        self._append_log(self._tr('runtime_refresh_failed', error=text_value))
+
+    def _handle_runtime_repair_prepare_cancelled(self, token: int) -> None:
+        if getattr(self, '_closing', False) or token != self._runtime_repair_prepare_token:
+            return
+        self._runtime_repair_prepare_worker = None
+        self._runtime_repair_pending_component = ''
+        if hasattr(self, 'runtime_refresh_button'):
+            self.runtime_refresh_button.setEnabled(True)
+        self._set_runtime_install_progress('', '')
+
+    def _on_runtime_repair_prepare_finished(self, token: int) -> None:
+        if getattr(self, '_closing', False) or token != self._runtime_repair_prepare_token:
+            return
+        self._runtime_repair_prepare_worker = None
+        self._runtime_repair_pending_component = ''
+        if hasattr(self, 'runtime_refresh_button'):
+            self.runtime_refresh_button.setEnabled(True)
+
+    def _continue_runtime_component_repair(self, component_id: str, *, context: dict[str, object]) -> None:
+        component_name, _component_description = self._runtime_component_display(component_id)
         if component_id == 'all':
-            overall_context = self._current_runtime_repair_context(force_refresh=True)
-            semantic_state = self._runtime_component_state('semantic-core', force_refresh=True)
-            vector_state = self._runtime_component_state('vector-store', force_refresh=True)
+            semantic_state = self._runtime_component_state('semantic-core', force_refresh=False, context=context)
+            vector_state = self._runtime_component_state('vector-store', force_refresh=False, context=context)
             needs_repair = not (bool(semantic_state.get('ready')) and bool(vector_state.get('ready')))
-            download_usage = str(overall_context.get('download_usage') or self._tr('runtime_missing_unknown'))
+            download_usage = str(context.get('download_usage') or self._tr('runtime_missing_unknown'))
+            disk = context.get('disk_usage') or self._tr('runtime_missing_unknown')
         else:
+            state = self._runtime_component_state(component_id, force_refresh=False, context=context)
             needs_repair = not bool(state.get('ready'))
             download_usage = str(state.get('download_usage') or self._tr('runtime_missing_unknown'))
+            disk = state.get('disk_usage') or self._tr('runtime_missing_unknown')
         if not needs_repair:
+            self._set_runtime_install_progress('', '')
             QtWidgets.QMessageBox.information(self, self._tr('runtime_repair_not_needed_title'), self._tr('runtime_repair_not_needed_body', component=component_name))
             return
-        disk = (overall_context if component_id == 'all' else state).get('disk_usage') or self._tr('runtime_missing_unknown')
         label = 'Disk' if self._language_code.startswith('en') else '预计磁盘占用'
         mode = self._ask_runtime_repair_mode(component_name, f'{download_usage}\n{label} · {disk}')
         if mode == 'manual':
-            self._show_runtime_repair_manual(component=component_id)
+            self._set_runtime_install_progress('', '')
+            self._show_runtime_repair_manual(component=component_id, context=context)
             return
         if mode != 'auto':
+            self._set_runtime_install_progress('', '')
             return
         source = self._ask_runtime_source()
         if not source:
+            self._set_runtime_install_progress('', '')
             return
-        self._run_runtime_auto_repair(source=source, component=component_id)
+        self._run_runtime_auto_repair(source=source, component=component_id, context=context)
 
     def _clear_runtime_component(self, component_id: str) -> None:
         component_name, _component_description = self._runtime_component_display(component_id)
@@ -5921,7 +6217,28 @@ class ConfigWorkspace(QtWidgets.QWidget):
             return
         self.statusMessageChanged.emit(self._tr('extensions_stop_noop'))
 
+    def _cancel_runtime_probe_workers(self) -> None:
+        self._runtime_repair_prepare_token += 1
+        for attr in ('_runtime_repair_prepare_worker', '_runtime_refresh_worker', '_runtime_verify_worker'):
+            worker = getattr(self, attr, None)
+            if worker is not None:
+                try:
+                    worker.cancel()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._runtime_repair_pending_component = ''
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._closing = True
+        self._cancel_runtime_probe_workers()
+        self._stop_runtime_install_progress_monitor(clear_ui=False)
+        super().closeEvent(event)
+
     def shutdown_extension_runtimes(self) -> None:
+        self._closing = True
+        self._cancel_runtime_probe_workers()
+        self._stop_runtime_install_progress_monitor(clear_ui=False)
         workers = list(self._md_watch_workers.values())
         for worker in workers:
             try:
@@ -6746,9 +7063,16 @@ class ConfigWorkspace(QtWidgets.QWidget):
         self._refresh_reranker_download_text()
         self._download_monitor_timer.start()
 
-    def _run_runtime_auto_repair(self, _checked: bool = False, *, source: str = 'official', component: str = 'all') -> None:
+    def _run_runtime_auto_repair(
+        self,
+        _checked: bool = False,
+        *,
+        source: str = 'official',
+        component: str = 'all',
+        context: dict[str, object] | None = None,
+    ) -> None:
         self._stop_runtime_install_progress_monitor(clear_ui=True)
-        context = self._current_runtime_repair_context(force_refresh=True)
+        context = dict(context or self._current_runtime_repair_context(force_refresh=False))
         install_script = Path(str(context.get('install_script') or '')).resolve()
         if not install_script.exists():
             error = f'InstallRuntime.ps1 not found: {install_script}'
@@ -6772,7 +7096,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         command = [
             powershell,
             '-ExecutionPolicy', 'Bypass',
-            '-NoExit',
+            '-NoProfile',
             '-File', str(install_script),
             '-Profile', profile,
             '-Source', normalized_source,
@@ -6786,7 +7110,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         child_env = os.environ.copy()
         child_env['CAELUNE_RUNTIME_ROOT'] = str(runtime_root)
         try:
-            subprocess.Popen(command, cwd=str(app_dir), creationflags=creationflags, env=child_env)
+            proc = subprocess.Popen(command, cwd=str(app_dir), creationflags=creationflags, env=child_env)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, self._tr('cannot_start_title'), self._tr('runtime_repair_auto_failed', error=str(exc)))
             self.statusMessageChanged.emit(self._tr('runtime_repair_auto_failed', error=str(exc)))
@@ -6795,6 +7119,7 @@ class ConfigWorkspace(QtWidgets.QWidget):
         message = self._tr('runtime_repair_auto_started', component=component_name, source=self._tr(f'runtime_source_{normalized_source}'))
         self.statusMessageChanged.emit(message)
         self._append_log(message)
+        self._runtime_install_process = proc
         self._runtime_install_diagnostics_path = diagnostics_path
         self._runtime_install_result_path = result_path
         self._runtime_install_started_at = time.time()
@@ -6805,15 +7130,21 @@ class ConfigWorkspace(QtWidgets.QWidget):
         )
         self._runtime_install_monitor_timer.start()
 
-    def _show_runtime_repair_manual(self, _checked: bool = False, *, component: str = 'all') -> None:
+    def _show_runtime_repair_manual(
+        self,
+        _checked: bool = False,
+        *,
+        component: str = 'all',
+        context: dict[str, object] | None = None,
+    ) -> None:
         component_name, _component_description = self._runtime_component_display(component)
-        if component != 'all' and self._runtime_component_state(component, force_refresh=True).get('ready'):
+        resolved_context = dict(context or self._current_runtime_repair_context(force_refresh=False))
+        if component != 'all' and self._runtime_component_state(component, force_refresh=False, context=resolved_context).get('ready'):
             QtWidgets.QMessageBox.information(self, self._tr('runtime_repair_not_needed_title'), self._tr('runtime_repair_not_needed_body', component=component_name))
             return
         if component == 'all':
-            context = self._current_runtime_repair_context(force_refresh=True)
-            semantic_state = self._runtime_component_state('semantic-core', force_refresh=True)
-            vector_state = self._runtime_component_state('vector-store', force_refresh=True)
+            semantic_state = self._runtime_component_state('semantic-core', force_refresh=False, context=resolved_context)
+            vector_state = self._runtime_component_state('vector-store', force_refresh=False, context=resolved_context)
             if bool(semantic_state.get('ready')) and bool(vector_state.get('ready')):
                 QtWidgets.QMessageBox.information(self, self._tr('runtime_repair_not_needed_title'), self._tr('runtime_repair_not_needed_body', component=component_name))
                 return

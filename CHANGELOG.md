@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## V0.7.5 - 2026-12-18
+
+### Desktop updates
+
+**Windows 10/11 x64** · Download **Caelune-v0.7.5-WIN-EXE.zip**.
+
+1. **Prevent Windows progress file conflicts from aborting runtime installs (#19).** Previously, transient file-sharing conflicts while updating the installer progress snapshot could trigger `WinError 5` and abort an otherwise healthy runtime download or installation. The desktop progress monitor now reads progress files with Windows delete-sharing enabled, and non-critical progress write conflicts retry briefly and degrade safely without interrupting the main download, verification, or installation. Fully downloaded packages whose SHA256 matches the manifest continue to be reused from the local wheel cache on retry.
+2. **Fix the crash after a failed runtime installation (#19).** Fixed an unhandled `NameError` in the runtime install progress monitor when an installation failed. Failed installs now display the actual error and diagnostic log path, stop monitoring cleanly, and restore controls so you can retry immediately.
+3. **Keep the window responsive when clicking Repair / install (#18).** Clicking **Repair / install** on the Runtime page no longer runs heavy Torch or GPU probing synchronously on the UI thread. Caelune now shows a preparing status immediately, runs environment probing in an isolated background subprocess when needed, prevents duplicate clicks from starting multiple installs, and cleans up background probes if the window closes.
+4. **Stricter runtime completion checks and registry protection (#19).** Caelune now waits for both driver validation and `_runtime_components.json` registration to finish before reporting success, verifies that the validated component and target path match the requested install, protects existing component registry files from being overwritten if unreadable or corrupted, detects abnormal installer exits without hanging, and distinguishes between a registration failure, a completed registration whose notification file could not be updated, and an unconfirmed final status.
+
+**Upgrade from 0.7.4** · Close Caelune, extract the entire ZIP into a new folder, and run `Caelune-v0.7.5/Caelune.exe`. Select your existing data directory to keep your indexes, models, and runtime. If a previous runtime or CUDA install was interrupted mid-way, open **Config → Runtime**, click **Repair / install** on the affected component (such as **NVIDIA / CUDA acceleration (optional)**), and restart after it completes. Fully downloaded packages that pass SHA256 verification are reused from cache when still intact; you do not need to delete your data directory, models, or rebuild your indexes for this update.
+
+**Other downloads** · Choose `Caelune-MCP-v0.7.5-win64.zip` for manual MCP setup or `caelune-mcp-win-x64-v0.7.5.mcpb` for compatible clients. Use `caelune-mcp-win-x64-v0.7.5.mcpb.sha256` to verify the bundle. The desktop app reads `latest.json` to check for updates.
+
+### 桌面版更新
+
+**Windows 10/11 64 位** · 桌面用户下载 **Caelune-v0.7.5-WIN-EXE.zip**。
+
+1. **修复 Windows 下安装进度文件冲突导致运行组件安装意外中断（#19）。** 此前在下载或安装运行组件期间，更新进度快照若遇到短暂的文件共享占用，可能触发 `WinError 5` 并直接中止整个安装任务。现在桌面端监控改用支持共享删除的方式读取进度文件，且非关键进度写入发生短暂冲突时会有限重试并安全降级，不再中断主下载、校验或安装流程；重试时，已完整下载且 SHA256 校验通过的安装包仍会从本地缓存直接复用。
+2. **修复运行组件安装失败后触发应用异常崩溃（#19）。** 修复了安装失败路径中的未处理 `NameError`。现在安装失败时会正常显示真实错误原因与诊断日志路径，自动停止进度监控并恢复按钮，可直接重新发起修复。
+3. **修复点击「修复 / 下载」后界面长时间无响应（#18）。** 在运行组件页面点击 **修复 / 下载** 时，不再在主线程同步执行耗时的 PyTorch 或 GPU 环境探测。程序会立即显示准备状态，需要探测时改由独立后台子进程异步完成，同时防止重复点击启动多个任务，并在关闭窗口时正确清理后台探测。
+4. **强化安装完成判定、异常恢复与运行组件登记保护（#19）。** 现在程序会等待驱动校验与 `_runtime_components.json` 组件登记全部完成后才报告成功，严格核对目标组件与安装路径，在已有登记文件损坏或不可读时拒绝覆盖以保护其他已安装组件，能够识别安装进程异常退出避免永久等待，并明确区分“登记失败”“已完成登记但结果通知更新失败”与“最终状态待刷新确认”。
+
+**从 0.7.4 升级** · 退出旧版，将整个压缩包解压到新文件夹，运行 `Caelune-v0.7.5/Caelune.exe`，选择原数据目录即可保留已有索引、模型和运行组件。如果此前在安装运行组件或 CUDA 时中途中断，升级后打开 **配置 → 运行组件**，对对应组件（例如 **N卡 / CUDA 加速（可选）**）重新点击 **修复 / 下载** 并在完成后重启即可。已完整下载且通过 SHA256 校验的安装包通常可直接从缓存复用，无需为本次升级删除数据目录、模型或重新建库。
+
+**其他下载** · 手动接入 MCP 可选 `Caelune-MCP-v0.7.5-win64.zip`，兼容客户端可用 `caelune-mcp-win-x64-v0.7.5.mcpb`，`caelune-mcp-win-x64-v0.7.5.mcpb.sha256` 用于校验该文件。软件通过 `latest.json` 检查更新。
+
 ## V0.7.4 - 2026-12-17
 
 ### Desktop updates

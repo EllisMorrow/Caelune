@@ -43,7 +43,7 @@
 | 通过 MCP 连接 AI 客户端 | [MCP 接入](https://github.com/EllisMorrow/Caelune/wiki/MCP-Integration) |
 | 安全排查故障 | [故障排查](https://github.com/EllisMorrow/Caelune/wiki/Troubleshooting) |
 
-**从 0.7.3 升级** · 沿用原数据目录、模型和运行时即可继续使用已有索引。此前安装 CUDA 加速后仍实际走 CPU 的用户，升级后在 **配置 → 运行组件 → N卡 / CUDA 加速（可选）** 点击 **修复 / 下载** 并重启即可。[查看 0.7.4 的改进](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.4)。
+**从 0.7.4 升级** · 沿用原数据目录、模型和运行时即可继续使用已有索引。如果此前运行组件或 CUDA 安装中途中断，升级后在 **配置 → 运行组件** 重新点击对应组件的 **修复 / 下载** 即可；已完整下载且 SHA256 校验通过的安装包通常可直接复用缓存，无需删除模型或重新建库。[查看 0.7.5 的改进](https://github.com/EllisMorrow/Caelune/releases/tag/v0.7.5)。
 
 **阅读与复制** · 宽屏下开启阅读视图，正文会居中显示。打开「完整上下文」时，点击或上下键切换查询结果可直接定位到对应片段。按 Ctrl+F 在当前面板内搜索。Ctrl+C 复制选中文字，查询空闲时可用 Ctrl+Shift+C 复制当前上下文。
 

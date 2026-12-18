@@ -59,11 +59,65 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+_WRITE_TMP_SEQ = 0
+_WRITE_TMP_LOCK = threading.Lock()
+
+
+def _next_tmp_path(path: Path) -> Path:
+    global _WRITE_TMP_SEQ
+    with _WRITE_TMP_LOCK:
+        _WRITE_TMP_SEQ += 1
+        seq = _WRITE_TMP_SEQ
+    return path.with_name(f'.{path.name}.{os.getpid()}.{seq}.tmp')
+
+
+def _atomic_replace_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    retry_delays: tuple[float, ...],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp_path, path)
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    tmp_path = _next_tmp_path(path)
+    try:
+        tmp_path.write_text(serialized, encoding='utf-8')
+        last_exc: OSError | None = None
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except (PermissionError, OSError) as exc:
+                last_exc = exc
+                if attempt >= len(retry_delays):
+                    raise
+                time.sleep(retry_delays[attempt])
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write critical metadata/result JSON atomically; propagate persistent errors."""
+    _atomic_replace_json(path, payload, retry_delays=(0.02, 0.04, 0.08, 0.12, 0.20))
+
+
+def _write_progress_json(path: Path, payload: dict[str, Any]) -> tuple[bool, str]:
+    """Write non-critical progress snapshot atomically with bounded retries.
+
+    Transient Windows sharing conflicts (e.g. WinError 5/32 while a reader or
+    scanner holds the target) must not abort the download or installation.
+    """
+    try:
+        _atomic_replace_json(path, payload, retry_delays=(0.015, 0.03, 0.06, 0.10))
+        return True, ''
+    except OSError as exc:
+        return False, f'{type(exc).__name__}: {exc}'
 
 
 def _sha256(path: Path) -> str:
@@ -570,10 +624,25 @@ class DiagnosticsTracker:
     def __init__(self, path: Path, payload: dict[str, Any]) -> None:
         self.path = path
         self.payload = payload
+        self.flush_failures = 0
+        self.consecutive_flush_failures = 0
+        self.last_flush_error = ''
         self.flush()
 
-    def flush(self) -> None:
-        _write_json(self.path, self.payload)
+    def flush(self) -> bool:
+        ok, error = _write_progress_json(self.path, self.payload)
+        if ok:
+            if self.consecutive_flush_failures > 0:
+                self.consecutive_flush_failures = 0
+            return True
+        self.flush_failures += 1
+        self.consecutive_flush_failures += 1
+        self.last_flush_error = error
+        if self.flush_failures == 1 or self.flush_failures % 10 == 0:
+            _print(
+                f"[进度提示] 诊断进度文件暂时无法更新（第 {self.flush_failures} 次，不影响主安装流程）：{error}"
+            )
+        return False
 
     def stage(self, name: str, *, total: int | None = None, current_artifact: str = '') -> None:
         now = _utc_now()
@@ -1263,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
         diagnostics['validation'] = validation_payload
         result_payload = {
             'status': 'ok',
+            'driver_validated': True,
+            'registration_completed': False,
             'profile': args.profile,
             'component': args.component,
             'selected_source': selected_source,

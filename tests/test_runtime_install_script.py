@@ -316,7 +316,7 @@ class RuntimeInstallScriptTests(unittest.TestCase):
             self.skipTest('Windows PowerShell 5.1 is not available on this platform')
         script_text = SCRIPT.read_text(encoding='utf-8')
         start_marker = '$registryTempPath = Join-Path $payloadTarget \'_registry_tmp.json\''
-        end_marker = 'if ($LASTEXITCODE -ne 0) { throw "Runtime registry update failed." }'
+        end_marker = 'if ($regExitCode -ne 0) { throw "Runtime registry update failed." }'
         self.assertIn(start_marker, script_text)
         self.assertIn(end_marker, script_text)
         snippet = script_text[script_text.index(start_marker):script_text.index(end_marker) + len(end_marker)]
@@ -330,9 +330,12 @@ class RuntimeInstallScriptTests(unittest.TestCase):
             json.dumps(
                 {
                     'status': 'ok',
+                    'driver_validated': True,
+                    'registration_completed': False,
                     'profile': 'cpu',
                     'component': 'semantic-core',
                     'selected_source': 'official',
+                    'payload_target': str(payload_target),
                     'torch_version': '2.10.0+cpu',
                     'torch_cuda_build': '',
                     'manifest_sha256': 'deadbeef1234567890',
